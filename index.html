@@ -1425,7 +1425,7 @@
         signalRoom: null, // createSignalRoom() handle {topic, seal, open} for mqtt/nostr
         signalHellosSeen: new Map(), // peerId -> timestamp, dedup hello across endpoints
         pendingSignalOffers: new Map(), // remoteId -> { pc, dcCtrl, offerId, expiry, run }
-        manualPending: null, // { offerId, pc, dcCtrl } single pending manual invite
+        manualPending: null, // Single pending manual invite: { offerId, pc, dcCtrl }
         manualAppliedOffers: new Set(), // Offer IDs already consumed
         trackers: loadTrackers(),
         sockets: new Map(), // url -> { ws, status, timer, retryTimer, consecutiveFailures, openedAt, runId }
@@ -3852,9 +3852,16 @@
         // never publish this op's SDP there.
         const opRunId = state.runId;
         const opRoomId = state.roomId;
-        const opId = 'gen-' + randomString(10);
-        const stillOwns = () => isCurrentRun(opRunId) && state.signalMethod === 'manual' &&
-          state.roomId === opRoomId && state.manualPending && state.manualPending.opId === opId;
+        // Ownership: after the pending invite is registered, ONLY the lifecycle
+        // owner (manualDiscardInvite via cancel/reset/new invite/leave) or
+        // cleanupPeer (bound session) may close the PC. A late generator that
+        // lost ownership simply returns — closing would kill an established
+        // session another op already bound (root cause of the frozen-video
+        // repro: generator's late close of a connected PC).
+        const stillOwns = () => pending && state.manualPending === pending &&
+          isCurrentRun(opRunId) && state.signalMethod === 'manual' &&
+          state.roomId === opRoomId;
+        let pending = null;
         let pc = null;
         try {
           manualDiscardInvite(); // Replace any old outstanding invite
@@ -3862,33 +3869,27 @@
           const dcCtrl = pc.createDataChannel('ctrl', { ordered: true });
           addAlternateSendrecvTransceivers(pc);
           if (state.localStream) attachStreamToPc(pc, state.localStream);
-          // Record synchronously so reset/leave closes it immediately.
+          // Publish synchronously BEFORE the first await: any reset/leave/room
+          // switch from here on closes this PC through the lifecycle owner.
+          pending = { offerId: null, pc, dcCtrl };
+          state.manualPending = pending;
           const fingerprint = await roomFingerprint(opRoomId);
-          state.manualPending = { opId, offerId: null, pc, dcCtrl, fingerprint };
+          if (!stillOwns()) return; // Lost ownership during this await
           const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
           await pc.setLocalDescription(offer);
           const gatheredAll = await waitForIceGatheringManual(pc);
-          if (!stillOwns()) {
-            try { pc.close(); } catch (_) {}
-            return;
-          }
+          if (!stillOwns()) return; // Lost ownership: do NOT close; it may be bound
           const offerId = randomString(20);
-          state.manualPending.offerId = offerId;
+          pending.offerId = offerId;
           const code = await encodeManualCode({
             v: 1, kind: 'offer', room: fingerprint,
             from: state.peerId, offerId,
             offer: { type: 'offer', sdp: pc.localDescription.sdp }
           });
-          if (!stillOwns()) {
-            try { pc.close(); } catch (_) {}
-            return;
-          }
+          if (!stillOwns()) return;
           els.manualOfferCode.value = code;
           const fits = await manualCodeQr(els.manualOfferQr, code, stillOwns);
-          if (!stillOwns()) {
-            try { pc.close(); } catch (_) {}
-            return;
-          }
+          if (!stillOwns()) return;
           const partial = gatheredAll ? '' : '（候选收集未完全完成，已用部分候选；若连接失败请重试生成）';
           manualShowHint(els.manualOfferHint,
             (fits ? '二维码已生成（适合扫码）' : 'SDP 较大，二维码装不下，请用文本复制传递（不保证 300–500 字符内或对称 NAT 可连，无 TURN 中继）') + partial);
@@ -3896,12 +3897,18 @@
           // state only describes the pending exchange for the next peer.
           if (!hasConnectedPeer()) setGlobalStatus('手动信令：邀请码已生成，等待对方应答…', 'warn');
         } catch (err) {
-          if (!stillOwns()) {
-            if (pc) { try { pc.close(); } catch (_) {} }
-            return;
+          if (stillOwns()) {
+            console.warn('manualGenerateOfferCode error:', err);
+            showToast('生成邀请码失败：' + (err.message || err), 'err');
+            // Failed but still-owned invite: release through the lifecycle owner
+            // (clears the slot and UI together).
+            manualDiscardInvite();
+          } else if (pc && state.manualPending !== pending) {
+            // Exception before/without registration: only the locally-owned
+            // pre-registration PC is closed here.
+            try { pc.close(); } catch (_) {}
           }
-          console.warn('manualGenerateOfferCode error:', err);
-          showToast('生成邀请码失败：' + (err.message || err), 'err');
+          // Lost ownership after registration: return, never close (may be bound).
         }
       }
 
