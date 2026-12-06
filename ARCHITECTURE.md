@@ -70,7 +70,15 @@ flowchart LR
 
 3. **多路去重与同时入房**：同一对端可能通过多个 Tracker 同时返回 Answer；连接通常由先到的信令胜出。若 Answer 与尚未建立的 inbound Offer 会话冲突，优先保留已打开 `ctrl` 或 `RTCPeerConnection.connectionState === 'connected'` 的会话；两者都未建立时按 `peerId` 字典序裁决：较小 ID 保留 outbound，较大 ID 保留 inbound，另一条连接关闭回收。重复 Offer/Answer 仍按 `remotePeerId` 去重。
 
-4. **多人 Mesh 池化与后进发现**：每 25 秒维护至少 2 份预收集的空闲 Offer 并向 9 个 Tracker 补发，确保第 3、4、5 位成员随时加入都能与房内现有成员完成全互联（Full-Mesh），并自动渲染至自适应宫格画布（支持单画面聚焦与单人独立静音）；当某位成员打洞失败时仅隔离报错，不影响房内其余已直连成员。
+4. **多人 Mesh 池化与后进发现**：每 25 秒维护至少 2 份预收集的空闲 Offer（仅广播最新可用的一小批，不重放已消费的 SDP）并向在线 Tracker 补发；Tracker 连接断开时按指数退避（2 秒起步、上限 15 秒叠加 0~50% 抖动）自动重连并在连接稳定约 8 秒后重置退避；单个节点的重连不影响其余 Tracker 与已建立的 P2P 连接。离开房间或切换房间时统一取消重连、超时与信令定时器，避免旧套接字向新房间串扰。若进入房间约 20 秒仍未发现对端，顶栏按"无在线 Tracker"与"Tracker 在线但无同房间对端"两种原因给出提示并继续寻址。确保第 3、4、5 位成员随时加入都能与房内现有成员完成全互联（Full-Mesh），并自动渲染至自适应宫格画布（支持单画面聚焦与单人独立静音）；当某位成员打洞失败时仅隔离报错，不影响房内其余已直连成员。
+
+### 3.1a 备选信令路径：MQTT / Nostr / 手动码
+
+URL Hash 增加 `signal=mqtt|nostr|manual` 字段并随分享链接传播；缺省仍为多 Tracker 路径，完全向后兼容。三种路径互斥：进入房间时只打开所选方式的信令通道。
+
+* **MQTT over WSS / Nostr 中继**：每条路径维护可编辑的公共节点列表（默认列表由自托管 `signaling.js` 模块提供，模块同时暴露 `SIGNAL_ENDPOINTS`、`openSignalSocket`（返回 `{send, close}`，自身不重试）、`createSignalRoom`（房间级加密 seal/open）与 `signalQrDataUrl`）。应用对每个节点沿用 Tracker 的连通期限 + 指数退避（按连接持续 ≥8 秒重置）+ 抖动重连逻辑。载荷不是明文 SDP：应用把信令封包（`hello`/`offer`/`answer` JSON）经 `room.seal()` 加密后发出，中转节点只见密文，房间归属由加密 topic 本身证明，封包内不再冗余指纹。**确定性发现**：收到 `hello` 后，同一对两端按 `peerId` 字典序唯一确定发起方——较小的一方为该对端创建一个专用、寻址的 pending PC 与 `offerId`（每对端同时最多一个，30 秒内无应答即作废释放，后续 hello 可重建，不会重放陈旧 SDP），较大的一方只应答；`hello` 回声与跨节点重复由按 `peerId` 的去重窗口合并。应答按 `offerId` 与对端相关联校验后才绑定；发现超时提示保持武装直到真正收到有效 Offer/Answer。所有异步等待后都按捕获的 run/方法/room 校验再继续，被放弃的 PC 就地关闭；模块加载失败与网络错误分别以真实错误提示，不吞成"成功"。备选模式的 PC 在发起时就带 sendrecv 音视频 transceiver：发起方在 `createOffer` 前添加，应答方在 `setRemoteDescription` 之后把既有 transceiver 调成 sendrecv 并 `replaceTrack`，之后开摄像头/屏幕只是 `replaceTrack`，不再 addTrack/重协商，后续视频与 ctrl/文件通道全部走既有流程。
+
+* **手动码（离线 QR）**：完全不连任何信令服务器。发起方生成真实 `localDescription`（等待 ICE 收集完成，最多 12 秒兜底并明确提示"部分候选"而非谎称 complete），经 `CompressionStream('deflate-raw')` 压缩后封装为 `VD1:` 前缀 + 版本 + 标志 + CRC32 + Base64 的文本码；CRC 只用于意外损坏检测，不构成密码学认证。码内含房间指纹（SHA-1 前 4 字节）、双方 peerId、`offerId` 与 SDP；压缩前与解压后都设 128KB 上限，inflate 失败与超限都有界消费并明确报错。单个未决邀请同时只保留一个 PC（ctrl 通道在生成邀请时就创建，应答应用时经正常 `bindPeerSession` 注册，确定性 filePc 与后续重协商全部可用）；生成新邀请会替换并关闭旧的未决邀请；应答码只应用到匹配 `offerId`/房间/目标 的邀请，贴错、损坏、超限、版本不符或贴了自己的码都只提示并保留原邀请。等待人工回传期间不启动 15 秒 ICE 看门狗；应答应用后恢复常规看门狗。装得下时用模块的 `signalQrDataUrl` 本地生成二维码；装不下仍可纯文本复制，两者等价。码体积取决于候选数量，不承诺 300–500 字符，也不承诺对称型 NAT 打通（无 TURN）。
 
 ### 3.2 超高码率音视频调优链路
 

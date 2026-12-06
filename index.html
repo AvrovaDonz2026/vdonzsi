@@ -849,6 +849,7 @@
 
     .badge.ok { color: var(--success); }
     .badge.wait { color: var(--warn); }
+    .badge.retry { color: var(--warn); }
     .badge.err { color: var(--danger); }
 
     /* Telemetry Grid */
@@ -1062,6 +1063,12 @@
       </div>
       <div class="room-input-row">
         <input type="text" class="input" id="roomInput" placeholder="输入或生成 10 个随机单词助记密钥（如 amber-cedar-linen-...）" spellcheck="false" autocomplete="off">
+        <select class="select" id="signalSelect" style="max-width: 230px;" title="选择信令方式">
+          <option value="tracker" selected>信令：多 Tracker（默认）</option>
+          <option value="mqtt">信令：MQTT over WSS</option>
+          <option value="nostr">信令：Nostr 中继</option>
+          <option value="manual">信令：手动码（离线 QR）</option>
+        </select>
         <button class="btn btn-sm" id="copyRoomBtn">复制密钥</button>
       </div>
     </div>
@@ -1101,6 +1108,18 @@
           <div class="controls-row">
             <button class="btn btn-sm" id="resetTrackersBtn">恢复默认</button>
             <button class="btn btn-sm btn-primary" id="saveTrackersBtn">保存列表</button>
+          </div>
+        </div>
+        <div class="controls-row" style="margin-top: 18px; gap: 14px; align-items: flex-start; flex-wrap: wrap;">
+          <div style="flex: 1; min-width: 260px;">
+            <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 6px;">MQTT over WSS Broker（每行一个，选「MQTT」时使用）</div>
+            <textarea class="textarea" id="mqttConfigInput" style="min-height: 90px;" spellcheck="false"></textarea>
+            <button class="btn btn-sm" id="saveMqttBtn" style="margin-top: 6px;">保存 MQTT 列表</button>
+          </div>
+          <div style="flex: 1; min-width: 260px;">
+            <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 6px;">Nostr 中继（每行一个 wss://，选「Nostr」时使用）</div>
+            <textarea class="textarea" id="nostrConfigInput" style="min-height: 90px;" spellcheck="false"></textarea>
+            <button class="btn btn-sm" id="saveNostrBtn" style="margin-top: 6px;">保存 Nostr 列表</button>
           </div>
         </div>
       </div>
@@ -1251,6 +1270,36 @@
         </div>
       </div>
 
+      <!-- Manual Signaling Panel (only in signal=manual rooms) -->
+      <div class="card hidden" id="manualPanel">
+        <div class="card-title">
+          <span>手动信令码</span>
+          <button class="btn btn-sm" id="manualResetBtn">重置</button>
+        </div>
+        <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 10px;">
+          ① 点「生成邀请码」，把文本（或二维码）发给对方；② 对方点「应用邀请码」，应答码会自动生成，回传给你；③ 你点「应用应答码」完成直连。全程不连任何信令服务器（ICE 仍可能查询 STUN 探测公网地址）。
+        </div>
+
+        <div style="font-size: 12px; font-weight: 600; margin-bottom: 4px;">邀请码（Offer → 对方）</div>
+        <textarea class="textarea" id="manualOfferCode" style="min-height: 84px; font-size: 11px;" spellcheck="false" placeholder="尚未生成"></textarea>
+        <div style="font-size: 11px; color: var(--text-muted); margin-top: 3px;" id="manualOfferHint"></div>
+        <img id="manualOfferQr" class="hidden" alt="邀请码二维码" style="width: 100%; max-width: 320px; height: auto; margin-top: 6px; image-rendering: pixelated;">
+        <div class="controls-row" style="margin-top: 6px;">
+          <button class="btn btn-sm btn-primary" id="manualGenOfferBtn">生成邀请码</button>
+          <button class="btn btn-sm" id="manualCopyOfferBtn">复制邀请码</button>
+          <button class="btn btn-sm btn-blue" id="manualApplyOfferBtn">应用邀请码</button>
+        </div>
+
+        <div style="font-size: 12px; font-weight: 600; margin: 12px 0 4px;">应答码（Answer → 回传）</div>
+        <textarea class="textarea" id="manualAnswerCode" style="min-height: 84px; font-size: 11px;" spellcheck="false" placeholder="收到对方邀请码并应用后自动生成"></textarea>
+        <div style="font-size: 11px; color: var(--text-muted); margin-top: 3px;" id="manualAnswerHint"></div>
+        <img id="manualAnswerQr" class="hidden" alt="应答码二维码" style="width: 100%; max-width: 320px; height: auto; margin-top: 6px; image-rendering: pixelated;">
+        <div class="controls-row" style="margin-top: 6px;">
+          <button class="btn btn-sm btn-blue" id="manualApplyAnswerBtn">应用应答码</button>
+          <button class="btn btn-sm" id="manualCopyAnswerBtn">复制应答码</button>
+        </div>
+      </div>
+
       <!-- Real-time Telemetry -->
       <div class="card">
         <div class="card-title">
@@ -1294,12 +1343,21 @@
       </div>
 
       <!-- Multi-Tracker Signaling Status -->
-      <div class="card">
+      <div class="card" id="trackerStatusCard">
         <div class="card-title">
           <span>并行 Tracker 信令状态</span>
           <span style="font-family: var(--mono); font-size: 11px; color: var(--text-muted);" id="trackerSummary">0/0</span>
         </div>
         <div class="tracker-list" id="trackerStatusList"></div>
+      </div>
+
+      <!-- MQTT / Nostr Signaling Status -->
+      <div class="card hidden" id="signalStatusCard">
+        <div class="card-title">
+          <span id="signalStatusTitle">信令节点状态</span>
+          <span style="font-family: var(--mono); font-size: 11px; color: var(--text-muted);" id="signalSummary">0/0</span>
+        </div>
+        <div class="tracker-list" id="signalStatusList"></div>
       </div>
     </aside>
   </main>
@@ -1333,6 +1391,11 @@
 
       const ICE_GATHER_TIMEOUT_MS = 2800;
       const P2P_CONNECT_TIMEOUT_MS = 15000;
+      const TRACKER_CONNECT_TIMEOUT_MS = 10000; // Bounded per-attempt WS CONNECTING deadline
+      const TRACKER_RETRY_BASE_MS = 2000; // Exponential backoff base on transport failure
+      const TRACKER_RETRY_MAX_MS = 15000; // Backoff cap, plus 0~50% jitter
+      const TRACKER_STABLE_MS = 8000; // OPEN held this long resets the backoff ladder
+      const DISCOVERY_TIMEOUT_MS = 20000; // Room lookup notice, distinct from ICE watchdog
       const FILE_CHANNEL_COUNT = 4; // 4 parallel binary DataChannels on dedicated filePc
       const MAX_CONCURRENT_FILES = 2; // Up to 2 files transmitting simultaneously
       const FILE_CHUNK_SIZE = 64 * 1024; // 64KB chunks
@@ -1340,6 +1403,12 @@
       const FILE_HIGH_WATERMARK = 1024 * 1024; // 1MB backpressure pause per lane
       const FILE_LOW_WATERMARK = 256 * 1024; // 256KB resume threshold per lane
       const STORAGE_KEY_TRACKERS = 'v_donz_si_trackers_v2';
+      const STORAGE_KEY_MQTT = 'v_donz_si_mqtt_v1';
+      const STORAGE_KEY_NOSTR = 'v_donz_si_nostr_v1';
+      // Manual code envelope: 'VD1' magic + version byte + flags byte + CRC32 + deflate-raw/base64 payload
+      const MANUAL_CODE_PREFIX = 'VD1:';
+      const MANUAL_CODE_MAX_BYTES = 128 * 1024; // Bounded decompressed SDP payload
+      const SIGNAL_METHODS = ['tracker', 'mqtt', 'nostr', 'manual'];
 
       // ============================================================
       // 2. App State
@@ -1350,15 +1419,27 @@
         roomId: '',
         infoHash: '',
         peerId: generatePeerId(),
+        runId: 0, // Active tracker session identity; bumped by startTrackers, guards stale callbacks
+        signalMethod: 'tracker', // 'tracker' | 'mqtt' | 'nostr' | 'manual'
+        signalEntries: new Map(), // method -> Map(url -> { socket, timer, retryTimer, ... } for mqtt/nostr)
+        signalRoom: null, // createSignalRoom() handle {topic, seal, open} for mqtt/nostr
+        signalHellosSeen: new Map(), // peerId -> timestamp, dedup hello across endpoints
+        pendingSignalOffers: new Map(), // remoteId -> { pc, dcCtrl, offerId, expiry, run }
+        manualPending: null, // { offerId, pc, dcCtrl } single pending manual invite
+        manualAppliedOffers: new Set(), // Offer IDs already consumed
         trackers: loadTrackers(),
-        sockets: new Map(), // url -> { ws, status, timer }
-        pendingOffers: new Map(), // offerId -> { pc, dcCtrl, dcFile, createdAt }
+        sockets: new Map(), // url -> { ws, status, timer, retryTimer, consecutiveFailures, openedAt, runId }
+        pendingOffers: new Map(), // offerId -> { pc, dcCtrl, offer, createdAt }
         peers: new Map(), // remotePeerId -> PeerSession
         localStream: null,
         isMuted: false,
         isCamOff: false,
         statsTimer: null,
         announceTimer: null,
+        discoveryTimer: null,
+        discoveryFired: false,
+        discoveryHadProgress: false,
+        offerBatchPromise: null, // Coalesces concurrent on-open offer generation
         lastBytes: 0,
         lastStatsTime: 0,
         transfers: new Map(), // transferId -> transferObj
@@ -1439,6 +1520,29 @@
         transferList: $('transferList'),
         trackerSummary: $('trackerSummary'),
         trackerStatusList: $('trackerStatusList'),
+        signalSelect: $('signalSelect'),
+        trackerStatusCard: $('trackerStatusCard'),
+        signalStatusCard: $('signalStatusCard'),
+        signalStatusTitle: $('signalStatusTitle'),
+        signalSummary: $('signalSummary'),
+        signalStatusList: $('signalStatusList'),
+        saveMqttBtn: $('saveMqttBtn'),
+        saveNostrBtn: $('saveNostrBtn'),
+        mqttConfigInput: $('mqttConfigInput'),
+        nostrConfigInput: $('nostrConfigInput'),
+        manualPanel: $('manualPanel'),
+        manualOfferCode: $('manualOfferCode'),
+        manualAnswerCode: $('manualAnswerCode'),
+        manualOfferQr: $('manualOfferQr'),
+        manualAnswerQr: $('manualAnswerQr'),
+        manualOfferHint: $('manualOfferHint'),
+        manualAnswerHint: $('manualAnswerHint'),
+        manualGenOfferBtn: $('manualGenOfferBtn'),
+        manualApplyOfferBtn: $('manualApplyOfferBtn'),
+        manualApplyAnswerBtn: $('manualApplyAnswerBtn'),
+        manualCopyOfferBtn: $('manualCopyOfferBtn'),
+        manualCopyAnswerBtn: $('manualCopyAnswerBtn'),
+        manualResetBtn: $('manualResetBtn'),
         toastWrap: $('toastWrap')
       };
 
@@ -1725,6 +1829,30 @@
         });
       }
 
+      // Out-of-band (manual codes) ICE gathering: candidates either gather fully,
+      // or a clearly bounded long wait yields a marked PARTIAL set — a timeout is
+      // never labelled "complete".
+      const MANUAL_ICE_GATHER_TIMEOUT_MS = 12000;
+
+      function waitForIceGatheringManual(pc) {
+        if (pc.iceGatheringState === 'complete') return Promise.resolve(true);
+        return new Promise((resolve) => {
+          let done = false;
+          const finish = (complete) => {
+            if (done) return;
+            done = true;
+            pc.removeEventListener('icegatheringstatechange', onState);
+            clearTimeout(timer);
+            resolve(complete);
+          };
+          const onState = () => {
+            if (pc.iceGatheringState === 'complete') finish(true);
+          };
+          const timer = setTimeout(() => finish(false), MANUAL_ICE_GATHER_TIMEOUT_MS);
+          pc.addEventListener('icegatheringstatechange', onState);
+        });
+      }
+
       // ============================================================
       // 6a. Multi-Person Adaptive Video Grid Manager
       // ============================================================
@@ -1846,8 +1974,11 @@
         state.peers.set(remotePeerId, session);
         updatePeerCount();
 
-        // Start 15s strict P2P watchdog
-        session.watchdog = setTimeout(() => {
+        // Start 15s strict P2P watchdog — deferred in manual mode only while an
+        // invite is outstanding for a human-typed answer (no short 15s failure).
+        // After the answer applies, the normal watchdog runs.
+        const deferWatchdog = state.signalMethod === 'manual' && !session.connected;
+        session.watchdog = deferWatchdog ? null : setTimeout(() => {
           if (!session.connected && pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') {
             triggerP2pFailure(session, 'ICE 打洞超时 (15s)');
           }
@@ -1882,7 +2013,22 @@
             session.remoteStream.addTrack(ev.track);
           }
           const shortPeer = remotePeerId.slice(-5);
-          upsertVideoTile('peer_' + remotePeerId, session.remoteStream, '远端 · ' + shortPeer, false);
+          // Alternate file-only rooms negotiate sendrecv slots up front, so a
+          // muted/blank track can arrive long before the sender starts. Don't
+          // render a blank tile until this track is live; the tile appears on
+          // the first unmute instead.
+          if (ev.track.muted) {
+            const showWhenLive = () => {
+              if (!isCurrentPeerSession(session)) return;
+              upsertVideoTile('peer_' + remotePeerId, session.remoteStream, '远端 · ' + shortPeer, false);
+            };
+            ev.track.addEventListener('unmute', showWhenLive, { once: true });
+            ev.track.addEventListener('ended', () => {
+              ev.track.removeEventListener('unmute', showWhenLive);
+            }, { once: true });
+          } else {
+            upsertVideoTile('peer_' + remotePeerId, session.remoteStream, '远端 · ' + shortPeer, false);
+          }
           ev.track.onended = () => {
             if (!isCurrentPeerSession(session)) return;
             if (session.remoteStream) {
@@ -1977,8 +2123,10 @@
         dc.onopen = () => {
           if (!isCurrentPeerSession(session)) return;
           updateFileChannelBadge();
-          // If we already have a local stream and tracks weren't in initial SDP, renegotiate
-          if (state.localStream && state.mode === 'push') {
+          // If we already have a local stream and tracks weren't in initial SDP, renegotiate.
+          // Alternate modes negotiated sendrecv slots at offer time and already
+          // replaced tracks — adding tracks here would create extra m-lines, so skip.
+          if (state.localStream && state.mode === 'push' && state.signalMethod === 'tracker') {
             attachStreamToPc(session.pc, state.localStream);
             renegotiateWithPeer(session);
           }
@@ -2378,8 +2526,14 @@
 
       // ============================================================
       // 8. Multi-Tracker WebTorrent WebSocket Signaling
+      //    Active-room reconnect (bounded deadline, backoff+jitter,
+      //    one pending retry per node) + room lookup timeout notice.
       // ============================================================
-      async function createOfferBatch(count = 2) {
+      function isCurrentRun(runId) {
+        return state.mode !== 'home' && runId === state.runId;
+      }
+
+      async function createOfferBatch(count = 2, runId = state.runId) {
         const offers = [];
         const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
 
@@ -2392,24 +2546,46 @@
             attachStreamToPc(pc, state.localStream);
           }
 
-          const offer = await pc.createOffer({
-            offerToReceiveAudio: true,
-            offerToReceiveVideo: true
-          });
-          offer.sdp = mungeSdpForHighBitrate(offer.sdp, bitrateKbps, els.chkProAudio.checked);
-          await pc.setLocalDescription(offer);
-          await waitForIceGathering(pc);
-
-          state.pendingOffers.set(offerId, { pc, dcCtrl, createdAt: Date.now() });
-          offers.push({
-            offer_id: offerId,
-            offer: {
-              type: 'offer',
-              sdp: pc.localDescription.sdp
+          try {
+            const offer = await pc.createOffer({
+              offerToReceiveAudio: true,
+              offerToReceiveVideo: true
+            });
+            offer.sdp = mungeSdpForHighBitrate(offer.sdp, bitrateKbps, els.chkProAudio.checked);
+            await pc.setLocalDescription(offer);
+            await waitForIceGathering(pc);
+            if (!isCurrentRun(runId)) {
+              try { pc.close(); } catch (_) {}
+              return null;
             }
-          });
+
+            const payload = {
+              offer_id: offerId,
+              offer: {
+                type: 'offer',
+                sdp: pc.localDescription.sdp
+              }
+            };
+            state.pendingOffers.set(offerId, { pc, dcCtrl, offer: payload, createdAt: Date.now() });
+            offers.push(payload);
+          } catch (err) {
+            console.warn('createOfferBatch error:', err);
+            try { pc.close(); } catch (_) {}
+          }
         }
         return offers;
+      }
+
+      // Fill the pool back to 2 usable pending offers and hand back their payloads.
+      async function refreshPendingOffers(runId) {
+        pruneOldOffers();
+        if (!isCurrentRun(runId)) return [];
+        const needed = Math.max(0, 2 - state.pendingOffers.size);
+        if (needed > 0) {
+          const fresh = await createOfferBatch(needed, runId);
+          if (!fresh) return [];
+        }
+        return Array.from(state.pendingOffers.values()).map((p) => p.offer);
       }
 
       function pruneOldOffers() {
@@ -2422,36 +2598,132 @@
         }
       }
 
+      // Room lookup timeout: no connected peer yet and no signaling progress.
+      // Distinguishes "no tracker at all" from "tracker online but no peer".
+      function armDiscoveryNotice(runId) {
+        stopDiscoveryNotice();
+        state.discoveryFired = false;
+        state.discoveryHadProgress = false;
+        state.discoveryTimer = setTimeout(() => {
+          if (!isCurrentRun(runId)) return;
+          state.discoveryFired = true;
+          renderDiscoveryNotice(runId);
+        }, DISCOVERY_TIMEOUT_MS);
+      }
+
+      function stopDiscoveryNotice() {
+        clearTimeout(state.discoveryTimer);
+        state.discoveryTimer = null;
+        state.discoveryFired = false;
+        state.discoveryHadProgress = false;
+      }
+
+      function renderDiscoveryNotice(runId) {
+        if (!state.discoveryFired || !isCurrentRun(runId)) return;
+        if (state.discoveryHadProgress || state.peers.size > 0) return;
+        const methodLabel = state.signalMethod === 'mqtt' ? 'MQTT'
+          : state.signalMethod === 'nostr' ? 'Nostr'
+          : 'Tracker';
+        const { ok } = state.signalMethod === 'tracker' ? countTrackerStatus() : countSignalStatus(state.signalMethod);
+        if (ok === 0) {
+          setGlobalStatus(`寻址超时：无在线 ${methodLabel}，正在重连…`, 'error');
+        } else {
+          setGlobalStatus(`寻址超时：未发现同房间对端，继续通过 ${methodLabel} 寻址…`, 'warn');
+        }
+      }
+
+      function countSignalStatus(method) {
+        const entries = state.signalEntries.get(method);
+        let ok = 0;
+        if (entries) entries.forEach((entry) => {
+          if (entry.runId === state.runId && entry.status === 'ok') ok++;
+        });
+        return { ok };
+      }
+
+      function countTrackerStatus() {
+        let ok = 0;
+        state.sockets.forEach((entry) => {
+          if (entry.status === 'ok') ok++;
+        });
+        return { ok };
+      }
+
+      // Signaling progress (Offer/Answer arrived) clears the lookup notice;
+      // it re-arms only via armDiscoveryNotice on room entry / restart / retry.
+      function noteSignalingProgress(runId) {
+        if (!isCurrentRun(runId)) return;
+        state.discoveryHadProgress = true;
+        clearTimeout(state.discoveryTimer);
+        state.discoveryTimer = null;
+        if (state.discoveryFired) {
+          state.discoveryFired = false;
+          if (!hasConnectedPeer()) setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
+        }
+      }
+
+      function hasConnectedPeer() {
+        return Array.from(state.peers.values()).some((s) => s.connected);
+      }
+
       async function startTrackers() {
         stopTrackers();
+        const runId = ++state.runId;
         state.infoHash = await computeInfoHash(state.roomId);
+        if (!isCurrentRun(runId)) return;
         renderTrackerList();
         setGlobalStatus('正在通过多 Tracker 寻址…', 'warn');
 
-        const offers = await createOfferBatch(2);
+        const offers = await createOfferBatch(2, runId);
+        if (!isCurrentRun(runId)) return;
 
         state.trackers.forEach((url) => {
-          connectSingleTracker(url, offers);
+          connectSingleTracker(url, runId);
         });
 
-        // Periodic re-announce every 25s for late joiners
+        armDiscoveryNotice(runId);
+
+        // Periodic re-announce every 25s for late joiners: top the pool back
+        // up to 2 usable offers, then send the newest batch to open sockets.
         state.announceTimer = setInterval(async () => {
           if (state.mode === 'home') return;
-          pruneOldOffers();
-          const needed = Math.max(1, 2 - state.pendingOffers.size);
-          const freshOffers = await createOfferBatch(needed);
-          state.sockets.forEach((entry) => {
-            if (entry.ws && entry.ws.readyState === WebSocket.OPEN) {
-              sendAnnounce(entry.ws, freshOffers);
-            }
-          });
+          const runId = state.runId;
+          await refreshPendingOffers(runId);
+          if (!isCurrentRun(runId)) return;
+          announcePayloads(runId, newestOfferPayloads(2));
         }, 25000);
       }
 
-      function connectSingleTracker(url, initialOffers) {
-        const entry = { ws: null, status: 'wait', timer: null };
-        state.sockets.set(url, entry);
+      function scheduleTrackerRetry(url, runId) {
+        const entry = state.sockets.get(url);
+        if (!entry || entry.runId !== runId) return;
+        if (entry.retryTimer || state.mode === 'home') return;
+
+        entry.status = 'retry';
+        entry.consecutiveFailures = (entry.consecutiveFailures || 0) + 1;
+        const attempt = Math.max(0, entry.consecutiveFailures - 1);
+        const backoff = Math.min(TRACKER_RETRY_MAX_MS, TRACKER_RETRY_BASE_MS * Math.pow(2, attempt));
+        const delay = Math.round(backoff * (1 + Math.random() * 0.5));
         renderTrackerList();
+
+        entry.retryTimer = setTimeout(() => {
+          entry.retryTimer = null;
+          if (!isCurrentRun(runId)) return;
+          connectSingleTracker(url, runId);
+        }, delay);
+      }
+
+      function connectSingleTracker(url, runId) {
+        // Reconnect lands here; the entry keeps its backoff counter.
+        const existing = state.sockets.get(url);
+        const entry = existing || { ws: null, status: 'wait', timer: null, retryTimer: null, consecutiveFailures: 0, runId };
+        if (!existing) state.sockets.set(url, entry);
+        entry.runId = runId;
+        renderTrackerList();
+
+        if (entry.ws) {
+          try { entry.ws.onclose = null; entry.ws.onerror = null; entry.ws.onmessage = null; entry.ws.onopen = null; entry.ws.close(); } catch (_) {}
+        }
 
         let ws;
         try {
@@ -2459,14 +2731,31 @@
         } catch (_) {
           entry.status = 'err';
           renderTrackerList();
+          scheduleTrackerRetry(url, runId);
           return;
         }
         entry.ws = ws;
+        entry.status = 'wait';
+        entry.openedAt = 0;
+
+        // Bounded CONNECTING deadline: never wait on a hung socket forever.
+        entry.timer = setTimeout(() => {
+          if (entry.ws === ws && ws.readyState !== WebSocket.OPEN) {
+            entry.status = 'err';
+            try { ws.onopen = null; ws.onerror = null; ws.close(); } catch (_) {}
+            renderTrackerList();
+            scheduleTrackerRetry(url, runId);
+          }
+        }, TRACKER_CONNECT_TIMEOUT_MS);
 
         ws.onopen = () => {
+          if (entry.ws !== ws || entry.runId !== runId) return;
+          clearTimeout(entry.timer);
           entry.status = 'ok';
+          entry.openedAt = Date.now();
           renderTrackerList();
-          sendAnnounce(ws, initialOffers);
+          renderDiscoveryNotice(runId);
+          ensureOffersAndAnnounce(runId).catch(() => {});
         };
 
         ws.onmessage = async (ev) => {
@@ -2477,7 +2766,7 @@
 
           // Incoming Offer from remote peer
           if (msg.offer && msg.offer_id && msg.peer_id) {
-            await handleIncomingOffer(ws, msg);
+            await handleIncomingOffer(ws, msg, entry);
           }
           // Incoming Answer to one of our pending offers
           else if (msg.answer && msg.offer_id && msg.peer_id) {
@@ -2486,14 +2775,65 @@
         };
 
         ws.onerror = () => {
+          if (entry.ws !== ws || entry.runId !== runId) return;
           entry.status = 'err';
           renderTrackerList();
         };
 
         ws.onclose = () => {
+          if (entry.ws !== ws || entry.runId !== runId) return;
+          clearTimeout(entry.timer);
           if (entry.status !== 'err') entry.status = 'err';
+          // A connection held >=8s resets the backoff ladder; instant
+          // open-then-close does not (no hot loop for flapping hosts).
+          if (entry.openedAt && Date.now() - entry.openedAt >= TRACKER_STABLE_MS) {
+            entry.consecutiveFailures = 0;
+          }
+          entry.openedAt = 0;
           renderTrackerList();
+          renderDiscoveryNotice(runId);
+          // Only retry while this run is still active; the per-run stop path
+          // closes the socket with handlers nulled so this never fires stale.
+          if (state.mode !== 'home' && entry.runId === state.runId) {
+            scheduleTrackerRetry(url, runId);
+          }
         };
+      }
+
+      function newestOfferPayloads(count) {
+        return Array.from(state.pendingOffers.values())
+          .sort((a, b) => b.createdAt - a.createdAt)
+          .slice(0, count)
+          .map((p) => p.offer);
+      }
+
+      function announcePayloads(runId, payloads) {
+        if (!payloads.length) return;
+        state.sockets.forEach((entry) => {
+          if (entry.runId === runId && entry.ws && entry.ws.readyState === WebSocket.OPEN) {
+            sendAnnounce(entry.ws, payloads);
+          }
+        });
+      }
+
+      // Announce the newest usable pending offers (max 2). If the pool ran dry
+      // (all consumed/expired), coalesce ONE fresh batch across sockets and
+      // announce promptly instead of waiting for the next 25s tick.
+      async function ensureOffersAndAnnounce(runId) {
+        pruneOldOffers();
+        let payloads = newestOfferPayloads(2);
+        if (!payloads.length) {
+          if (!isCurrentRun(runId)) return;
+          if (!state.offerBatchPromise) {
+            state.offerBatchPromise = createOfferBatch(2, runId).finally(() => {
+              state.offerBatchPromise = null;
+            });
+          }
+          await state.offerBatchPromise;
+          if (!isCurrentRun(runId)) return;
+          payloads = newestOfferPayloads(2);
+        }
+        announcePayloads(runId, payloads);
       }
 
       function sendAnnounce(ws, offers) {
@@ -2513,11 +2853,13 @@
         } catch (_) {}
       }
 
-      async function handleIncomingOffer(ws, msg) {
+      async function handleIncomingOffer(ws, msg, entry) {
         const remoteId = msg.peer_id;
         // Deduplicate: already connected or connecting to this peer
         if (state.peers.has(remoteId)) return;
 
+        const runId = state.runId;
+        noteSignalingProgress(runId);
         const pc = createPeerConnection(remoteId);
         const session = bindPeerSession(remoteId, pc, null, 'inbound');
 
@@ -2538,6 +2880,20 @@
           if (!isCurrentPeerSession(session)) return;
           await waitForIceGathering(pc);
           if (!isCurrentPeerSession(session)) return;
+
+          // The tracker socket may have died while we waited for SDP/ICE:
+          // WebSocket.send on CLOSING/CLOSED silently drops. Only declare
+          // handshake progress over a socket that is still ours and OPEN.
+          // Identity by entry reference, not ws.url (browsers normalize it).
+          if (!isCurrentRun(runId) || !entry || entry.ws !== ws ||
+            ws.readyState !== WebSocket.OPEN) {
+            if (!session.connected) {
+              // Handshake never completed: free only this provisional session so
+              // a fresh offer after reconnect is not deduped forever.
+              cleanupPeer(remoteId, session);
+            }
+            return;
+          }
 
           ws.send(JSON.stringify({
             action: 'announce',
@@ -2563,6 +2919,8 @@
         const remoteId = msg.peer_id;
         const pending = state.pendingOffers.get(msg.offer_id);
         if (!pending) return;
+        const answerRunId = state.runId;
+        noteSignalingProgress(answerRunId);
 
         const existing = state.peers.get(remoteId);
         const replaceInbound = existing && existing.direction === 'inbound' &&
@@ -2582,6 +2940,12 @@
           const answerSdp = mungeSdpForHighBitrate(msg.answer.sdp, bitrateKbps, els.chkProAudio.checked);
           await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
           if (!isCurrentPeerSession(session)) return;
+          if (!session.connected && !isCurrentRun(answerRunId)) {
+            // Room switched mid-handshake: this provisional outbound session can
+            // never send an announce again; free it so the new room is clean.
+            cleanupPeer(remoteId, session);
+            return;
+          }
           if (!session.connected) setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
         } catch (err) {
           if (isCurrentPeerSession(session)) {
@@ -2592,10 +2956,21 @@
       }
 
       function stopTrackers() {
+        state.runId++; // Invalidate every socket/async callback of the previous run
         clearInterval(state.announceTimer);
         state.announceTimer = null;
+        stopDiscoveryNotice();
         state.sockets.forEach((entry) => {
-          try { entry.ws && entry.ws.close(); } catch (_) {}
+          clearTimeout(entry.timer);
+          clearTimeout(entry.retryTimer);
+          const ws = entry.ws;
+          if (ws) {
+            ws.onopen = null;
+            ws.onmessage = null;
+            ws.onerror = null;
+            ws.onclose = null;
+            try { ws.close(); } catch (_) {}
+          }
         });
         state.sockets.clear();
         state.pendingOffers.forEach((p) => {
@@ -2609,9 +2984,9 @@
         let okCount = 0;
         state.trackers.forEach((url) => {
           const entry = state.sockets.get(url);
-          const st = entry ? entry.status : 'wait';
+          const st = entry && entry.runId === state.runId ? entry.status : 'wait';
           if (st === 'ok') okCount++;
-          const label = st === 'ok' ? '已连接' : st === 'err' ? '离线' : '连接中';
+          const label = st === 'ok' ? '已连接' : st === 'err' ? '离线' : st === 'retry' ? '重连中' : '连接中';
           const shortUrl = url.replace(/^wss?:\/\//, '');
           const div = document.createElement('div');
           div.className = 'tracker-item';
@@ -2644,8 +3019,33 @@
         };
       }
 
+      // Attach a freshly captured stream to a PC whose sendrecv transceivers
+      // were negotiated at offer time (alternate modes): replaceTrack per slot,
+      // never addTrack/renegotiate — slots already exist, no new m-lines.
+      function replaceTracksOnNegotiatedPc(pc, stream) {
+        let videoDone = false;
+        let audioDone = false;
+        pc.getTransceivers().forEach((tr) => {
+          const kind = (tr.receiver && tr.receiver.track && tr.receiver.track.kind) ||
+            (tr.sender && tr.sender.track && tr.sender.track.kind);
+          if (kind === 'video' && !videoDone) {
+            videoDone = true;
+            const track = stream.getVideoTracks()[0];
+            try { tr.sender.replaceTrack(track || null).catch(() => {}); } catch (_) {}
+          } else if (kind === 'audio' && !audioDone) {
+            audioDone = true;
+            const track = stream.getAudioTracks()[0];
+            try { tr.sender.replaceTrack(track || null).catch(() => {}); } catch (_) {}
+          }
+        });
+        applyCodecPreference(pc);
+        applyLiveSenderBitrate(pc);
+      }
+
       async function startMedia(sourceType) {
-        stopLocalMedia();
+        const startedRunId = state.runId;
+        const prevStream = state.localStream;
+        if (prevStream) prevStream.getTracks().forEach((t) => { t.onended = null; });
         const [w, h] = els.selResolution.value.split('x').map(Number);
         const fps = parseInt(els.selFps.value, 10) || 60;
 
@@ -2665,6 +3065,14 @@
             });
           }
 
+          // Capture resolved after the user left the room / room switched:
+          // stop the new stream immediately, never render it into a new room.
+          if (startedRunId !== state.runId || state.mode === 'home') {
+            stream.getTracks().forEach((t) => t.stop());
+            return;
+          }
+
+          if (prevStream) stopLocalMedia();
           state.localStream = stream;
           state.isMuted = false;
           state.isCamOff = false;
@@ -2680,20 +3088,25 @@
             t.onended = () => stopLocalMedia();
           });
 
-          // Attach to all connected peers & renegotiate
+          // Attach to connected peers. Tracker mode keeps its addTrack +
+          // renegotiate flow (legacy SDP without pre-negotiated slots);
+          // alternate modes use the pre-negotiated sendrecv slots.
           state.peers.forEach((session) => {
-            attachStreamToPc(session.pc, stream);
-            renegotiateWithPeer(session);
+            if (state.signalMethod === 'tracker') {
+              attachStreamToPc(session.pc, stream);
+              renegotiateWithPeer(session);
+            } else {
+              replaceTracksOnNegotiatedPc(session.pc, stream);
+            }
           });
 
-          // Also refresh pending offers so new joiners get the stream immediately
-          if (state.mode === 'push') {
-            const freshOffers = await createOfferBatch(2);
-            state.sockets.forEach((entry) => {
-              if (entry.ws && entry.ws.readyState === WebSocket.OPEN) {
-                sendAnnounce(entry.ws, freshOffers);
-              }
-            });
+          // Tracker mode refreshes pending offers so new joiners get the stream
+          // immediately; alternate modes never touch Tracker pendingOffers.
+          if (state.mode === 'push' && state.signalMethod === 'tracker') {
+            const runId = state.runId;
+            const freshOffers = await createOfferBatch(2, runId);
+            if (!freshOffers) return;
+            announcePayloads(runId, newestOfferPayloads(2));
           }
 
           showToast(sourceType === 'screen' ? '屏幕共享已开启' : '摄像头已开启', 'ok');
@@ -2819,39 +3232,875 @@
       }
 
       // ============================================================
+      // 10a. Alternative Signaling: MQTT / Nostr / Manual Codes
+      // ============================================================
+
+      // --- Manual code codec: deflate-raw + base64 + CRC32 (corruption only, not auth) ---
+      function crc32(bytes) {
+        let table = crc32._t;
+        if (!table) {
+          table = crc32._t = new Uint32Array(256);
+          for (let i = 0; i < 256; i++) {
+            let c = i;
+            for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+            table[i] = c >>> 0;
+          }
+        }
+        let crc = 0xFFFFFFFF;
+        for (let i = 0; i < bytes.length; i++) crc = table[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8);
+        return (crc ^ 0xFFFFFFFF) >>> 0;
+      }
+
+      function bytesToBase64(bytes) {
+        let bin = '';
+        const chunk = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunk) {
+          bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+        }
+        return btoa(bin);
+      }
+
+      function base64ToBytes(b64) {
+        const bin = atob(b64);
+        const out = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+        return out;
+      }
+
+      // Room fingerprint: short SHA-1 tag of the normalized room id. Manual codes
+      // carry it so an old/mistyped code is rejected in a different room.
+      async function roomFingerprint(roomId) {
+        const buf = await crypto.subtle.digest('SHA-1', new TextEncoder().encode('v-donz-si-v1:' + normalizeRoomToken(roomId)));
+        return Array.from(new Uint8Array(buf)).slice(0, 4).map((b) => b.toString(16).padStart(2, '0')).join('');
+      }
+
+      async function encodeManualCode(obj) {
+        const text = JSON.stringify(obj);
+        const cs = new CompressionStream('deflate-raw');
+        const writer = cs.writable.getWriter();
+        writer.write(new TextEncoder().encode(text));
+        writer.close();
+        const chunks = [];
+        const reader = cs.readable.getReader();
+        let total = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > MANUAL_CODE_MAX_BYTES) throw new Error('manual-code-too-large');
+          chunks.push(value);
+        }
+        const payload = new Uint8Array(total);
+        let off = 0;
+        for (const c of chunks) { payload.set(c, off); off += c.byteLength; }
+        const crc = crc32(payload);
+        const crcBytes = new Uint8Array([(crc >>> 24) & 0xFF, (crc >>> 16) & 0xFF, (crc >>> 8) & 0xFF, crc & 0xFF]);
+        const full = new Uint8Array(4 + crcBytes.length + payload.length);
+        full.set([0x56, 0x44, 0x01, 0x00], 0); // 'VD' + version + flags
+        full.set(crcBytes, 4);
+        full.set(payload, 8);
+        return MANUAL_CODE_PREFIX + bytesToBase64(full).replace(/=+$/, '');
+      }
+
+      async function decodeManualCode(code) {
+        const raw = String(code || '').trim();
+        if (!raw.startsWith(MANUAL_CODE_PREFIX)) throw new Error('bad-prefix');
+        let b64 = raw.slice(MANUAL_CODE_PREFIX.length).replace(/\s+/g, '');
+        if (b64.length > Math.ceil((MANUAL_CODE_MAX_BYTES + 8) * 4 / 3) + 4) throw new Error('code-too-large');
+        const bytes = base64ToBytes(b64);
+        if (bytes.length < 9 || bytes[0] !== 0x56 || bytes[1] !== 0x44) throw new Error('bad-magic');
+        const version = bytes[2];
+        if (version !== 1) throw new Error('unsupported-version');
+        const crc = (bytes[4] << 24) | (bytes[5] << 16) | (bytes[6] << 8) | bytes[7];
+        const payload = bytes.subarray(8);
+        if (payload.length > MANUAL_CODE_MAX_BYTES) throw new Error('payload-too-large');
+        if ((crc32(payload) >>> 0) !== (crc >>> 0)) throw new Error('corrupted');
+
+        const ds = new DecompressionStream('deflate-raw');
+        const writer = ds.writable.getWriter();
+        const chunks = [];
+        let total = 0;
+        const reader = ds.readable.getReader();
+        let inflateFailed = false;
+        reader.read().then(function pump({ done, value }) {
+          if (done) return;
+          total += value.byteLength;
+          if (total <= MANUAL_CODE_MAX_BYTES) chunks.push(value);
+          return reader.read().then(pump);
+        }).catch(() => { inflateFailed = true; });
+        writer.write(payload);
+        try { await writer.close(); } catch (_) { inflateFailed = true; }
+        await new Promise((r) => setTimeout(r, 0));
+        if (inflateFailed || total > MANUAL_CODE_MAX_BYTES) throw new Error('decompressed-too-large');
+        const out = new Uint8Array(total);
+        let off = 0;
+        for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+        const obj = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(out));
+        if (!obj || obj.v !== 1) throw new Error('bad-envelope');
+        return obj;
+      }
+
+      // QR is optional; writes land only if the owning operation is still the
+      // live one after the async module round-trip.
+      async function manualCodeQr(el, code, owner) {
+        el.classList.add('hidden');
+        el.removeAttribute('src');
+        if (!code || !owner) return false;
+        try {
+          const url = await signalQrDataUrl(code);
+          if (owner() !== true) return false; // Abandoned op / new invite / new room
+          el.src = url;
+          el.classList.remove('hidden');
+          return true;
+        } catch (_) {
+          return false; // Text still works; QR is optional when it fits
+        }
+      }
+
+      // Thin wrappers around the lazy module so app code stays boring.
+      let signalModulePromise = null;
+      function loadSignalModule() {
+        if (!signalModulePromise) {
+          signalModulePromise = import('./signaling.js').catch((err) => {
+            signalModulePromise = null; // Retryable on next attempt
+            throw new Error('signaling-module-load-failed: ' + (err && err.message || err));
+          });
+        }
+        return signalModulePromise;
+      }
+
+      async function signalQrDataUrl(text) {
+        const mod = await loadSignalModule();
+        return mod.signalQrDataUrl(text);
+      }
+
+      function signalEndpointList(method, storedKey) {
+        // Module defaults are the SOLE source; no in-app fallback list.
+        let defaults = [];
+        let list = [];
+        const mod = signalModuleCache;
+        if (mod && mod.SIGNAL_ENDPOINTS && Array.isArray(mod.SIGNAL_ENDPOINTS[method])) {
+          defaults = mod.SIGNAL_ENDPOINTS[method].map(String);
+        }
+        try {
+          const raw = localStorage.getItem(storedKey);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed) && parsed.every((s) => typeof s === 'string')) list = parsed;
+          }
+        } catch (_) {}
+        if (!list.length && defaults.length) list = defaults;
+        return { list, defaults };
+      }
+
+      let signalModuleCache = null;
+      async function ensureSignalModule() {
+        if (!signalModuleCache) signalModuleCache = await loadSignalModule();
+        return signalModuleCache;
+      }
+
+      // --- Socket management for mqtt/nostr: mirrors the tracker entry pattern ---
+      // Pure status renderer: shows/updates rows only. Card visibility is owned
+      // solely by syncSignalCards() on room entry — async retry/status ticks
+      // never toggle unrelated cards.
+      function signalStatusRender(method, label) {
+        const entries = state.signalEntries.get(method);
+        if (!entries) return;
+        els.signalStatusTitle.textContent = label + ' 信令节点状态';
+        els.signalStatusList.innerHTML = '';
+        let ok = 0;
+        const { list } = signalEndpointList(method, method === 'mqtt' ? STORAGE_KEY_MQTT : STORAGE_KEY_NOSTR);
+        list.forEach((url) => {
+          const entry = entries.get(url);
+          const st = entry && entry.runId === state.runId ? entry.status : 'wait';
+          if (st === 'ok') ok++;
+          const labelTxt = st === 'ok' ? '已连接' : st === 'err' ? '离线' : st === 'retry' ? '重连中' : '连接中';
+          const div = document.createElement('div');
+          div.className = 'tracker-item';
+          div.innerHTML = `
+            <span class="tracker-url" title="${escapeHtml(url)}">${escapeHtml(url.replace(/^wss?:\/\//, ''))}</span>
+            <span class="badge ${st}">${labelTxt}</span>
+          `;
+          els.signalStatusList.appendChild(div);
+        });
+        els.signalSummary.textContent = `${ok}/${list.length}`;
+      }
+
+      // Single owner of the three signaling-related card visibilities: exactly
+      // one selected per room entry. Tracker default/legacy → tracker card;
+      // mqtt/nostr → signal status card; manual → manual panel only.
+      function syncSignalCards() {
+        const method = state.signalMethod || 'tracker';
+        els.trackerStatusCard.classList.toggle('hidden', method !== 'tracker');
+        els.signalStatusCard.classList.toggle('hidden', method !== 'mqtt' && method !== 'nostr');
+        els.manualPanel.classList.toggle('hidden', method !== 'manual');
+      }
+
+      function scheduleSignalRetry(method, url, runId, base, max) {
+        const entries = state.signalEntries.get(method);
+        const entry = entries && entries.get(url);
+        if (!entry || entry.runId !== runId || entry.retryTimer || state.mode === 'home') return;
+        entry.status = 'retry';
+        entry.consecutiveFailures = (entry.consecutiveFailures || 0) + 1;
+        const attempt = Math.max(0, entry.consecutiveFailures - 1);
+        const backoff = Math.min(max, base * Math.pow(2, attempt));
+        const delay = Math.round(backoff * (1 + Math.random() * 0.5));
+        renderSignalList(method);
+        entry.retryTimer = setTimeout(() => {
+          entry.retryTimer = null;
+          if (!isCurrentRun(runId)) return;
+          openSignalEndpoint(method, url, runId);
+        }, delay);
+      }
+
+      function renderSignalList(method) {
+        if (method === 'mqtt') signalStatusRender('mqtt', 'MQTT');
+        else if (method === 'nostr') signalStatusRender('nostr', 'Nostr');
+      }
+
+      // One socket per endpoint URL (like trackers); the module does NOT retry,
+      // the app owns the deadline/backoff. Envelope dedup handles cross-endpoint
+      // hello/offer duplication.
+      function openSignalEndpoint(method, url, runId) {
+        const entries = state.signalEntries.get(method);
+        if (!entries) return;
+        const entry = entries.get(url) || { socket: null, status: 'wait', timer: null, retryTimer: null, consecutiveFailures: 0, runId };
+        entries.set(url, entry);
+        entry.runId = runId;
+        entry.status = 'wait';
+        renderSignalList(method);
+
+        if (entry.socket) {
+          try { entry.socket.close(); } catch (_) {}
+          entry.socket = null;
+        }
+
+        let opened = false;
+        let socket;
+        try {
+          const mod = signalModuleCache;
+          if (!mod) throw new Error('signaling module not loaded');
+          socket = mod.openSignalSocket(method, {
+            url,
+            topic: state.signalRoom.topic,
+            onReady: () => {
+              if (entry.runId !== runId) return;
+              opened = true;
+              clearTimeout(entry.timer);
+              entry.status = 'ok';
+              entry.openedAt = Date.now();
+              renderSignalList(method);
+              publishHello(runId);
+              renderDiscoveryNotice(runId);
+            },
+            onMessage: (raw) => {
+              if (entry.runId !== runId) return;
+              handleSignalMessage(runId, raw).catch(() => {});
+            },
+            onClose: () => {
+              if (entry.runId !== runId) return;
+              clearTimeout(entry.timer);
+              if (entry.status !== 'err') entry.status = 'err';
+              // Connected-duration-based backoff reset (same rule as trackers).
+              if (entry.openedAt && Date.now() - entry.openedAt >= TRACKER_STABLE_MS) {
+                entry.consecutiveFailures = 0;
+              }
+              entry.openedAt = 0;
+              renderSignalList(method);
+              renderDiscoveryNotice(runId);
+              if (state.mode !== 'home' && entry.runId === state.runId) {
+                scheduleSignalRetry(method, url, runId, TRACKER_RETRY_BASE_MS, TRACKER_RETRY_MAX_MS);
+              }
+            }
+          });
+        } catch (err) {
+          console.warn('openSignalEndpoint error:', method, url, err);
+          entry.status = 'err';
+          renderSignalList(method);
+          scheduleSignalRetry(method, url, runId, TRACKER_RETRY_BASE_MS, TRACKER_RETRY_MAX_MS);
+          return;
+        }
+        entry.socket = socket;
+
+        // Bounded CONNECTING deadline, same rationale as tracker sockets.
+        entry.timer = setTimeout(() => {
+          if (entry.socket === socket && !opened) {
+            entry.status = 'err';
+            try { socket.close(); } catch (_) {}
+            renderSignalList(method);
+            scheduleSignalRetry(method, url, runId, TRACKER_RETRY_BASE_MS, TRACKER_RETRY_MAX_MS);
+          }
+        }, TRACKER_CONNECT_TIMEOUT_MS);
+      }
+
+      function stopSignalSockets(method) {
+        const entries = state.signalEntries.get(method);
+        if (entries) {
+          entries.forEach((entry) => {
+            clearTimeout(entry.timer);
+            clearTimeout(entry.retryTimer);
+            if (entry.socket) {
+              try { entry.socket.close(); } catch (_) {}
+            }
+          });
+          state.signalEntries.delete(method);
+        }
+        // Pending discovery offers tied to this method can no longer be sent.
+        state.pendingSignalOffers.forEach((entry, remoteId) => {
+          if (entry.run && entry.run.method === method) discardPendingSignalOffer(remoteId, entry);
+        });
+        state.signalHellosSeen.clear();
+        signalModuleCache && signalModuleCache.resetEphemeral && signalModuleCache.resetEphemeral();
+      }
+
+      // --- Envelope layer (all payloads sealed via module room crypto) ---
+      // Deterministic discovery: on hello, exactly ONE of the two peers (lower
+      // peerId lexicographically) creates a dedicated addressed offer PC for the
+      // other; the higher peer only answers. Presence replays coalesce.
+      const SIGNAL_OFFER_TTL_MS = 30000; // Bounded pending offer expiry for recovery
+
+      function isOffererForPair(remoteId) {
+        return state.peerId < remoteId;
+      }
+
+      // Alternate-mode media slots: sendrecv transceivers from the start so a
+      // later camera/screen start works via replaceTrack without renegotiation.
+      // Offerer adds them BEFORE createOffer (m-lines exist in the offer);
+      // the answerer MUST NOT add more before setRemoteDescription — it tunes
+      // the transceivers the offer created, avoiding unassociated m-lines.
+      function addAlternateSendrecvTransceivers(pc) {
+        if (typeof pc.addTransceiver !== 'function') return;
+        try {
+          pc.addTransceiver('video', { direction: 'sendrecv' });
+          pc.addTransceiver('audio', { direction: 'sendrecv' });
+        } catch (_) {}
+      }
+
+      function primeAnswererTransceivers(pc, stream) {
+        try {
+          pc.getTransceivers().forEach((tr) => {
+            const kind = (tr.receiver && tr.receiver.track && tr.receiver.track.kind) ||
+              (tr.sender && tr.sender.track && tr.sender.track.kind);
+            if (kind !== 'video' && kind !== 'audio') return;
+            try { tr.direction = 'sendrecv'; } catch (_) {}
+            if (!stream) return;
+            const track = stream.getTracks().find((t) => t.kind === kind);
+            if (track) {
+              try { tr.sender.replaceTrack(track).catch(() => {}); } catch (_) {}
+            }
+          });
+        } catch (_) {}
+      }
+
+      async function signalSend(method, envelope) {
+        const room = state.signalRoom;
+        if (!room || !isCurrentRun(state.runId) || state.signalMethod !== method) return;
+        let sealed;
+        try {
+          sealed = await room.seal(JSON.stringify(envelope));
+        } catch (err) {
+          console.warn('signal seal error:', err);
+          return;
+        }
+        const entries = state.signalEntries.get(method);
+        if (!entries) return;
+        entries.forEach((entry) => {
+          if (entry.runId === state.runId && entry.status === 'ok' && entry.socket) {
+            const sent = entry.socket.send(sealed);
+            if (!sent) console.warn('signal send dropped:', envelope.type);
+          }
+        });
+      }
+
+      function helloEnvelope() {
+        // Bounded echo for presence: no gen, no fingerprint inside the sealed
+        // room payload (AES-authenticated topic already proves the room).
+        return { v: 1, type: 'hello', from: state.peerId };
+      }
+
+      async function publishHello(runId) {
+        if (!isCurrentRun(runId) || !state.signalRoom) return;
+        await signalSend(state.signalMethod, helloEnvelope());
+      }
+
+      function discardPendingSignalOffer(remoteId, entry, { keepPc = false } = {}) {
+        clearTimeout(entry.expiry);
+        state.pendingSignalOffers.delete(remoteId);
+        if (state.pendingOffers.get(entry.offerId) === entry) {
+          state.pendingOffers.delete(entry.offerId);
+        }
+        if (!keepPc) {
+          try { entry.pc.close(); } catch (_) {}
+        }
+      }
+
+      // Deterministic single-offerer discovery on hello.
+      async function onPeerDiscovered(runId, remoteId) {
+        if (!isCurrentRun(runId)) return;
+        // Hello alone is not signaling progress; the discovery notice stays
+        // armed until a valid offer or answer moves the needle.
+        if (!isOffererForPair(remoteId)) return; // Higher peerId waits for the offer
+        if (state.peers.has(remoteId)) return;   // Glare: session wins
+        if (state.pendingSignalOffers.has(remoteId)) return; // One per remote
+
+        const run = { runId, method: state.signalMethod, room: state.signalRoom };
+        if (!run.room) return;
+        const offerId = randomString(20);
+        const pc = createPeerConnection(remoteId);
+        const dcCtrl = pc.createDataChannel('ctrl', { ordered: true });
+        addAlternateSendrecvTransceivers(pc);
+
+        if (state.localStream) attachStreamToPc(pc, state.localStream);
+
+        const entry = { pc, dcCtrl, offerId, remoteId, createdAt: Date.now(), run };
+        state.pendingSignalOffers.set(remoteId, entry);
+        state.pendingOffers.set(offerId, entry);
+
+        try {
+          const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
+          const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
+          offer.sdp = mungeSdpForHighBitrate(offer.sdp, bitrateKbps, els.chkProAudio.checked);
+          await pc.setLocalDescription(offer);
+          await waitForIceGathering(pc);
+          if (!isCurrentRun(run.runId) || run.method !== state.signalMethod || state.signalRoom !== run.room) {
+            discardPendingSignalOffer(remoteId, entry);
+            return;
+          }
+          await signalSend(run.method, {
+            v: 1, type: 'offer', to: remoteId, from: state.peerId, offerId,
+            offer: { type: 'offer', sdp: pc.localDescription.sdp }
+          });
+          // Bounded expiry: if no answer in time, free the PC so a fresh hello /
+          // retry can create a clean one (no replay of stale SDP).
+          entry.expiry = setTimeout(() => {
+            if (state.pendingSignalOffers.get(remoteId) === entry) {
+              discardPendingSignalOffer(remoteId, entry);
+            }
+          }, SIGNAL_OFFER_TTL_MS);
+        } catch (err) {
+          console.warn('offer generation error:', err);
+          discardPendingSignalOffer(remoteId, entry);
+        }
+      }
+
+      async function handleSignalMessage(runId, raw) {
+        const room = state.signalRoom;
+        if (!isCurrentRun(runId) || !room) return;
+        let plain;
+        try {
+          plain = await room.open(String(raw));
+        } catch (err) {
+          // Real decode failures are visible, never swallowed as 'ok'.
+          console.warn('signal open error:', err);
+          return;
+        }
+        let env;
+        try { env = JSON.parse(plain); } catch (_) { return; }
+        if (!env || env.v !== 1) return;
+        if (env.from === state.peerId) return;
+
+        if (env.type === 'hello') {
+          const seen = state.signalHellosSeen.get(env.from);
+          const now = Date.now();
+          if (seen && now - seen < 15000) return; // Cross-endpoint coalesced
+          state.signalHellosSeen.set(env.from, now);
+          await onPeerDiscovered(runId, env.from);
+          // Echo hello once so the other side learns us too (coalesced by its dedup).
+          await signalSend(state.signalMethod, helloEnvelope());
+          return;
+        }
+
+        if (env.type === 'offer') {
+          if (env.to !== state.peerId || !env.offerId || !env.offer || !env.offer.sdp) return;
+          noteSignalingProgress(runId);
+          await acceptSignaledOffer(runId, env);
+          return;
+        }
+
+        if (env.type === 'answer') {
+          if (env.to !== state.peerId || !env.offerId || !env.answer || !env.answer.sdp) return;
+          noteSignalingProgress(runId);
+          applySignaledAnswer(runId, env);
+          return;
+        }
+      }
+
+      async function startSignalRoom(method, runId) {
+        const mod = await ensureSignalModule();
+        const label = method === 'mqtt' ? 'MQTT' : 'Nostr';
+        const storedKey = method === 'mqtt' ? STORAGE_KEY_MQTT : STORAGE_KEY_NOSTR;
+        const { list } = signalEndpointList(method, storedKey);
+
+        if (!list.length) {
+          // Module is the sole default source; surface a real error, no fallback.
+          setGlobalStatus(`${label} 信令不可用：signaling.js 未提供默认节点`, 'error');
+          return;
+        }
+
+        renderSignalList(method);
+        setGlobalStatus(`正在通过 ${label} 信令寻址…`, 'warn');
+
+        state.signalRoom = await mod.createSignalRoom(state.roomId);
+        if (!isCurrentRun(runId)) {
+          state.signalRoom = null;
+          return;
+        }
+
+        state.signalEntries.set(method, new Map());
+        list.forEach((url) => openSignalEndpoint(method, url, runId));
+        armDiscoveryNotice(runId);
+
+        state.announceTimer = setInterval(() => {
+          if (state.mode === 'home') return;
+          // Keep presence alive so late joiners discover us.
+          publishHello(state.runId);
+        }, 25000);
+      }
+
+      // --- Offer/Answer plumbing shared by mqtt/nostr envelopes and manual codes ---
+      async function acceptSignaledOffer(runId, env) {
+        const remoteId = env.from;
+        if (state.peers.has(remoteId)) return; // Glare: existing session wins
+        const pc = createPeerConnection(remoteId);
+        const session = bindPeerSession(remoteId, pc, null, 'inbound');
+        try {
+          const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
+          const remoteSdp = mungeSdpForHighBitrate(env.offer.sdp, bitrateKbps, els.chkProAudio.checked);
+          await pc.setRemoteDescription({ type: 'offer', sdp: remoteSdp });
+          if (!isCurrentPeerSession(session)) return;
+          // Tune the transceivers the offer created (do NOT add new ones before
+          // SRD — that would create unassociated m-lines), then replace tracks.
+          primeAnswererTransceivers(pc, state.localStream);
+          const answer = await pc.createAnswer();
+          answer.sdp = mungeSdpForHighBitrate(answer.sdp, bitrateKbps, els.chkProAudio.checked);
+          await pc.setLocalDescription(answer);
+          if (!isCurrentPeerSession(session)) return;
+          await waitForIceGathering(pc);
+          if (!isCurrentPeerSession(session)) return;
+          if (!isCurrentRun(runId) || !state.signalRoom) {
+            // Room/method/room handle changed while we waited: close this PC,
+            // it can no longer answer through a valid room socket.
+            cleanupPeer(remoteId, session);
+            return;
+          }
+          await signalSend(state.signalMethod, {
+            v: 1, type: 'answer', to: remoteId, from: state.peerId,
+            offerId: env.offerId,
+            answer: { type: 'answer', sdp: pc.localDescription.sdp }
+          });
+          if (!session.connected) setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
+        } catch (err) {
+          console.warn('acceptSignaledOffer error:', err);
+          if (isCurrentPeerSession(session)) cleanupPeer(remoteId, session);
+        }
+      }
+
+      function applySignaledAnswer(runId, env) {
+        const remoteId = env.from;
+        const pending = state.pendingSignalOffers.get(remoteId);
+        if (!pending || pending.offerId !== env.offerId) return; // Expired/replaced offer
+        const existing = state.peers.get(remoteId);
+        const replaceInbound = existing && existing.direction === 'inbound' &&
+          !isPeerSessionEstablished(existing) && state.peerId < remoteId;
+        if (existing && !replaceInbound) {
+          discardPendingSignalOffer(remoteId, pending);
+          return;
+        }
+        discardPendingSignalOffer(remoteId, pending, { keepPc: true });
+        const { pc, dcCtrl } = pending;
+        const session = bindPeerSession(remoteId, pc, dcCtrl, 'outbound');
+        (async () => {
+          try {
+            const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
+            const answerSdp = mungeSdpForHighBitrate(env.answer.sdp, bitrateKbps, els.chkProAudio.checked);
+            await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+            if (!isCurrentPeerSession(session)) return;
+            if (!session.connected) setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
+          } catch (err) {
+            console.warn('applySignaledAnswer error:', err);
+            if (isCurrentPeerSession(session)) cleanupPeer(remoteId, session);
+          }
+        })();
+      }
+
+      // --- Manual mode: no signaling sockets at all ---
+      function manualShowHint(el, text, tone) {
+        el.textContent = text || '';
+        el.style.color = tone === 'err' ? 'var(--danger)' : 'var(--text-muted)';
+      }
+
+      function manualDiscardInvite() {
+        const pending = state.manualPending;
+        if (pending) {
+          clearTimeout(pending.timer);
+          try { pending.pc.close(); } catch (_) {}
+        }
+        state.manualPending = null;
+        state.manualAppliedOffers.clear();
+        els.manualOfferCode.value = '';
+        els.manualAnswerCode.value = '';
+        els.manualOfferQr.classList.add('hidden');
+        els.manualAnswerQr.classList.add('hidden');
+        els.manualOfferQr.removeAttribute('src');
+        els.manualAnswerQr.removeAttribute('src');
+        manualShowHint(els.manualOfferHint, '');
+        manualShowHint(els.manualAnswerHint, '');
+      }
+
+      async function manualGenerateOfferCode() {
+        // Identity captured at START: leaving to another room / resetting must
+        // never publish this op's SDP there.
+        const opRunId = state.runId;
+        const opRoomId = state.roomId;
+        const opId = 'gen-' + randomString(10);
+        const stillOwns = () => isCurrentRun(opRunId) && state.signalMethod === 'manual' &&
+          state.roomId === opRoomId && state.manualPending && state.manualPending.opId === opId;
+        let pc = null;
+        try {
+          manualDiscardInvite(); // Replace any old outstanding invite
+          pc = createPeerConnection(null);
+          const dcCtrl = pc.createDataChannel('ctrl', { ordered: true });
+          addAlternateSendrecvTransceivers(pc);
+          if (state.localStream) attachStreamToPc(pc, state.localStream);
+          // Record synchronously so reset/leave closes it immediately.
+          const fingerprint = await roomFingerprint(opRoomId);
+          state.manualPending = { opId, offerId: null, pc, dcCtrl, fingerprint };
+          const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
+          await pc.setLocalDescription(offer);
+          const gatheredAll = await waitForIceGatheringManual(pc);
+          if (!stillOwns()) {
+            try { pc.close(); } catch (_) {}
+            return;
+          }
+          const offerId = randomString(20);
+          state.manualPending.offerId = offerId;
+          const code = await encodeManualCode({
+            v: 1, kind: 'offer', room: fingerprint,
+            from: state.peerId, offerId,
+            offer: { type: 'offer', sdp: pc.localDescription.sdp }
+          });
+          if (!stillOwns()) {
+            try { pc.close(); } catch (_) {}
+            return;
+          }
+          els.manualOfferCode.value = code;
+          const fits = await manualCodeQr(els.manualOfferQr, code, stillOwns);
+          if (!stillOwns()) {
+            try { pc.close(); } catch (_) {}
+            return;
+          }
+          const partial = gatheredAll ? '' : '（候选收集未完全完成，已用部分候选；若连接失败请重试生成）';
+          manualShowHint(els.manualOfferHint,
+            (fits ? '二维码已生成（适合扫码）' : 'SDP 较大，二维码装不下，请用文本复制传递（不保证 300–500 字符内或对称 NAT 可连，无 TURN 中继）') + partial);
+          // Already-connected peers keep their 'P2P 已直连' status; the invite
+          // state only describes the pending exchange for the next peer.
+          if (!hasConnectedPeer()) setGlobalStatus('手动信令：邀请码已生成，等待对方应答…', 'warn');
+        } catch (err) {
+          if (!stillOwns()) {
+            if (pc) { try { pc.close(); } catch (_) {} }
+            return;
+          }
+          console.warn('manualGenerateOfferCode error:', err);
+          showToast('生成邀请码失败：' + (err.message || err), 'err');
+        }
+      }
+
+      async function manualApplyOfferCode() {
+        // Identity captured at START (before any await) so a leave/room switch
+        // mid-op can never write into a newer room or session.
+        const opRunId = state.runId;
+        const opRoomId = state.roomId;
+        const owns = () => isCurrentRun(opRunId) && state.signalMethod === 'manual' &&
+          state.roomId === opRoomId;
+        try {
+          const obj = await decodeManualCode(els.manualOfferCode.value);
+          if (!obj || obj.kind !== 'offer' || !obj.offer || !obj.offer.sdp || !obj.offerId || !obj.from) throw new Error('bad-kind');
+          if (obj.from === state.peerId) {
+            manualShowHint(els.manualAnswerHint, '不能应用自己生成的邀请码', 'err');
+            return;
+          }
+          if (obj.room !== await roomFingerprint(state.roomId)) {
+            manualShowHint(els.manualAnswerHint, '邀请码属于另一个房间，已拒绝', 'err');
+            return;
+          }
+          if (state.manualAppliedOffers.has(obj.offerId)) {
+            manualShowHint(els.manualAnswerHint, '该邀请码已应用过', 'err');
+            return;
+          }
+          if (!owns()) return;
+          const pc = createPeerConnection(obj.from);
+          const session = bindPeerSession(obj.from, pc, null, 'inbound');
+          const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
+          const remoteSdp = mungeSdpForHighBitrate(obj.offer.sdp, bitrateKbps, els.chkProAudio.checked);
+          await pc.setRemoteDescription({ type: 'offer', sdp: remoteSdp });
+          if (!isCurrentPeerSession(session)) return;
+          // Tune the transceivers the offer created; no addTransceiver here.
+          primeAnswererTransceivers(pc, state.localStream);
+          const answer = await pc.createAnswer();
+          answer.sdp = mungeSdpForHighBitrate(answer.sdp, bitrateKbps, els.chkProAudio.checked);
+          await pc.setLocalDescription(answer);
+          if (!isCurrentPeerSession(session)) return;
+          const gatheredAll = await waitForIceGatheringManual(pc);
+          if (!isCurrentPeerSession(session) || !owns()) {
+            cleanupPeer(obj.from, session);
+            return;
+          }
+          state.manualAppliedOffers.add(obj.offerId);
+          const code = await encodeManualCode({
+            v: 1, kind: 'answer', room: await roomFingerprint(state.roomId),
+            from: state.peerId, to: obj.from, offerId: obj.offerId,
+            answer: { type: 'answer', sdp: pc.localDescription.sdp }
+          });
+          if (!owns()) return;
+          els.manualAnswerCode.value = code;
+          const fits = await manualCodeQr(els.manualAnswerQr, code, owns);
+          if (!owns()) return;
+          // Never overwrite an actually connected session's status.
+          const partial = gatheredAll ? '' : '（候选收集未完全完成，已用部分候选；若连接失败请重试生成）';
+          manualShowHint(els.manualAnswerHint,
+            (fits ? '二维码已生成（适合扫码）' : 'SDP 较大，二维码装不下，请用文本复制传递') + partial);
+          if (!session.connected) setGlobalStatus('手动信令：应答码已生成，请回传给对方', 'warn');
+        } catch (err) {
+          if (!owns()) return;
+          const msg = err && err.message || String(err);
+          const hint = msg === 'corrupted' ? '码已损坏，请让对方重发'
+            : msg === 'unsupported-version' ? '版本不匹配'
+            : msg === 'code-too-large' || msg === 'decompressed-too-large' ? '码超出大小上限'
+            : msg === 'bad-envelope' || msg === 'bad-kind' ? '码内容无效'
+            : '解析失败：' + msg;
+          manualShowHint(els.manualAnswerHint, hint, 'err');
+        }
+      }
+
+      async function manualApplyAnswerCode() {
+        // Identity captured at START; a leave/room switch mid-op never writes
+        // into a newer room, and the invite is preserved on any rejection.
+        const opRunId = state.runId;
+        const opRoomId = state.roomId;
+        const owns = () => isCurrentRun(opRunId) && state.signalMethod === 'manual' &&
+          state.roomId === opRoomId;
+        try {
+          const obj = await decodeManualCode(els.manualAnswerCode.value);
+          if (!obj || obj.kind !== 'answer' || !obj.answer || !obj.answer.sdp || !obj.offerId || !obj.from) throw new Error('bad-kind');
+          if (obj.room !== await roomFingerprint(state.roomId)) {
+            manualShowHint(els.manualOfferHint, '应答码属于另一个房间，已拒绝', 'err');
+            return;
+          }
+          const pending = state.manualPending;
+          if (!pending || pending.offerId !== obj.offerId) {
+            manualShowHint(els.manualOfferHint, '该应答码与当前邀请不匹配（可能已重置或重新生成过邀请码）', 'err');
+            return;
+          }
+          if (obj.to !== state.peerId) {
+            manualShowHint(els.manualOfferHint, '应答码不是发给本机的', 'err');
+            return;
+          }
+          if (!owns()) return;
+          // Applied answer: bind through the normal lifecycle — the ctrl channel
+          // created at invite time now registers via bindPeerSession, so the
+          // deterministic filePc and renegotiation path work. Normal ICE
+          // watchdog applies from here (human wait is over).
+          const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
+          const answerSdp = mungeSdpForHighBitrate(obj.answer.sdp, bitrateKbps, els.chkProAudio.checked);
+          const session = bindPeerSession(obj.from, pending.pc, pending.dcCtrl, 'outbound');
+          clearTimeout(pending.timer);
+          await pending.pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+          if (!isCurrentPeerSession(session) || !owns()) return;
+          // Human wait is over: run the normal 15s ICE watchdog now.
+          if (!session.connected && !session.watchdog) {
+            session.watchdog = setTimeout(() => {
+              if (!isCurrentPeerSession(session)) return;
+              if (!session.connected && pending.pc.iceConnectionState !== 'connected' &&
+                pending.pc.iceConnectionState !== 'completed') {
+                triggerP2pFailure(session, 'ICE 打洞超时 (15s)');
+              }
+            }, P2P_CONNECT_TIMEOUT_MS);
+          }
+          state.manualPending = null;
+          els.manualOfferCode.value = '';
+          els.manualAnswerCode.value = '';
+          els.manualOfferQr.classList.add('hidden');
+          els.manualAnswerQr.classList.add('hidden');
+          // Connected peers must not see their status clobbered: only announce
+          // the handover phase when this session is not already live.
+          manualShowHint(els.manualOfferHint, session.connected ? '' : '应答已应用，正在建立 P2P 连接…');
+          if (!session.connected) setGlobalStatus('手动信令：握手完成，正在 P2P 打洞…', 'warn');
+        } catch (err) {
+          if (!owns()) return;
+          const msg = err && err.message || String(err);
+          const hint = msg === 'corrupted' ? '码已损坏，请让对方重发'
+            : msg === 'unsupported-version' ? '版本不匹配'
+            : msg === 'code-too-large' || msg === 'decompressed-too-large' ? '码超出大小上限'
+            : msg === 'bad-envelope' || msg === 'bad-kind' ? '码内容无效'
+            : '解析失败：' + msg;
+          // Preserve the pending invite; only show the error.
+          manualShowHint(els.manualOfferHint, hint, 'err');
+        }
+      }
+
+      function manualReset() {
+        // A reset invalidates unfinished generate/apply operations (their
+        // ownership check fails because manualPending is cleared or replaced);
+        // it must not clobber an already working connected peer status.
+        const hadPending = !!state.manualPending;
+        manualDiscardInvite();
+        if (hadPending && !hasConnectedPeer()) {
+          setGlobalStatus('手动信令：已重置，请重新生成并交换邀请码', 'warn');
+        } else if (hadPending) {
+          showToast('邀请已重置；已有成员保持在线', 'ok');
+        } else {
+          showToast('没有未完成的邀请可重置', 'warn');
+        }
+      }
+
+      // ============================================================
       // 11. Routing & View Management
       // ============================================================
       function buildShareUrls(roomId) {
         const base = window.location.href.split('#')[0];
+        const signalSuffix = state.signalMethod && state.signalMethod !== 'tracker'
+          ? `&signal=${encodeURIComponent(state.signalMethod)}`
+          : '';
         return {
-          obs: `${base}#view=${encodeURIComponent(roomId)}&clean=1`,
-          view: `${base}#view=${encodeURIComponent(roomId)}`,
-          push: `${base}#push=${encodeURIComponent(roomId)}`
+          obs: `${base}#view=${encodeURIComponent(roomId)}&clean=1${signalSuffix}`,
+          view: `${base}#view=${encodeURIComponent(roomId)}${signalSuffix}`,
+          push: `${base}#push=${encodeURIComponent(roomId)}${signalSuffix}`
         };
       }
 
       function parseHash() {
         const raw = (window.location.hash || '').replace(/^#/, '');
-        if (!raw) return { mode: 'home', roomId: '', clean: false };
+        if (!raw) return { mode: 'home', roomId: '', clean: false, signal: '' };
         const params = new URLSearchParams(raw);
+        const signal = SIGNAL_METHODS.includes(params.get('signal')) ? params.get('signal') : '';
         if (params.has('push')) {
-          return { mode: 'push', roomId: normalizeRoomToken(params.get('push')) || generateMnemonicToken(10), clean: false };
+          return { mode: 'push', roomId: normalizeRoomToken(params.get('push')) || generateMnemonicToken(10), clean: false, signal };
         }
         if (params.has('view')) {
-          return { mode: 'view', roomId: normalizeRoomToken(params.get('view')), clean: params.get('clean') === '1' };
+          return { mode: 'view', roomId: normalizeRoomToken(params.get('view')), clean: params.get('clean') === '1', signal };
         }
         if (params.has('file')) {
-          return { mode: 'file', roomId: normalizeRoomToken(params.get('file')) || generateMnemonicToken(10), clean: false };
+          return { mode: 'file', roomId: normalizeRoomToken(params.get('file')) || generateMnemonicToken(10), clean: false, signal };
         }
-        return { mode: 'home', roomId: '', clean: false };
+        return { mode: 'home', roomId: '', clean: false, signal };
       }
 
-      async function enterMode(mode, roomId, clean = false) {
+      async function enterMode(mode, roomId, clean = false, signal = '') {
         leaveCurrentRoom(false);
 
         state.mode = mode;
         state.roomId = normalizeRoomToken(roomId) || generateMnemonicToken(10);
         state.cleanMode = clean;
+        // Absent signal in a room URL always means Tracker (no sticky leak from
+        // a previous alternate room); home keeps the picker preference for the
+        // next explicit start click, but navigation without the field is legacy.
+        if (SIGNAL_METHODS.includes(signal)) {
+          state.signalMethod = signal;
+          els.signalSelect.value = signal;
+        } else if (mode !== 'home') {
+          state.signalMethod = 'tracker';
+          els.signalSelect.value = 'tracker';
+        }
 
         if (mode === 'home') {
           document.body.classList.remove('obs-clean');
@@ -2859,6 +4108,7 @@
           els.studioView.classList.add('hidden');
           els.leaveRoomBtn.classList.add('hidden');
           setGlobalStatus('就绪', '');
+          syncSignalCards();
           return;
         }
 
@@ -2892,7 +4142,13 @@
           els.pushControlsWrap.classList.add('hidden');
           els.viewControlsWrap.classList.remove('hidden');
           els.placeholderTitle.textContent = '正在等待推流端接入…';
-          els.placeholderSub.textContent = '已向多个公共 Tracker 广播房间 Hash，推流端进入同一房间后将自动 P2P 直连。';
+          if (state.signalMethod === 'manual') {
+            els.placeholderSub.textContent = '手动码模式：用右侧「手动信令码」面板与推流端交换邀请/应答码，完成后自动 P2P 直连。';
+          } else if (state.signalMethod === 'mqtt' || state.signalMethod === 'nostr') {
+            els.placeholderSub.textContent = `正在通过 ${state.signalMethod === 'mqtt' ? 'MQTT' : 'Nostr'} 信令节点等待推流端进入同一房间，进入后自动 P2P 直连。`;
+          } else {
+            els.placeholderSub.textContent = '已向多个公共 Tracker 广播房间 Hash，推流端进入同一房间后将自动 P2P 直连。';
+          }
         } else if (mode === 'file') {
           els.hudRoleChip.textContent = 'FILE · 纯文件快传';
           els.controlsCardTitle.textContent = '纯文件传输模式（可随时追加视频流）';
@@ -2904,13 +4160,29 @@
 
         updateFileChannelBadge();
         startStatsLoop();
-        await startTrackers();
+        // Exactly one signaling card selected for this room entry.
+        syncSignalCards();
+        if (state.signalMethod === 'mqtt' || state.signalMethod === 'nostr') {
+          await startSignalRoom(state.signalMethod, state.runId);
+        } else if (state.signalMethod === 'manual') {
+          // No signaling sockets at all; human-paced code exchange.
+          setGlobalStatus('手动信令：等待交换码…', 'warn');
+        } else {
+          await startTrackers();
+        }
       }
 
       function leaveCurrentRoom(resetHash = true) {
         stopLocalMedia();
         stopTrackers();
+        stopSignalSockets('mqtt');
+        stopSignalSockets('nostr');
+        state.signalRoom = null;
+        state.signalHellosSeen.clear();
+        state.pendingSignalOffers.forEach((entry, remoteId) => discardPendingSignalOffer(remoteId, entry));
+        manualDiscardInvite();
         stopStatsLoop();
+        stopDiscoveryNotice();
         Array.from(state.peers.keys()).forEach((id) => cleanupPeer(id));
         els.videoGrid.innerHTML = '';
         state.pinnedTileId = null;
@@ -2947,7 +4219,7 @@
 
       els.startPushBtn.addEventListener('click', () => {
         const room = normalizeRoomToken(els.roomInput.value) || generateMnemonicToken(10);
-        window.location.hash = `push=${encodeURIComponent(room)}`;
+        window.location.hash = `push=${encodeURIComponent(room)}&signal=${encodeURIComponent(els.signalSelect.value)}`;
       });
 
       els.startViewBtn.addEventListener('click', () => {
@@ -2956,18 +4228,80 @@
           showToast('请先输入或粘贴对方的房间密钥', 'err');
           return;
         }
-        window.location.hash = `view=${encodeURIComponent(room)}`;
+        window.location.hash = `view=${encodeURIComponent(room)}&signal=${encodeURIComponent(els.signalSelect.value)}`;
       });
 
       els.startFileBtn.addEventListener('click', () => {
         const room = normalizeRoomToken(els.roomInput.value) || generateMnemonicToken(10);
-        window.location.hash = `file=${encodeURIComponent(room)}`;
+        window.location.hash = `file=${encodeURIComponent(room)}&signal=${encodeURIComponent(els.signalSelect.value)}`;
+      });
+
+      els.signalSelect.addEventListener('change', () => {
+        const urls = buildShareUrls(state.roomId);
+        els.obsUrlInput.value = urls.obs;
+        els.viewUrlInput.value = urls.view;
+        state.signalMethod = els.signalSelect.value;
       });
 
       els.trackerAccordionBtn.addEventListener('click', () => {
         const isHidden = els.trackerAccordionBody.classList.toggle('hidden');
         els.trackerAccordionArrow.textContent = isHidden ? '展开 ▾' : '收起 ▴';
+        // Populate module default endpoint lists when the panel is first opened
+        // (lazily; no vendored import in pure Tracker mode until here).
+        if (!isHidden) {
+          ensureSignalModule().then((mod) => {
+            const { list: mqttList } = signalEndpointList('mqtt', STORAGE_KEY_MQTT);
+            const { list: nostrList } = signalEndpointList('nostr', STORAGE_KEY_NOSTR);
+            if (!els.mqttConfigInput.value) els.mqttConfigInput.value = mqttList.join('\n');
+            if (!els.nostrConfigInput.value) els.nostrConfigInput.value = nostrList.join('\n');
+          }).catch((err) => {
+            console.warn('signaling module load failed:', err);
+            if (!els.mqttConfigInput.value) {
+              els.mqttConfigInput.value = '（默认节点来自 signaling.js，模块未能加载）';
+            }
+            if (!els.nostrConfigInput.value) {
+              els.nostrConfigInput.value = '（默认节点来自 signaling.js，模块未能加载）';
+            }
+          });
+        }
       });
+
+      // MQTT / Nostr endpoint list persistence (module defaults are sole fallback).
+      function saveEndpointList(storedKey, textarea, methodLabel) {
+        const list = textarea.value
+          .split('\n')
+          .map((s) => s.trim())
+          .filter((s) => s.startsWith('wss://') || s.startsWith('ws://'));
+        if (!list.length) {
+          showToast(`请至少输入一个有效的 wss:// ${methodLabel} 地址`, 'err');
+          return;
+        }
+        try { localStorage.setItem(storedKey, JSON.stringify(list)); } catch (_) {}
+        showToast(`已保存 ${list.length} 个 ${methodLabel} 节点`, 'ok');
+      }
+
+      els.saveMqttBtn.addEventListener('click', () => {
+        saveEndpointList(STORAGE_KEY_MQTT, els.mqttConfigInput, 'MQTT');
+      });
+
+      els.saveNostrBtn.addEventListener('click', () => {
+        saveEndpointList(STORAGE_KEY_NOSTR, els.nostrConfigInput, 'Nostr');
+      });
+
+      // Manual code panel. Applying a valid invite generates the answer code
+      // automatically; repeating the same invite is rejected as already applied.
+      els.manualGenOfferBtn.addEventListener('click', () => manualGenerateOfferCode());
+      els.manualApplyOfferBtn.addEventListener('click', () => manualApplyOfferCode());
+      els.manualApplyAnswerBtn.addEventListener('click', () => manualApplyAnswerCode());
+      els.manualCopyOfferBtn.addEventListener('click', () => {
+        if (els.manualOfferCode.value) copyText(els.manualOfferCode.value, '邀请码已复制');
+        else showToast('请先生成邀请码', 'err');
+      });
+      els.manualCopyAnswerBtn.addEventListener('click', () => {
+        if (els.manualAnswerCode.value) copyText(els.manualAnswerCode.value, '应答码已复制');
+        else showToast('应答码会在应用对方邀请码后自动生成', 'warn');
+      });
+      els.manualResetBtn.addEventListener('click', () => manualReset());
 
       els.resetTrackersBtn.addEventListener('click', () => {
         saveTrackers([...DEFAULT_TRACKERS]);
@@ -3068,17 +4402,33 @@
         els.exitCleanBtn.classList.add('hidden');
       });
 
-      els.btnReconnectView.addEventListener('click', () => {
+      // One selected-method retry for both manual reconnect buttons. The local
+      // stream is preserved (not stopped); signaling restarts for the method.
+      async function restartSelectedSignaling() {
         Array.from(state.peers.keys()).forEach((id) => cleanupPeer(id));
         els.p2pErrorOverlay.classList.add('hidden');
-        startTrackers();
+        if (state.signalMethod === 'manual') {
+          manualDiscardInvite();
+          setGlobalStatus('手动信令：已重置，请重新生成并交换邀请码', 'warn');
+          showToast('手动模式无服务器可重连，请重新交换邀请码', 'ok');
+          return;
+        }
+        if (state.signalMethod === 'mqtt' || state.signalMethod === 'nostr') {
+          stopSignalSockets(state.signalMethod);
+          await startSignalRoom(state.signalMethod, ++state.runId);
+          showToast(`正在重新发起 ${state.signalMethod === 'mqtt' ? 'MQTT' : 'Nostr'} 握手…`, 'ok');
+          return;
+        }
+        await startTrackers();
         showToast('正在重新发起多 Tracker 握手…', 'ok');
+      }
+
+      els.btnReconnectView.addEventListener('click', () => {
+        restartSelectedSignaling();
       });
 
       els.retryP2pBtn.addEventListener('click', () => {
-        Array.from(state.peers.keys()).forEach((id) => cleanupPeer(id));
-        els.p2pErrorOverlay.classList.add('hidden');
-        startTrackers();
+        restartSelectedSignaling();
       });
 
       els.dismissErrorBtn.addEventListener('click', () => {
@@ -3124,7 +4474,7 @@
       // Hash change listener
       window.addEventListener('hashchange', () => {
         const parsed = parseHash();
-        enterMode(parsed.mode, parsed.roomId, parsed.clean);
+        enterMode(parsed.mode, parsed.roomId, parsed.clean, parsed.signal);
       });
 
       // Day / Night Paper Theme Toggle (Antiphon style)
@@ -3153,7 +4503,7 @@
       els.trackerConfigInput.value = state.trackers.join('\n');
 
       const initial = parseHash();
-      enterMode(initial.mode, initial.roomId, initial.clean);
+      enterMode(initial.mode, initial.roomId, initial.clean, initial.signal);
     })();
   </script>
 </body>
