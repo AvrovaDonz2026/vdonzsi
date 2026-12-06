@@ -68,7 +68,7 @@ flowchart LR
 
 2. **Offer 预收集（Non-Trickle ICE）**：由于公共 Tracker 不适合高频转发零散 ICE Candidate，发起端创建 `RTCPeerConnection` 后等待 `iceGatheringState === 'complete'`（最长 2.8 秒兜底），将所有候选打包进完整 SDP Offer，再一次性向 9 个 Tracker 并行发送 `action: "announce"`。
 
-3. **多路去重**：同一对端可能通过多个 Tracker 同时回复 Answer；客户端以 `remotePeerId` 为主键维护 `state.peers` 映射表，首个到达的信令通道胜出，其余重复 Offer/PeerConnection 立即关闭回收。
+3. **多路去重与同时入房**：同一对端可能通过多个 Tracker 同时返回 Answer；连接通常由先到的信令胜出。若 Answer 与尚未建立的 inbound Offer 会话冲突，优先保留已打开 `ctrl` 或 `RTCPeerConnection.connectionState === 'connected'` 的会话；两者都未建立时按 `peerId` 字典序裁决：较小 ID 保留 outbound，较大 ID 保留 inbound，另一条连接关闭回收。重复 Offer/Answer 仍按 `remotePeerId` 去重。
 
 4. **多人 Mesh 池化与后进发现**：每 25 秒维护至少 2 份预收集的空闲 Offer 并向 9 个 Tracker 补发，确保第 3、4、5 位成员随时加入都能与房内现有成员完成全互联（Full-Mesh），并自动渲染至自适应宫格画布（支持单画面聚焦与单人独立静音）；当某位成员打洞失败时仅隔离报错，不影响房内其余已直连成员。
 

@@ -1816,16 +1816,26 @@
         }
       }
 
-      function bindPeerSession(remotePeerId, pc, dcCtrl) {
+      function isCurrentPeerSession(session) {
+        return state.peers.get(session.remotePeerId) === session;
+      }
+
+      function isPeerSessionEstablished(session) {
+        return (session.dcCtrl && session.dcCtrl.readyState === 'open') ||
+          session.pc.connectionState === 'connected';
+      }
+
+      function bindPeerSession(remotePeerId, pc, dcCtrl, direction) {
         // Close existing session if replacing
         if (state.peers.has(remotePeerId)) {
-          cleanupPeer(remotePeerId);
+          cleanupPeer(remotePeerId, state.peers.get(remotePeerId));
         }
 
         const session = {
           remotePeerId,
           pc,
           dcCtrl,
+          direction,
           filePc: null,
           fileChannels: new Map(), // laneIdx (0..3) -> RTCDataChannel
           incomingFiles: new Map(), // fileSeq -> TransferObj
@@ -1844,6 +1854,7 @@
         }, P2P_CONNECT_TIMEOUT_MS);
 
         pc.addEventListener('iceconnectionstatechange', () => {
+          if (!isCurrentPeerSession(session)) return;
           const st = pc.iceConnectionState;
           if (st === 'connected' || st === 'completed') {
             session.connected = true;
@@ -1858,11 +1869,12 @@
           } else if (st === 'disconnected') {
             setGlobalStatus('连接波动，尝试恢复…', 'warn');
           } else if (st === 'closed') {
-            cleanupPeer(remotePeerId);
+            cleanupPeer(remotePeerId, session);
           }
         });
 
         pc.addEventListener('track', (ev) => {
+          if (!isCurrentPeerSession(session)) return;
           if (!session.remoteStream) {
             session.remoteStream = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream();
           }
@@ -1872,6 +1884,7 @@
           const shortPeer = remotePeerId.slice(-5);
           upsertVideoTile('peer_' + remotePeerId, session.remoteStream, '远端 · ' + shortPeer, false);
           ev.track.onended = () => {
+            if (!isCurrentPeerSession(session)) return;
             if (session.remoteStream) {
               session.remoteStream.removeTrack(ev.track);
               if (session.remoteStream.getTracks().length === 0) {
@@ -1882,6 +1895,7 @@
         });
 
         pc.addEventListener('datachannel', (ev) => {
+          if (!isCurrentPeerSession(session)) return;
           if (ev.channel.label === 'ctrl') {
             session.dcCtrl = ev.channel;
             setupCtrlChannel(session);
@@ -1899,11 +1913,12 @@
       }
 
       function triggerP2pFailure(session, reason) {
+        if (!isCurrentPeerSession(session)) return;
         const otherConnected = Array.from(state.peers.values()).some((s) => s !== session && s.connected);
         const shortPeer = session.remotePeerId.slice(-5);
         if (otherConnected) {
           showToast(`节点 ${shortPeer} P2P 打洞失败 (${reason})，其余成员保持在线`, 'err');
-          cleanupPeer(session.remotePeerId);
+          cleanupPeer(session.remotePeerId, session);
           return;
         }
         setGlobalStatus('P2P 直连失败', 'error');
@@ -1915,9 +1930,10 @@
         els.p2pErrorOverlay.classList.remove('hidden');
       }
 
-      function cleanupPeer(remotePeerId) {
+      function cleanupPeer(remotePeerId, expectedSession) {
         const session = state.peers.get(remotePeerId);
-        if (!session) return;
+        if (!session || (expectedSession && session !== expectedSession)) return;
+        state.peers.delete(remotePeerId);
         clearTimeout(session.watchdog);
         try { session.dcCtrl && session.dcCtrl.close(); } catch (_) {}
         session.fileChannels.forEach((dc) => { try { dc.close(); } catch (_) {} });
@@ -1925,7 +1941,6 @@
         try { session.filePc && session.filePc.close(); } catch (_) {}
         try { session.pc && session.pc.close(); } catch (_) {}
         removeVideoTile('peer_' + remotePeerId);
-        state.peers.delete(remotePeerId);
         updatePeerCount();
         updateFileChannelBadge();
       }
@@ -1960,6 +1975,7 @@
       function setupCtrlChannel(session) {
         const dc = session.dcCtrl;
         dc.onopen = () => {
+          if (!isCurrentPeerSession(session)) return;
           updateFileChannelBadge();
           // If we already have a local stream and tracks weren't in initial SDP, renegotiate
           if (state.localStream && state.mode === 'push') {
@@ -1972,6 +1988,7 @@
           }
         };
         dc.onmessage = async (ev) => {
+          if (!isCurrentPeerSession(session)) return;
           let msg;
           try { msg = JSON.parse(ev.data); } catch (_) { return; }
 
@@ -2501,23 +2518,26 @@
         // Deduplicate: already connected or connecting to this peer
         if (state.peers.has(remoteId)) return;
 
-        // Glare prevention: if we also announced offers, both sides are polite based on peerId order
         const pc = createPeerConnection(remoteId);
-        bindPeerSession(remoteId, pc, null);
+        const session = bindPeerSession(remoteId, pc, null, 'inbound');
 
         try {
           const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
           const remoteSdp = mungeSdpForHighBitrate(msg.offer.sdp, bitrateKbps, els.chkProAudio.checked);
           await pc.setRemoteDescription({ type: 'offer', sdp: remoteSdp });
+          if (!isCurrentPeerSession(session)) return;
 
           if (state.localStream) {
             attachStreamToPc(pc, state.localStream);
           }
 
           const answer = await pc.createAnswer();
+          if (!isCurrentPeerSession(session)) return;
           answer.sdp = mungeSdpForHighBitrate(answer.sdp, bitrateKbps, els.chkProAudio.checked);
           await pc.setLocalDescription(answer);
+          if (!isCurrentPeerSession(session)) return;
           await waitForIceGathering(pc);
+          if (!isCurrentPeerSession(session)) return;
 
           ws.send(JSON.stringify({
             action: 'announce',
@@ -2530,10 +2550,12 @@
               sdp: pc.localDescription.sdp
             }
           }));
-          setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
+          if (!session.connected) setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
         } catch (err) {
-          console.warn('handleIncomingOffer error:', err);
-          cleanupPeer(remoteId);
+          if (isCurrentPeerSession(session)) {
+            console.warn('handleIncomingOffer error:', err);
+            cleanupPeer(remoteId, session);
+          }
         }
       }
 
@@ -2542,8 +2564,10 @@
         const pending = state.pendingOffers.get(msg.offer_id);
         if (!pending) return;
 
-        // Already connected via another tracker
-        if (state.peers.has(remoteId)) {
+        const existing = state.peers.get(remoteId);
+        const replaceInbound = existing && existing.direction === 'inbound' &&
+          !isPeerSessionEstablished(existing) && state.peerId < remoteId;
+        if (existing && !replaceInbound) {
           try { pending.pc.close(); } catch (_) {}
           state.pendingOffers.delete(msg.offer_id);
           return;
@@ -2551,16 +2575,19 @@
 
         state.pendingOffers.delete(msg.offer_id);
         const { pc, dcCtrl } = pending;
-        bindPeerSession(remoteId, pc, dcCtrl);
+        const session = bindPeerSession(remoteId, pc, dcCtrl, 'outbound');
 
         try {
           const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
           const answerSdp = mungeSdpForHighBitrate(msg.answer.sdp, bitrateKbps, els.chkProAudio.checked);
           await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
-          setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
+          if (!isCurrentPeerSession(session)) return;
+          if (!session.connected) setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
         } catch (err) {
-          console.warn('handleIncomingAnswer error:', err);
-          cleanupPeer(remoteId);
+          if (isCurrentPeerSession(session)) {
+            console.warn('handleIncomingAnswer error:', err);
+            cleanupPeer(remoteId, session);
+          }
         }
       }
 
