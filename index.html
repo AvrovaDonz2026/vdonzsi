@@ -1,0 +1,3133 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#EDEAE0">
+  <title>v.donz.si — 纯静态超高清 WebRTC 多人视频与并发文件传输</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23110F0C'/%3E%3Cg fill='none' stroke='%239C3A24' stroke-width='2'%3E%3Ccircle cx='32' cy='32' r='21' opacity='.35'/%3E%3Ccircle cx='32' cy='32' r='13' opacity='.65'/%3E%3Ccircle cx='32' cy='32' r='5' opacity='.9'/%3E%3C/g%3E%3Ccircle cx='32' cy='32' r='2.5' fill='%23D2764F'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&display=swap" media="print" onload="this.media='all'">
+  <style>
+    /* Antiphon v2 inspired design tokens: warm paper, near-black ink, clay signal. no radius, no gloss. */
+    :root {
+      --wall: #EDEAE0;
+      --wall-2: #E5E1D4;
+      --on-wall: #15140F;
+      --on-wall-muted: #6D6759;
+      --wall-rule: #D4CDBB;
+
+      --panel: #F8F6EF;
+      --panel-2: #EEEAE0;
+      --panel-3: #F2EFE5;
+
+      --ink: #15140F;
+      --ink-2: #3D3931;
+      --muted: #726C5E;
+
+      --rule: #DAD3C2;
+      --rule-2: #C4BBA6;
+      --rule-strong: #15140F;
+
+      --signal: #C2663C;
+      --signal-led: #D97757;
+      --seal: #9C3A24;
+      --rubric: #9C3A24;
+      --link: #A54A2A;
+
+      --code-bg: #EAE5D8;
+      --code-ink: #2D2921;
+
+      --success: #5F6B54;
+      --warn: #A2673A;
+      --danger: #9C3A24;
+      --info: #565F6A;
+
+      --grid-dot: rgba(21, 20, 15, 0.065);
+      --radius: 0px;
+      --ease: cubic-bezier(0.2, 0.6, 0.2, 1);
+
+      --font-latin: "Newsreader", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+      --font-cjk: "Songti SC", "Songti TC", "Noto Serif SC", "Noto Serif CJK SC", "Source Han Serif SC", STSong, serif;
+      --font-serif: var(--font-latin), var(--font-cjk), serif;
+      --font-ui: -apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, "SFMono-Regular", "Roboto Mono", Menlo, Consolas, monospace;
+
+      /* Compatibility aliases */
+      --accent: var(--seal);
+      --text-primary: var(--ink);
+      --text-secondary: var(--ink-2);
+      --text-muted: var(--muted);
+    }
+
+    body[data-mode="night"] {
+      --wall: #070706;
+      --wall-2: #100E0B;
+      --on-wall: #F2EDE3;
+      --on-wall-muted: #9A9184;
+      --wall-rule: #26221C;
+
+      --panel: #110F0C;
+      --panel-2: #17140F;
+      --panel-3: #14110E;
+
+      --ink: #F2EDE3;
+      --ink-2: #CFC7B8;
+      --muted: #9A9184;
+
+      --rule: #2A2620;
+      --rule-2: #3A342C;
+      --rule-strong: #4A4338;
+
+      --signal: #D2764F;
+      --signal-led: #E08C6B;
+      --seal: #C86A45;
+      --rubric: #C86A45;
+      --link: #DC8E62;
+
+      --code-bg: #050504;
+      --code-ink: #EDE6D8;
+
+      --success: #93AE9C;
+      --warn: #D9A06E;
+      --danger: #C97A6A;
+      --info: #A9B4C0;
+
+      --grid-dot: rgba(242, 237, 227, 0.045);
+      --accent: var(--signal);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      min-height: 100%;
+      background-color: var(--wall);
+      background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+      background-size: 20px 20px;
+      color: var(--ink);
+      font-family: var(--font-ui);
+      font-size: 14px;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+      transition: background-color 220ms var(--ease), color 220ms var(--ease);
+    }
+
+    ::selection { background: var(--ink); color: var(--panel); }
+
+    button, input, select, textarea {
+      font-family: inherit;
+      font-size: inherit;
+      color: inherit;
+    }
+
+    button { cursor: pointer; border: none; background: none; }
+    .hidden { display: none !important; }
+
+    /* Top Bar — Editorial Masthead */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 14px 28px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--rule-strong);
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      cursor: pointer;
+    }
+
+    .brand-sigil {
+      width: 24px;
+      height: 24px;
+      flex-shrink: 0;
+    }
+
+    .brand-name {
+      font-family: var(--font-serif);
+      font-size: 20px;
+      font-weight: 500;
+      letter-spacing: 0.01em;
+      color: var(--ink);
+      line-height: 1;
+    }
+
+    .brand-tag {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 500;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      padding: 3px 7px;
+      border: 1px solid var(--rule-2);
+      color: var(--muted);
+      background: var(--panel-2);
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 11px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      border: 1px solid var(--rule-2);
+      background: var(--panel-2);
+      color: var(--ink-2);
+    }
+
+    .pill.live {
+      border-color: var(--success);
+      color: var(--success);
+      background: var(--panel);
+    }
+
+    .pill.warn {
+      border-color: var(--warn);
+      color: var(--warn);
+      background: var(--panel);
+    }
+
+    .pill.error {
+      border-color: var(--danger);
+      color: var(--danger);
+      background: var(--panel);
+    }
+
+    .dot {
+      width: 6px;
+      height: 6px;
+      background: currentColor;
+    }
+
+    /* Architectural Zero-Radius Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      padding: 8px 15px;
+      border-radius: 0;
+      font-family: var(--font-ui);
+      font-weight: 500;
+      font-size: 13px;
+      letter-spacing: 0.02em;
+      transition: background-color 180ms var(--ease), color 180ms var(--ease), border-color 180ms var(--ease);
+      background: var(--panel);
+      border: 1px solid var(--rule-2);
+      color: var(--ink);
+      white-space: nowrap;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--panel-2);
+      border-color: var(--rule-strong);
+    }
+
+    .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    .btn-primary {
+      background: var(--ink);
+      border-color: var(--ink);
+      color: var(--panel);
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--seal);
+      border-color: var(--seal);
+      color: #F8F6EF;
+    }
+
+    .btn-blue {
+      background: var(--panel);
+      border-color: var(--seal);
+      color: var(--seal);
+    }
+    .btn-blue:hover:not(:disabled) {
+      background: var(--seal);
+      border-color: var(--seal);
+      color: #F8F6EF;
+    }
+
+    .btn-danger {
+      background: var(--panel);
+      border-color: var(--danger);
+      color: var(--danger);
+    }
+    .btn-danger:hover:not(:disabled) {
+      background: var(--danger);
+      color: #F8F6EF;
+    }
+
+    .btn-sm {
+      padding: 5px 10px;
+      font-size: 12px;
+      font-family: var(--font-mono);
+      letter-spacing: 0.04em;
+    }
+
+    /* Landing View — Filed Document Sheet */
+    .landing-wrap {
+      max-width: 1020px;
+      margin: 28px auto 64px;
+      padding: 40px 44px 48px;
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      border-top: 2px solid var(--rule-strong);
+      box-shadow: 0 40px 80px -70px rgba(21, 20, 15, 0.45);
+    }
+
+    @media (max-width: 720px) {
+      .landing-wrap {
+        margin: 0;
+        padding: 24px 18px 40px;
+        border-left: none;
+        border-right: none;
+      }
+      .topbar { padding: 12px 16px; }
+    }
+
+    .hero {
+      padding-bottom: 28px;
+      margin-bottom: 28px;
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .hero-kicker {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      letter-spacing: 0.2em;
+      text-transform: uppercase;
+      color: var(--rubric);
+      margin-bottom: 10px;
+    }
+
+    .hero h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(28px, 4.2vw, 42px);
+      font-weight: 500;
+      letter-spacing: 0.01em;
+      line-height: 1.22;
+      color: var(--ink);
+      margin-bottom: 12px;
+    }
+
+    .hero p {
+      font-family: var(--font-serif);
+      color: var(--ink-2);
+      max-width: 680px;
+      font-size: 16px;
+      line-height: 1.75;
+    }
+
+    .room-box {
+      background: var(--panel-3);
+      border: 1px solid var(--rule);
+      border-left: 3px solid var(--seal);
+      padding: 18px 20px;
+      margin-bottom: 28px;
+    }
+
+    .room-box-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .room-box-label span {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.14em;
+    }
+
+    .room-input-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .input {
+      flex: 1;
+      min-width: 220px;
+      background: var(--panel);
+      border: 1px solid var(--rule-2);
+      border-radius: 0;
+      padding: 9px 12px;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      color: var(--ink);
+      outline: none;
+    }
+
+    .input:focus { border-color: var(--seal); }
+
+    /* Mode Grid — Hairline Catalog Table Feel */
+    .mode-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 0;
+      border-top: 1px solid var(--rule-strong);
+      border-left: 1px solid var(--rule);
+      margin-bottom: 28px;
+    }
+
+    .mode-card {
+      background: var(--panel);
+      border-right: 1px solid var(--rule);
+      border-bottom: 1px solid var(--rule);
+      padding: 24px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      transition: background-color 180ms var(--ease);
+    }
+
+    .mode-card:hover {
+      background: var(--panel-3);
+    }
+
+    .mode-icon {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--rubric);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .mode-icon::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: var(--rule);
+    }
+
+    .mode-card h3 {
+      font-family: var(--font-serif);
+      font-size: 19px;
+      font-weight: 500;
+      color: var(--ink);
+      line-height: 1.3;
+    }
+
+    .mode-card p {
+      font-size: 13px;
+      color: var(--ink-2);
+      flex: 1;
+      line-height: 1.65;
+    }
+
+    /* Tracker Config Panel */
+    .accordion {
+      background: var(--panel-3);
+      border: 1px solid var(--rule);
+    }
+
+    .accordion-header {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 13px 16px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      letter-spacing: 0.06em;
+      color: var(--ink-2);
+    }
+
+    .accordion-header:hover { color: var(--ink); background: var(--panel-2); }
+
+    .accordion-body {
+      padding: 0 16px 16px;
+      border-top: 1px solid var(--rule);
+    }
+
+    .textarea {
+      width: 100%;
+      min-height: 165px;
+      margin-top: 12px;
+      background: var(--code-bg);
+      border: 1px solid var(--rule-2);
+      border-radius: 0;
+      padding: 10px 12px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--code-ink);
+      resize: vertical;
+      outline: none;
+    }
+
+    .textarea:focus { border-color: var(--seal); }
+
+    /* Studio Layout */
+    .studio-layout {
+      display: grid;
+      grid-template-columns: 1fr 360px;
+      gap: 18px;
+      padding: 18px 24px 28px;
+      max-width: 1600px;
+      margin: 0 auto;
+      min-height: calc(100vh - 56px);
+    }
+
+    @media (max-width: 1024px) {
+      .studio-layout {
+        grid-template-columns: 1fr;
+        padding: 14px;
+      }
+    }
+
+    .stage-col {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+    }
+
+    .video-stage {
+      position: relative;
+      background: #0A0908;
+      border: 1px solid var(--rule-strong);
+      overflow: hidden;
+      aspect-ratio: 16 / 9;
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .video-grid {
+      width: 100%;
+      height: 100%;
+      display: grid;
+      gap: 2px;
+      padding: 2px;
+      background: #0A0908;
+      grid-template-columns: 1fr;
+      grid-auto-rows: 1fr;
+    }
+
+    .video-grid[data-count="2"] { grid-template-columns: repeat(2, 1fr); }
+    .video-grid[data-count="3"],
+    .video-grid[data-count="4"] { grid-template-columns: repeat(2, 1fr); }
+    .video-grid[data-count="5"],
+    .video-grid[data-count="6"] { grid-template-columns: repeat(3, 1fr); }
+    .video-grid[data-count="many"] { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+
+    .video-grid.has-pinned {
+      grid-template-columns: 1fr !important;
+      padding: 0;
+      gap: 0;
+    }
+
+    .video-grid.has-pinned .video-tile:not(.pinned) { display: none; }
+
+    .video-tile {
+      position: relative;
+      background: #110F0C;
+      overflow: hidden;
+      min-height: 0;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .video-tile video {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: #0A0908;
+    }
+
+    .tile-bar {
+      position: absolute;
+      bottom: 8px;
+      left: 8px;
+      right: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      pointer-events: none;
+    }
+
+    .tile-label {
+      background: rgba(17, 15, 12, 0.85);
+      border: 1px solid rgba(242, 237, 227, 0.22);
+      padding: 3px 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      letter-spacing: 0.05em;
+      color: #F2EDE3;
+      pointer-events: auto;
+    }
+
+    .tile-actions {
+      display: flex;
+      gap: 4px;
+      opacity: 0;
+      transition: opacity 150ms var(--ease);
+      pointer-events: auto;
+    }
+
+    .video-tile:hover .tile-actions { opacity: 1; }
+
+    .tile-btn {
+      background: rgba(17, 15, 12, 0.88);
+      border: 1px solid rgba(242, 237, 227, 0.28);
+      color: #F2EDE3;
+      padding: 3px 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+
+    .tile-btn:hover { background: var(--seal); border-color: var(--seal); }
+
+    body.obs-clean .tile-bar { display: none !important; }
+    body.obs-clean .video-grid { padding: 0; gap: 2px; }
+
+    .stage-placeholder {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 28px;
+      text-align: center;
+      color: #9A9184;
+      background: #110F0C;
+    }
+
+    .stage-hud {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      right: 10px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+      pointer-events: none;
+      flex-wrap: wrap;
+    }
+
+    .hud-chip {
+      background: rgba(17, 15, 12, 0.85);
+      border: 1px solid rgba(242, 237, 227, 0.2);
+      padding: 4px 9px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      letter-spacing: 0.06em;
+      color: #F2EDE3;
+      pointer-events: auto;
+    }
+
+    .p2p-error-overlay {
+      position: absolute;
+      inset: 0;
+      background: rgba(17, 15, 12, 0.92);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 28px;
+      text-align: center;
+      z-index: 20;
+    }
+
+    .p2p-error-box {
+      max-width: 480px;
+      background: var(--panel);
+      border: 1px solid var(--danger);
+      border-top: 3px solid var(--danger);
+      padding: 24px;
+      color: var(--ink);
+    }
+
+    .p2p-error-box h3 {
+      font-family: var(--font-serif);
+      color: var(--danger);
+      font-size: 19px;
+      font-weight: 500;
+      margin-bottom: 8px;
+    }
+
+    .p2p-error-box p {
+      color: var(--ink-2);
+      font-size: 13px;
+      margin-bottom: 12px;
+    }
+
+    .diag-code {
+      background: var(--code-bg);
+      border: 1px solid var(--rule-2);
+      padding: 9px 11px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--code-ink);
+      text-align: left;
+      margin-bottom: 14px;
+      word-break: break-all;
+      white-space: pre-wrap;
+    }
+
+    /* Controls & Sidebar Cards */
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      border-top: 2px solid var(--rule-strong);
+      padding: 16px 18px;
+    }
+
+    .card-title {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.14em;
+      color: var(--rubric);
+      padding-bottom: 10px;
+      margin-bottom: 12px;
+      border-bottom: 1px solid var(--rule);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .controls-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .settings-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+      margin-top: 14px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .field label {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+
+    .select {
+      background: var(--panel-3);
+      border: 1px solid var(--rule-2);
+      border-radius: 0;
+      padding: 7px 9px;
+      font-size: 12px;
+      color: var(--ink);
+      outline: none;
+    }
+
+    .select:focus { border-color: var(--seal); }
+
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px solid var(--rule);
+      font-size: 12px;
+      color: var(--muted);
+      flex-wrap: wrap;
+    }
+
+    .checkbox-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      cursor: pointer;
+      color: var(--ink);
+      font-weight: 500;
+    }
+
+    .checkbox-label input { accent-color: var(--seal); }
+
+    /* Sidebar */
+    .side-col {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      min-width: 0;
+    }
+
+    .link-row {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+
+    .link-row input {
+      flex: 1;
+      min-width: 0;
+      background: var(--code-bg);
+      border: 1px solid var(--rule-2);
+      border-radius: 0;
+      padding: 6px 9px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--code-ink);
+    }
+
+    /* Tracker Badges */
+    .tracker-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+
+    .tracker-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 9px;
+      background: var(--panel-3);
+      border: 1px solid var(--rule);
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+
+    .tracker-url {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--ink-2);
+    }
+
+    .badge {
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      padding: 1px 6px;
+      border: 1px solid currentColor;
+      flex-shrink: 0;
+    }
+
+    .badge.ok { color: var(--success); }
+    .badge.wait { color: var(--warn); }
+    .badge.err { color: var(--danger); }
+
+    /* Telemetry Grid */
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 0;
+      border-top: 1px solid var(--rule);
+      border-left: 1px solid var(--rule);
+    }
+
+    .stat-tile {
+      background: var(--panel-3);
+      border-right: 1px solid var(--rule);
+      border-bottom: 1px solid var(--rule);
+      padding: 9px 10px;
+    }
+
+    .stat-label {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+    }
+
+    .stat-val {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 14px;
+      font-weight: 600;
+      margin-top: 3px;
+      color: var(--ink);
+    }
+
+    /* File Transfer */
+    .drop-zone {
+      border: 1px dashed var(--rule-2);
+      padding: 18px 14px;
+      text-align: center;
+      background: var(--panel-3);
+      transition: all 160ms var(--ease);
+      cursor: pointer;
+    }
+
+    .drop-zone:hover, .drop-zone.dragover {
+      border-color: var(--seal);
+      background: var(--panel-2);
+    }
+
+    .drop-zone p {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 4px;
+    }
+
+    .transfer-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 12px;
+      max-height: 260px;
+      overflow-y: auto;
+    }
+
+    .transfer-item {
+      background: var(--panel-3);
+      border: 1px solid var(--rule);
+      padding: 9px 10px;
+      font-size: 12px;
+    }
+
+    .transfer-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .transfer-name {
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--ink);
+    }
+
+    .transfer-meta {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      margin-top: 5px;
+    }
+
+    .progress-bar {
+      height: 3px;
+      background: var(--rule);
+      overflow: hidden;
+    }
+
+    .progress-fill {
+      height: 100%;
+      background: var(--seal);
+      width: 0%;
+      transition: width 100ms linear;
+    }
+
+    /* OBS Clean Mode */
+    body.obs-clean {
+      background: #000;
+      background-image: none;
+      overflow: hidden;
+    }
+
+    body.obs-clean .topbar,
+    body.obs-clean .side-col,
+    body.obs-clean #controlsCard,
+    body.obs-clean #peerBanner {
+      display: none !important;
+    }
+
+    body.obs-clean .studio-layout {
+      display: block;
+      padding: 0;
+      margin: 0;
+      max-width: none;
+      width: 100vw;
+      height: 100vh;
+    }
+
+    body.obs-clean .stage-col { width: 100%; height: 100%; gap: 0; }
+
+    body.obs-clean .video-stage {
+      border: none;
+      aspect-ratio: auto;
+      width: 100vw;
+      height: 100vh;
+    }
+
+    body.obs-clean .stage-hud { opacity: 0; transition: opacity 0.2s; }
+    body.obs-clean .video-stage:hover .stage-hud { opacity: 1; }
+
+    /* Toast */
+    .toast-wrap {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 999;
+      pointer-events: none;
+    }
+
+    .toast {
+      background: var(--ink);
+      border: 1px solid var(--rule-strong);
+      border-left: 3px solid var(--signal);
+      color: var(--panel);
+      padding: 10px 14px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      pointer-events: auto;
+    }
+
+    .toast.ok { border-left-color: var(--success); }
+    .toast.err { border-left-color: var(--danger); }
+  </style>
+</head>
+<body data-mode="day">
+  <!-- Top Bar -->
+  <header class="topbar" id="topbar">
+    <div class="brand" id="brandHomeBtn" title="返回首页">
+      <svg class="brand-sigil" viewBox="0 0 64 64" aria-hidden="true">
+        <rect width="64" height="64" fill="#110F0C"/>
+        <g fill="none" stroke="#9C3A24" stroke-width="2.2">
+          <circle cx="32" cy="32" r="22" opacity="0.4"/>
+          <circle cx="32" cy="32" r="13.5" opacity="0.72"/>
+          <circle cx="32" cy="32" r="5.5" opacity="0.95"/>
+        </g>
+        <circle cx="32" cy="32" r="2.6" fill="#D2764F"/>
+      </svg>
+      <span class="brand-name">v.donz.si</span>
+      <span class="brand-tag">STATIC · NO-TURN</span>
+    </div>
+    <div class="topbar-right">
+      <span class="pill" id="globalStatusPill">
+        <span class="dot"></span>
+        <span id="globalStatusText">就绪</span>
+      </span>
+      <button class="btn btn-sm" id="themeToggleBtn" title="切换昼/夜纸面模式">夜</button>
+      <button class="btn btn-sm hidden" id="leaveRoomBtn">退出房间</button>
+    </div>
+  </header>
+
+  <!-- Landing View -->
+  <main class="landing-wrap" id="landingView">
+    <div class="hero">
+      <div class="hero-kicker">ANTIPHON EDITION · ZERO-BACKEND WEBRTC STUDIO</div>
+      <h1>纯静态超高清多人视频与并发文件快传</h1>
+      <p>零后端、零中继服务器。借用 9 个公共 WebTorrent WebSocket Tracker 并行信令握手，建立端到端全互联超高清视频房与独立 4 路并发二进制文件传输通道。</p>
+    </div>
+
+    <div class="room-box">
+      <div class="room-box-label">
+        <span>10 词助记密钥（约 80-bit 熵 · 存 URL Hash · 空格或连字符均可）</span>
+        <button class="btn btn-sm" id="regenRoomBtn">重新生成 10 词助记密钥</button>
+      </div>
+      <div class="room-input-row">
+        <input type="text" class="input" id="roomInput" placeholder="输入或生成 10 个随机单词助记密钥（如 amber-cedar-linen-...）" spellcheck="false" autocomplete="off">
+        <button class="btn btn-sm" id="copyRoomBtn">复制密钥</button>
+      </div>
+    </div>
+
+    <div class="mode-grid">
+      <div class="mode-card">
+        <div class="mode-icon">01 · MESH STUDIO</div>
+        <h3>多人视频房 / 推流 (Room)</h3>
+        <p>支持多人全互联（Mesh）超清视频同屏，采集摄像头或 4K/60fps 屏幕，最高 50 Mbps 码率与 510 kbps 立体声，同时多路并发传文件。</p>
+        <button class="btn btn-primary" id="startPushBtn">进入多人视频 / 推流端</button>
+      </div>
+
+      <div class="mode-card">
+        <div class="mode-icon">02 · OBS RECEIVER</div>
+        <h3>拉流观看 / OBS 接入 (View)</h3>
+        <p>接收远端超高清画面并查看实时码率、延迟与 ICE 通道诊断；一键复制纯净链接直接贴入 OBS 浏览器源。</p>
+        <button class="btn btn-blue" id="startViewBtn">进入拉流观看端</button>
+      </div>
+
+      <div class="mode-card">
+        <div class="mode-icon">03 · PARALLEL DROP</div>
+        <h3>纯 P2P 文件快传 (File Drop)</h3>
+        <p>无需摄像头与麦克风权限，直接建立独立二进制 DataChannel，支持 64KB 分片背压流控与多文件高速直传。</p>
+        <button class="btn" id="startFileBtn">进入纯文件快传</button>
+      </div>
+    </div>
+
+    <div class="accordion">
+      <button class="accordion-header" id="trackerAccordionBtn" type="button">
+        <span>自定义并行 WebTorrent WSS Trackers（默认 9 节点并行握手）</span>
+        <span id="trackerAccordionArrow">展开 ▾</span>
+      </button>
+      <div class="accordion-body hidden" id="trackerAccordionBody">
+        <textarea class="textarea" id="trackerConfigInput" spellcheck="false"></textarea>
+        <div class="controls-row" style="margin-top: 10px; justify-content: space-between;">
+          <span style="font-size: 12px; color: var(--text-muted);">每行一个 wss:// 地址，所有节点将并行广播 Offer 以提高发现速度。</span>
+          <div class="controls-row">
+            <button class="btn btn-sm" id="resetTrackersBtn">恢复默认</button>
+            <button class="btn btn-sm btn-primary" id="saveTrackersBtn">保存列表</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- Studio View (Push / View / File) -->
+  <main class="studio-layout hidden" id="studioView">
+    <section class="stage-col">
+      <!-- Video Stage -->
+      <div class="video-stage" id="videoStage">
+        <div class="video-grid" id="videoGrid" data-count="0"></div>
+
+        <div class="stage-placeholder" id="stagePlaceholder">
+          <div style="font-size: 28px; opacity: 0.7;" id="placeholderIcon">◉</div>
+          <div style="font-size: 15px; font-weight: 600; color: var(--text-primary);" id="placeholderTitle">等待媒体源或远端流…</div>
+          <div style="font-size: 12px; max-width: 380px;" id="placeholderSub">选择摄像头/屏幕共享开始推流，或等待远端通过同一房间密钥接入。</div>
+        </div>
+
+        <div class="stage-hud">
+          <div class="hud-chip" id="hudRoleChip">MODE</div>
+          <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+            <div class="hud-chip" id="hudStreamChip">-- × -- @ -- fps · -- Mbps</div>
+            <button class="hud-chip hidden" id="exitCleanBtn" style="cursor: pointer;">退出纯净模式</button>
+          </div>
+        </div>
+
+        <!-- Explicit P2P Failure Overlay -->
+        <div class="p2p-error-overlay hidden" id="p2pErrorOverlay">
+          <div class="p2p-error-box">
+            <h3>P2P 直连失败（NAT 打洞超时）</h3>
+            <p>信令已成功发现对方，但双方网络未能建立直接 UDP/ICE 通道（可能处于严格对称型 NAT 或企业防火墙后）。本工具为纯静态零中继架构，不使用 TURN 服务器。</p>
+            <div class="diag-code" id="p2pErrorDiag">ICE State: failed</div>
+            <div class="controls-row" style="justify-content: center;">
+              <button class="btn btn-primary btn-sm" id="retryP2pBtn">重新尝试打洞</button>
+              <button class="btn btn-sm" id="dismissErrorBtn">关闭提示</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Media Controls Card -->
+      <div class="card" id="controlsCard">
+        <div class="card-title">
+          <span id="controlsCardTitle">媒体采集与高码率参数</span>
+          <span style="font-family: var(--mono); font-weight: 500; color: var(--text-muted);" id="peerCountLabel">已连接节点: 0</span>
+        </div>
+
+        <!-- Push Controls -->
+        <div id="pushControlsWrap">
+          <div class="controls-row">
+            <button class="btn btn-primary" id="btnStartCam">开启摄像头</button>
+            <button class="btn btn-blue" id="btnStartScreen">共享屏幕 / 窗口</button>
+            <button class="btn" id="btnToggleMute" disabled>静音麦克风</button>
+            <button class="btn" id="btnToggleCam" disabled>暂停画面</button>
+            <button class="btn btn-danger" id="btnStopMedia" disabled>停止采集</button>
+          </div>
+
+          <div class="settings-grid">
+            <div class="field">
+              <label for="selResolution">采集分辨率</label>
+              <select class="select" id="selResolution">
+                <option value="3840x2160">4K UHD (3840×2160)</option>
+                <option value="2560x1440">2K QHD (2560×1440)</option>
+                <option value="1920x1080" selected>1080p FHD (1920×1080)</option>
+                <option value="1280x720">720p HD (1280×720)</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="selFps">目标帧率</label>
+              <select class="select" id="selFps">
+                <option value="60" selected>60 FPS（丝滑）</option>
+                <option value="30">30 FPS（稳健）</option>
+                <option value="120">120 FPS（高刷实验）</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="selBitrate">目标视频码率（支持实时热调整）</label>
+              <select class="select" id="selBitrate">
+                <option value="4000">4 Mbps（标准）</option>
+                <option value="10000">10 Mbps（高画质）</option>
+                <option value="20000" selected>20 Mbps（超清推流）</option>
+                <option value="35000">35 Mbps（极高码率）</option>
+                <option value="50000">50 Mbps（局域网/光纤极限）</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="selCodec">视频编码偏好</label>
+              <select class="select" id="selCodec">
+                <option value="AUTO" selected>自动协商</option>
+                <option value="AV1">AV1（高压缩率）</option>
+                <option value="VP9">VP9（4K/屏幕清晰）</option>
+                <option value="H264">H.264（硬解兼容性佳）</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="selHint">画面优化模式 (contentHint)</label>
+              <select class="select" id="selHint">
+                <option value="motion" selected>motion（流畅优先 / 摄像头）</option>
+                <option value="detail">detail（锐度优先 / 文字屏幕）</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="toggle-row">
+            <label class="checkbox-label">
+              <input type="checkbox" id="chkProAudio" checked>
+              Pro 音频模式（关闭降噪/回声消除/AGC + 510 kbps 立体声 Opus）
+            </label>
+            <span style="font-family: var(--mono); font-size: 11px; color: var(--text-muted);">SDP b=AS + RTCRtpSender 双重解锁</span>
+          </div>
+        </div>
+
+        <!-- View Controls -->
+        <div id="viewControlsWrap" class="hidden">
+          <div class="controls-row">
+            <button class="btn btn-primary" id="btnUnmuteView">取消静音 / 恢复播放</button>
+            <button class="btn" id="btnFullscreen">全屏播放</button>
+            <button class="btn" id="btnPip">画中画 (PiP)</button>
+            <button class="btn" id="btnEnterClean">预览 OBS 纯净模式</button>
+            <button class="btn" id="btnReconnectView">强制重连</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Sidebar -->
+    <aside class="side-col">
+      <!-- Share Links -->
+      <div class="card">
+        <div class="card-title">
+          <span>分享与 OBS 接入链接</span>
+        </div>
+        <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 4px;">OBS 浏览器源纯净链接（无界面全屏）</div>
+        <div class="link-row">
+          <input type="text" id="obsUrlInput" readonly>
+          <button class="btn btn-sm btn-primary" id="copyObsUrlBtn">复制</button>
+        </div>
+
+        <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 4px; margin-top: 8px;">普通观看 / 文件互传链接</div>
+        <div class="link-row">
+          <input type="text" id="viewUrlInput" readonly>
+          <button class="btn btn-sm" id="copyViewUrlBtn">复制</button>
+        </div>
+      </div>
+
+      <!-- Real-time Telemetry -->
+      <div class="card">
+        <div class="card-title">
+          <span>WebRTC 实时遥测</span>
+          <span style="font-family: var(--mono); font-size: 11px; color: var(--accent);" id="icePairType">ICE: --</span>
+        </div>
+        <div class="stats-grid">
+          <div class="stat-tile">
+            <div class="stat-label">实时视频码率</div>
+            <div class="stat-val" id="statBitrate">0.00 Mbps</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-label">分辨率 / 帧率</div>
+            <div class="stat-val" id="statRes">--</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-label">往返延迟 (RTT)</div>
+            <div class="stat-val" id="statRtt">-- ms</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-label">丢包数 / 编码</div>
+            <div class="stat-val" id="statLoss">--</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- P2P File Transfer -->
+      <div class="card">
+        <div class="card-title">
+          <span>P2P 极速文件传输</span>
+          <span style="font-family: var(--mono); font-size: 11px; color: var(--text-muted);" id="fileChannelStatus">未连接</span>
+        </div>
+
+        <div class="drop-zone" id="fileDropZone">
+          <div style="font-weight: 600; font-size: 13px;">点击选择或拖拽文件到这里</div>
+          <p>独立文件 PeerConnection · 4 路并发二进制通道 · 64KB 切片背压</p>
+          <input type="file" id="fileInput" multiple class="hidden">
+        </div>
+
+        <div class="transfer-list" id="transferList"></div>
+      </div>
+
+      <!-- Multi-Tracker Signaling Status -->
+      <div class="card">
+        <div class="card-title">
+          <span>并行 Tracker 信令状态</span>
+          <span style="font-family: var(--mono); font-size: 11px; color: var(--text-muted);" id="trackerSummary">0/0</span>
+        </div>
+        <div class="tracker-list" id="trackerStatusList"></div>
+      </div>
+    </aside>
+  </main>
+
+  <div class="toast-wrap" id="toastWrap"></div>
+
+  <script>
+    (() => {
+      'use strict';
+
+      // ============================================================
+      // 1. Constants & Config
+      // ============================================================
+      const DEFAULT_TRACKERS = [
+        'wss://tracker.openwebtorrent.com',
+        'wss://tracker.webtorrent.dev',
+        'wss://open.ftorrent.com:443',
+        'wss://tracker.btorrent.xyz',
+        'wss://tracker.files.fm:7073/announce',
+        'wss://video.blender.org/tracker/socket',
+        'wss://peertube.live/tracker/socket',
+        'wss://open.tube/tracker/socket',
+        'wss://qot.abiir.top:443/announce'
+      ];
+
+      const ICE_SERVERS = [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' },
+        { urls: 'stun:stun.cloudflare.com:3478' }
+      ];
+
+      const ICE_GATHER_TIMEOUT_MS = 2800;
+      const P2P_CONNECT_TIMEOUT_MS = 15000;
+      const FILE_CHANNEL_COUNT = 4; // 4 parallel binary DataChannels on dedicated filePc
+      const MAX_CONCURRENT_FILES = 2; // Up to 2 files transmitting simultaneously
+      const FILE_CHUNK_SIZE = 64 * 1024; // 64KB chunks
+      const FILE_HEADER_SIZE = 8; // 4B fileSeq + 4B chunkIdx
+      const FILE_HIGH_WATERMARK = 1024 * 1024; // 1MB backpressure pause per lane
+      const FILE_LOW_WATERMARK = 256 * 1024; // 256KB resume threshold per lane
+      const STORAGE_KEY_TRACKERS = 'v_donz_si_trackers_v2';
+
+      // ============================================================
+      // 2. App State
+      // ============================================================
+      const state = {
+        mode: 'home', // 'home' | 'push' | 'view' | 'file'
+        cleanMode: false,
+        roomId: '',
+        infoHash: '',
+        peerId: generatePeerId(),
+        trackers: loadTrackers(),
+        sockets: new Map(), // url -> { ws, status, timer }
+        pendingOffers: new Map(), // offerId -> { pc, dcCtrl, dcFile, createdAt }
+        peers: new Map(), // remotePeerId -> PeerSession
+        localStream: null,
+        isMuted: false,
+        isCamOff: false,
+        statsTimer: null,
+        announceTimer: null,
+        lastBytes: 0,
+        lastStatsTime: 0,
+        transfers: new Map(), // transferId -> transferObj
+        sendQueue: [],
+        activeFileSends: 0,
+        nextFileSeq: 1,
+        pinnedTileId: null
+      };
+
+      // ============================================================
+      // 3. DOM References
+      // ============================================================
+      const $ = (id) => document.getElementById(id);
+      const els = {
+        brandHomeBtn: $('brandHomeBtn'),
+        globalStatusPill: $('globalStatusPill'),
+        globalStatusText: $('globalStatusText'),
+        leaveRoomBtn: $('leaveRoomBtn'),
+        landingView: $('landingView'),
+        studioView: $('studioView'),
+        roomInput: $('roomInput'),
+        regenRoomBtn: $('regenRoomBtn'),
+        copyRoomBtn: $('copyRoomBtn'),
+        startPushBtn: $('startPushBtn'),
+        startViewBtn: $('startViewBtn'),
+        startFileBtn: $('startFileBtn'),
+        trackerAccordionBtn: $('trackerAccordionBtn'),
+        trackerAccordionArrow: $('trackerAccordionArrow'),
+        trackerAccordionBody: $('trackerAccordionBody'),
+        trackerConfigInput: $('trackerConfigInput'),
+        resetTrackersBtn: $('resetTrackersBtn'),
+        saveTrackersBtn: $('saveTrackersBtn'),
+        videoStage: $('videoStage'),
+        videoGrid: $('videoGrid'),
+        stagePlaceholder: $('stagePlaceholder'),
+        placeholderIcon: $('placeholderIcon'),
+        placeholderTitle: $('placeholderTitle'),
+        placeholderSub: $('placeholderSub'),
+        hudRoleChip: $('hudRoleChip'),
+        hudStreamChip: $('hudStreamChip'),
+        exitCleanBtn: $('exitCleanBtn'),
+        p2pErrorOverlay: $('p2pErrorOverlay'),
+        p2pErrorDiag: $('p2pErrorDiag'),
+        retryP2pBtn: $('retryP2pBtn'),
+        dismissErrorBtn: $('dismissErrorBtn'),
+        controlsCardTitle: $('controlsCardTitle'),
+        peerCountLabel: $('peerCountLabel'),
+        pushControlsWrap: $('pushControlsWrap'),
+        viewControlsWrap: $('viewControlsWrap'),
+        btnStartCam: $('btnStartCam'),
+        btnStartScreen: $('btnStartScreen'),
+        btnToggleMute: $('btnToggleMute'),
+        btnToggleCam: $('btnToggleCam'),
+        btnStopMedia: $('btnStopMedia'),
+        selResolution: $('selResolution'),
+        selFps: $('selFps'),
+        selBitrate: $('selBitrate'),
+        selCodec: $('selCodec'),
+        selHint: $('selHint'),
+        chkProAudio: $('chkProAudio'),
+        btnUnmuteView: $('btnUnmuteView'),
+        btnFullscreen: $('btnFullscreen'),
+        btnPip: $('btnPip'),
+        btnEnterClean: $('btnEnterClean'),
+        btnReconnectView: $('btnReconnectView'),
+        obsUrlInput: $('obsUrlInput'),
+        copyObsUrlBtn: $('copyObsUrlBtn'),
+        viewUrlInput: $('viewUrlInput'),
+        copyViewUrlBtn: $('copyViewUrlBtn'),
+        icePairType: $('icePairType'),
+        statBitrate: $('statBitrate'),
+        statRes: $('statRes'),
+        statRtt: $('statRtt'),
+        statLoss: $('statLoss'),
+        fileChannelStatus: $('fileChannelStatus'),
+        fileDropZone: $('fileDropZone'),
+        fileInput: $('fileInput'),
+        transferList: $('transferList'),
+        trackerSummary: $('trackerSummary'),
+        trackerStatusList: $('trackerStatusList'),
+        toastWrap: $('toastWrap')
+      };
+
+      // ============================================================
+      // 4. Utility Functions & 10-Word Mnemonic Token (256-word list = 80-bit entropy)
+      // ============================================================
+      const MNEMONIC_WORDS = ["acorn", "agate", "alder", "amber", "anchor", "anise", "apple", "apron", "arbor", "arrow", "aspen", "atlas", "attic", "audio", "autumn", "azure", "badge", "baker", "bamboo", "banjo", "barley", "basil", "basin", "bayou", "beacon", "beech", "berry", "birch", "bison", "blade", "bloom", "bluff", "board", "bough", "brass", "bread", "breeze", "brick", "bridge", "brook", "brush", "cabin", "cairn", "camel", "canal", "canoe", "canyon", "caper", "cargo", "carol", "cedar", "cello", "chalk", "charm", "chest", "chime", "cider", "cinder", "citron", "civic", "clasp", "clear", "cliff", "cloak", "clock", "cloud", "clover", "coach", "coast", "cobalt", "cocoa", "comet", "coral", "cornet", "cotton", "court", "craft", "crane", "crater", "creek", "crest", "crisp", "crown", "crumb", "crypt", "cubic", "cumin", "curio", "curve", "cypress", "daisy", "delta", "depot", "desert", "diode", "diver", "doric", "dowel", "draft", "drake", "drift", "drone", "druid", "dunes", "dusk", "eagle", "earth", "easel", "ebony", "echo", "eddy", "egret", "elder", "ember", "enamel", "epoch", "equine", "ermine", "etch", "ether", "fable", "facet", "falcon", "fennel", "ferry", "fiber", "field", "fig", "finch", "fjord", "flame", "flank", "flask", "flint", "flock", "flora", "flute", "focus", "folio", "forge", "fossil", "foyer", "frame", "frost", "fudge", "fungi", "gable", "gale", "garnet", "gauge", "gavel", "gecko", "geode", "giant", "ginger", "glade", "glaze", "gleam", "glint", "globe", "gloss", "glyph", "goose", "gorge", "grain", "grant", "grape", "graph", "gravel", "grove", "guild", "gully", "harbor", "harp", "haven", "hazel", "heath", "hedge", "helix", "heron", "hickory", "hollow", "honey", "horizon", "hound", "humble", "husky", "hydra", "icicle", "ivory", "jacket", "jade", "jasper", "jolly", "joust", "judge", "juniper", "kayak", "keel", "kelp", "kernel", "kettle", "khaki", "kiln", "kiosk", "kite", "knoll", "koala", "label", "labyrinth", "lagoon", "lance", "larch", "lark", "laser", "latch", "laurel", "ledge", "lemon", "lemur", "lens", "lilac", "linen", "lizard", "llama", "lobby", "locket", "lodge", "lotus", "lumen", "lunar", "lute", "lynx", "lyric", "macaw", "magnet", "magpie", "mallet", "mango", "manor", "maple", "marble", "margin", "marsh", "mason", "meadow", "medal", "melon", "mesa", "meter", "mica", "midge", "miller", "mint", "mirror", "mist"];
+
+      function generateMnemonicToken(wordCount = 10) {
+        const arr = new Uint8Array(wordCount);
+        crypto.getRandomValues(arr);
+        const picked = [];
+        for (let i = 0; i < wordCount; i++) {
+          picked.push(MNEMONIC_WORDS[arr[i]]);
+        }
+        return picked.join('-');
+      }
+
+      function normalizeRoomToken(raw) {
+        return String(raw || '')
+          .trim()
+          .toLowerCase()
+          .replace(/[\s_]+/g, '-')
+          .replace(/-+/g, '-')
+          .replace(/^-|-$/g, '');
+      }
+
+      function randomString(len) {
+        const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+        const arr = new Uint8Array(len);
+        crypto.getRandomValues(arr);
+        let out = '';
+        for (let i = 0; i < len; i++) out += chars[arr[i] % chars.length];
+        return out;
+      }
+
+      function generatePeerId() {
+        return '-VD0100-' + randomString(12);
+      }
+
+      async function computeInfoHash(roomId) {
+        const data = new TextEncoder().encode('v-donz-si-v1:' + normalizeRoomToken(roomId));
+        const hashBuf = await crypto.subtle.digest('SHA-1', data);
+        const bytes = new Uint8Array(hashBuf);
+        let bin = '';
+        for (let i = 0; i < bytes.length; i++) {
+          bin += String.fromCharCode(bytes[i]);
+        }
+        return bin;
+      }
+
+      function loadTrackers() {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY_TRACKERS);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+          }
+        } catch (_) {}
+        return [...DEFAULT_TRACKERS];
+      }
+
+      function saveTrackers(list) {
+        state.trackers = list;
+        try {
+          localStorage.setItem(STORAGE_KEY_TRACKERS, JSON.stringify(list));
+        } catch (_) {}
+      }
+
+      function showToast(msg, type = 'ok') {
+        const el = document.createElement('div');
+        el.className = 'toast ' + type;
+        el.textContent = msg;
+        els.toastWrap.appendChild(el);
+        setTimeout(() => {
+          el.style.opacity = '0';
+          el.style.transition = 'opacity 0.25s';
+          setTimeout(() => el.remove(), 260);
+        }, 2800);
+      }
+
+      async function copyText(text, label = '已复制') {
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(text);
+            showToast(label, 'ok');
+            return;
+          }
+        } catch (_) {}
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          document.execCommand('copy');
+          showToast(label, 'ok');
+        } catch (_) {
+          showToast('复制失败，请手动选中复制', 'err');
+        }
+        ta.remove();
+      }
+
+      function formatBytes(bytes) {
+        if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+        const units = ['B', 'KB', 'MB', 'GB'];
+        const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+        return (bytes / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 2) + ' ' + units[i];
+      }
+
+      function setGlobalStatus(text, tone = '') {
+        els.globalStatusText.textContent = text;
+        els.globalStatusPill.className = 'pill' + (tone ? ' ' + tone : '');
+      }
+
+      // ============================================================
+      // 5. High-Bitrate SDP Munging & Codec Preferences
+      // ============================================================
+      function mungeSdpForHighBitrate(sdp, bitrateKbps, proAudio) {
+        if (!sdp) return sdp;
+        const lines = sdp.split('\r\n');
+        const out = [];
+        let inVideo = false;
+        let inAudio = false;
+        const bps = bitrateKbps * 1000;
+        const startKbps = Math.max(2000, Math.floor(bitrateKbps * 0.6));
+
+        for (let i = 0; i < lines.length; i++) {
+          let line = lines[i];
+
+          if (line.startsWith('m=video')) {
+            inVideo = true;
+            inAudio = false;
+            out.push(line);
+            continue;
+          }
+          if (line.startsWith('m=audio')) {
+            inVideo = false;
+            inAudio = true;
+            out.push(line);
+            continue;
+          }
+          if (line.startsWith('m=')) {
+            inVideo = false;
+            inAudio = false;
+            out.push(line);
+            continue;
+          }
+
+          // Remove existing bandwidth caps in video section
+          if (inVideo && (line.startsWith('b=AS:') || line.startsWith('b=TIAS:'))) {
+            continue;
+          }
+
+          // Inject high bitrate right after c=IN line in video section
+          if (inVideo && line.startsWith('c=IN')) {
+            out.push(line);
+            out.push('b=AS:' + bitrateKbps);
+            out.push('b=TIAS:' + bps);
+            continue;
+          }
+
+          // Append x-google bitrate hints on video fmtp lines
+          if (inVideo && line.startsWith('a=fmtp:')) {
+            if (!line.includes('x-google-max-bitrate')) {
+              line += `;x-google-max-bitrate=${bitrateKbps};x-google-start-bitrate=${startKbps};x-google-min-bitrate=1500`;
+            }
+            out.push(line);
+            continue;
+          }
+
+          // Pro Audio Opus 510kbps Stereo
+          if (inAudio && proAudio && line.startsWith('a=fmtp:') && line.includes('minptime=')) {
+            const extras = [];
+            if (!line.includes('stereo=')) extras.push('stereo=1');
+            if (!line.includes('sprop-stereo=')) extras.push('sprop-stereo=1');
+            if (!line.includes('maxaveragebitrate=')) extras.push('maxaveragebitrate=510000');
+            if (!line.includes('cbr=')) extras.push('cbr=1');
+            if (!line.includes('useinbandfec=')) extras.push('useinbandfec=1');
+            if (extras.length) line += ';' + extras.join(';');
+            out.push(line);
+            continue;
+          }
+
+          out.push(line);
+        }
+
+        return out.join('\r\n');
+      }
+
+      function applyCodecPreference(pc) {
+        const pref = els.selCodec.value;
+        if (pref === 'AUTO' || typeof RTCRtpSender === 'undefined' || !RTCRtpSender.getCapabilities) return;
+        const caps = RTCRtpSender.getCapabilities('video');
+        if (!caps || !caps.codecs) return;
+
+        const mimeTarget = 'video/' + pref.toLowerCase();
+        const preferred = caps.codecs.filter((c) => c.mimeType.toLowerCase() === mimeTarget);
+        const others = caps.codecs.filter((c) => c.mimeType.toLowerCase() !== mimeTarget);
+        if (!preferred.length) return;
+
+        pc.getTransceivers().forEach((tr) => {
+          if (tr.sender && tr.sender.track && tr.sender.track.kind === 'video' && tr.setCodecPreferences) {
+            try {
+              tr.setCodecPreferences([...preferred, ...others]);
+            } catch (_) {}
+          }
+        });
+      }
+
+      async function applyLiveSenderBitrate(pc) {
+        const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
+        const maxFps = parseInt(els.selFps.value, 10) || 60;
+        const hint = els.selHint.value;
+
+        for (const sender of pc.getSenders()) {
+          if (!sender.track) continue;
+          if (sender.track.kind === 'video') {
+            try {
+              if ('contentHint' in sender.track) sender.track.contentHint = hint;
+            } catch (_) {}
+            try {
+              const params = sender.getParameters();
+              if (!params.encodings || !params.encodings.length) {
+                params.encodings = [{}];
+              }
+              params.encodings[0].maxBitrate = bitrateKbps * 1000;
+              params.encodings[0].maxFramerate = maxFps;
+              params.encodings[0].scaleResolutionDownBy = 1;
+              params.degradationPreference = 'maintain-resolution';
+              await sender.setParameters(params);
+            } catch (_) {}
+          } else if (sender.track.kind === 'audio' && els.chkProAudio.checked) {
+            try {
+              const params = sender.getParameters();
+              if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+              params.encodings[0].maxBitrate = 510000;
+              await sender.setParameters(params);
+            } catch (_) {}
+          }
+        }
+      }
+
+      // ============================================================
+      // 6. WebRTC Peer Connection & Strict P2P Failure Watchdog
+      // ============================================================
+      function createPeerConnection(remotePeerId = null) {
+        const pc = new RTCPeerConnection({
+          iceServers: ICE_SERVERS,
+          iceCandidatePoolSize: 4
+        });
+
+        const gatheredTypes = new Set();
+
+        pc.addEventListener('icecandidate', (ev) => {
+          if (ev.candidate && ev.candidate.candidate) {
+            const m = ev.candidate.candidate.match(/typ\s+(\w+)/);
+            if (m) gatheredTypes.add(m[1]);
+          }
+        });
+
+        pc._gatheredTypes = gatheredTypes;
+        pc._remotePeerId = remotePeerId;
+        return pc;
+      }
+
+      function waitForIceGathering(pc) {
+        if (pc.iceGatheringState === 'complete') return Promise.resolve();
+        return new Promise((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            pc.removeEventListener('icegatheringstatechange', onState);
+            clearTimeout(timer);
+            resolve();
+          };
+          const onState = () => {
+            if (pc.iceGatheringState === 'complete') finish();
+          };
+          const timer = setTimeout(finish, ICE_GATHER_TIMEOUT_MS);
+          pc.addEventListener('icegatheringstatechange', onState);
+        });
+      }
+
+      // ============================================================
+      // 6a. Multi-Person Adaptive Video Grid Manager
+      // ============================================================
+      function updateGridLayout() {
+        const tiles = els.videoGrid.querySelectorAll('.video-tile');
+        const count = tiles.length;
+        els.videoGrid.setAttribute('data-count', count > 6 ? 'many' : String(count));
+        if (count === 0) {
+          els.stagePlaceholder.classList.remove('hidden');
+          state.pinnedTileId = null;
+          els.videoGrid.classList.remove('has-pinned');
+        } else {
+          els.stagePlaceholder.classList.add('hidden');
+        }
+        // Clear pin if pinned tile was removed
+        if (state.pinnedTileId && !document.getElementById('tile_' + state.pinnedTileId)) {
+          state.pinnedTileId = null;
+          els.videoGrid.classList.remove('has-pinned');
+        }
+      }
+
+      function upsertVideoTile(tileId, stream, label, isLocal = false) {
+        let tile = document.getElementById('tile_' + tileId);
+        let video;
+        if (!tile) {
+          tile = document.createElement('div');
+          tile.className = 'video-tile';
+          tile.id = 'tile_' + tileId;
+          tile.innerHTML = `
+            <video autoplay playsinline></video>
+            <div class="tile-bar">
+              <span class="tile-label">${escapeHtml(label)}</span>
+              <div class="tile-actions">
+                <button class="tile-btn" data-pin="${escapeHtml(tileId)}">聚焦</button>
+                ${isLocal ? '' : `<button class="tile-btn" data-mute="${escapeHtml(tileId)}">静音</button>`}
+              </div>
+            </div>
+          `;
+          els.videoGrid.appendChild(tile);
+        } else {
+          const lbl = tile.querySelector('.tile-label');
+          if (lbl) lbl.textContent = label;
+        }
+        video = tile.querySelector('video');
+        if (video.srcObject !== stream) {
+          video.srcObject = stream;
+        }
+        video.muted = isLocal;
+        video.play().catch(() => {
+          if (!isLocal) {
+            video.muted = true;
+            video.play().catch(() => {});
+            showToast('浏览器拦截了有声自动播放，请点击“取消静音”', 'warn');
+          }
+        });
+        updateGridLayout();
+      }
+
+      function removeVideoTile(tileId) {
+        const tile = document.getElementById('tile_' + tileId);
+        if (tile) {
+          const v = tile.querySelector('video');
+          if (v) v.srcObject = null;
+          tile.remove();
+        }
+        updateGridLayout();
+      }
+
+      function togglePinTile(tileId) {
+        const tile = document.getElementById('tile_' + tileId);
+        if (!tile) return;
+        if (state.pinnedTileId === tileId) {
+          state.pinnedTileId = null;
+          tile.classList.remove('pinned');
+          els.videoGrid.classList.remove('has-pinned');
+          const btn = tile.querySelector('[data-pin]');
+          if (btn) btn.textContent = '聚焦';
+        } else {
+          els.videoGrid.querySelectorAll('.video-tile.pinned').forEach((el) => {
+            el.classList.remove('pinned');
+            const b = el.querySelector('[data-pin]');
+            if (b) b.textContent = '聚焦';
+          });
+          state.pinnedTileId = tileId;
+          tile.classList.add('pinned');
+          els.videoGrid.classList.add('has-pinned');
+          const btn = tile.querySelector('[data-pin]');
+          if (btn) btn.textContent = '恢复网格';
+        }
+      }
+
+      function bindPeerSession(remotePeerId, pc, dcCtrl) {
+        // Close existing session if replacing
+        if (state.peers.has(remotePeerId)) {
+          cleanupPeer(remotePeerId);
+        }
+
+        const session = {
+          remotePeerId,
+          pc,
+          dcCtrl,
+          filePc: null,
+          fileChannels: new Map(), // laneIdx (0..3) -> RTCDataChannel
+          incomingFiles: new Map(), // fileSeq -> TransferObj
+          connected: false,
+          watchdog: null
+        };
+
+        state.peers.set(remotePeerId, session);
+        updatePeerCount();
+
+        // Start 15s strict P2P watchdog
+        session.watchdog = setTimeout(() => {
+          if (!session.connected && pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') {
+            triggerP2pFailure(session, 'ICE 打洞超时 (15s)');
+          }
+        }, P2P_CONNECT_TIMEOUT_MS);
+
+        pc.addEventListener('iceconnectionstatechange', () => {
+          const st = pc.iceConnectionState;
+          if (st === 'connected' || st === 'completed') {
+            session.connected = true;
+            clearTimeout(session.watchdog);
+            els.p2pErrorOverlay.classList.add('hidden');
+            setGlobalStatus('P2P 已直连', 'live');
+            applyLiveSenderBitrate(pc);
+            updateFileChannelBadge();
+          } else if (st === 'failed') {
+            clearTimeout(session.watchdog);
+            triggerP2pFailure(session, 'ICE 状态变为 failed');
+          } else if (st === 'disconnected') {
+            setGlobalStatus('连接波动，尝试恢复…', 'warn');
+          } else if (st === 'closed') {
+            cleanupPeer(remotePeerId);
+          }
+        });
+
+        pc.addEventListener('track', (ev) => {
+          if (!session.remoteStream) {
+            session.remoteStream = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream();
+          }
+          if (!session.remoteStream.getTracks().includes(ev.track)) {
+            session.remoteStream.addTrack(ev.track);
+          }
+          const shortPeer = remotePeerId.slice(-5);
+          upsertVideoTile('peer_' + remotePeerId, session.remoteStream, '远端 · ' + shortPeer, false);
+          ev.track.onended = () => {
+            if (session.remoteStream) {
+              session.remoteStream.removeTrack(ev.track);
+              if (session.remoteStream.getTracks().length === 0) {
+                removeVideoTile('peer_' + remotePeerId);
+              }
+            }
+          };
+        });
+
+        pc.addEventListener('datachannel', (ev) => {
+          if (ev.channel.label === 'ctrl') {
+            session.dcCtrl = ev.channel;
+            setupCtrlChannel(session);
+          }
+        });
+
+        if (dcCtrl) setupCtrlChannel(session);
+
+        // Attach local stream if pushing
+        if (state.localStream) {
+          attachStreamToPc(pc, state.localStream);
+        }
+
+        return session;
+      }
+
+      function triggerP2pFailure(session, reason) {
+        const otherConnected = Array.from(state.peers.values()).some((s) => s !== session && s.connected);
+        const shortPeer = session.remotePeerId.slice(-5);
+        if (otherConnected) {
+          showToast(`节点 ${shortPeer} P2P 打洞失败 (${reason})，其余成员保持在线`, 'err');
+          cleanupPeer(session.remotePeerId);
+          return;
+        }
+        setGlobalStatus('P2P 直连失败', 'error');
+        const types = Array.from(session.pc._gatheredTypes || []).join(', ') || 'none';
+        els.p2pErrorDiag.textContent =
+          `节点: ${shortPeer} | 原因: ${reason}\n` +
+          `ICE State: ${session.pc.iceConnectionState} | Signaling: ${session.pc.signalingState}\n` +
+          `本地采集候选类型: [${types}] (无 TURN 中继)`;
+        els.p2pErrorOverlay.classList.remove('hidden');
+      }
+
+      function cleanupPeer(remotePeerId) {
+        const session = state.peers.get(remotePeerId);
+        if (!session) return;
+        clearTimeout(session.watchdog);
+        try { session.dcCtrl && session.dcCtrl.close(); } catch (_) {}
+        session.fileChannels.forEach((dc) => { try { dc.close(); } catch (_) {} });
+        session.fileChannels.clear();
+        try { session.filePc && session.filePc.close(); } catch (_) {}
+        try { session.pc && session.pc.close(); } catch (_) {}
+        removeVideoTile('peer_' + remotePeerId);
+        state.peers.delete(remotePeerId);
+        updatePeerCount();
+        updateFileChannelBadge();
+      }
+
+      function attachStreamToPc(pc, stream) {
+        const existingTracks = new Set(pc.getSenders().map((s) => s.track).filter(Boolean));
+        stream.getTracks().forEach((track) => {
+          if (!existingTracks.has(track)) {
+            pc.addTrack(track, stream);
+          }
+        });
+        applyCodecPreference(pc);
+        applyLiveSenderBitrate(pc);
+      }
+
+      async function renegotiateWithPeer(session) {
+        if (!session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
+        try {
+          const offer = await session.pc.createOffer();
+          const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
+          offer.sdp = mungeSdpForHighBitrate(offer.sdp, bitrateKbps, els.chkProAudio.checked);
+          await session.pc.setLocalDescription(offer);
+          session.dcCtrl.send(JSON.stringify({
+            type: 'renegotiate-offer',
+            sdp: session.pc.localDescription.sdp
+          }));
+        } catch (err) {
+          console.warn('Renegotiate failed:', err);
+        }
+      }
+
+      function setupCtrlChannel(session) {
+        const dc = session.dcCtrl;
+        dc.onopen = () => {
+          updateFileChannelBadge();
+          // If we already have a local stream and tracks weren't in initial SDP, renegotiate
+          if (state.localStream && state.mode === 'push') {
+            attachStreamToPc(session.pc, state.localStream);
+            renegotiateWithPeer(session);
+          }
+          // Deterministic initiator spins up dedicated filePc (isolated from media congestion control)
+          if (state.peerId > session.remotePeerId && !session.filePc) {
+            initFilePeerConnection(session, true);
+          }
+        };
+        dc.onmessage = async (ev) => {
+          let msg;
+          try { msg = JSON.parse(ev.data); } catch (_) { return; }
+
+          if (msg.type === 'renegotiate-offer') {
+            try {
+              await session.pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
+              const answer = await session.pc.createAnswer();
+              const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
+              answer.sdp = mungeSdpForHighBitrate(answer.sdp, bitrateKbps, els.chkProAudio.checked);
+              await session.pc.setLocalDescription(answer);
+              dc.send(JSON.stringify({
+                type: 'renegotiate-answer',
+                sdp: session.pc.localDescription.sdp
+              }));
+            } catch (err) {
+              console.warn('Handle renegotiate offer error:', err);
+            }
+          } else if (msg.type === 'renegotiate-answer') {
+            try {
+              await session.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+              applyLiveSenderBitrate(session.pc);
+            } catch (err) {
+              console.warn('Handle renegotiate answer error:', err);
+            }
+          } else if (msg.type === 'file-pc-offer') {
+            await handleFilePcOffer(session, msg.sdp);
+          } else if (msg.type === 'file-pc-answer') {
+            try {
+              if (session.filePc) {
+                await session.filePc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+              }
+            } catch (err) {
+              console.warn('file-pc-answer error:', err);
+            }
+          } else if (msg.type === 'file-pc-ice') {
+            try {
+              if (session.filePc && msg.candidate) {
+                await session.filePc.addIceCandidate(msg.candidate);
+              }
+            } catch (_) {}
+          } else if (msg.type === 'file-meta') {
+            const tObj = {
+              id: msg.id,
+              seq: msg.seq,
+              name: msg.name,
+              size: msg.size,
+              mime: msg.mime || 'application/octet-stream',
+              totalChunks: msg.totalChunks,
+              receivedChunks: 0,
+              dir: 'recv',
+              received: 0,
+              chunks: new Array(msg.totalChunks),
+              startedAt: performance.now(),
+              done: false,
+              blobUrl: null
+            };
+            session.incomingFiles.set(msg.seq, tObj);
+            state.transfers.set(tObj.id, tObj);
+            renderTransfers();
+          } else if (msg.type === 'file-done') {
+            const tObj = session.incomingFiles.get(msg.seq);
+            if (tObj && !tObj.done && tObj.totalChunks === 0) {
+              finalizeIncomingFile(session, tObj);
+            }
+          }
+        };
+      }
+
+      // ============================================================
+      // 7. Multi-Concurrent P2P File Transfer Engine
+      //    Dedicated filePc (isolated from Media PC) + 4 parallel binary lanes
+      // ============================================================
+      async function initFilePeerConnection(session, isInitiator) {
+        if (session.filePc) {
+          try { session.filePc.close(); } catch (_) {}
+        }
+        const fpc = new RTCPeerConnection({ iceServers: ICE_SERVERS, iceCandidatePoolSize: 4 });
+        session.filePc = fpc;
+
+        fpc.addEventListener('icecandidate', (ev) => {
+          if (ev.candidate && session.dcCtrl && session.dcCtrl.readyState === 'open') {
+            session.dcCtrl.send(JSON.stringify({
+              type: 'file-pc-ice',
+              candidate: ev.candidate
+            }));
+          }
+        });
+
+        fpc.addEventListener('datachannel', (ev) => {
+          const m = ev.channel.label.match(/^file-(\d+)$/);
+          if (m) {
+            const lane = parseInt(m[1], 10);
+            session.fileChannels.set(lane, ev.channel);
+            setupFileLane(session, ev.channel);
+          }
+        });
+
+        if (isInitiator) {
+          for (let lane = 0; lane < FILE_CHANNEL_COUNT; lane++) {
+            const dc = fpc.createDataChannel('file-' + lane, { ordered: true });
+            session.fileChannels.set(lane, dc);
+            setupFileLane(session, dc);
+          }
+          try {
+            const offer = await fpc.createOffer();
+            await fpc.setLocalDescription(offer);
+            if (session.dcCtrl && session.dcCtrl.readyState === 'open') {
+              session.dcCtrl.send(JSON.stringify({
+                type: 'file-pc-offer',
+                sdp: fpc.localDescription.sdp
+              }));
+            }
+          } catch (err) {
+            console.warn('initFilePeerConnection offer error:', err);
+          }
+        }
+      }
+
+      async function handleFilePcOffer(session, sdp) {
+        await initFilePeerConnection(session, false);
+        try {
+          await session.filePc.setRemoteDescription({ type: 'offer', sdp });
+          const answer = await session.filePc.createAnswer();
+          await session.filePc.setLocalDescription(answer);
+          if (session.dcCtrl && session.dcCtrl.readyState === 'open') {
+            session.dcCtrl.send(JSON.stringify({
+              type: 'file-pc-answer',
+              sdp: session.filePc.localDescription.sdp
+            }));
+          }
+        } catch (err) {
+          console.warn('handleFilePcOffer error:', err);
+        }
+      }
+
+      function setupFileLane(session, dc) {
+        dc.binaryType = 'arraybuffer';
+        dc.bufferedAmountLowThreshold = FILE_LOW_WATERMARK;
+
+        dc.onopen = () => {
+          updateFileChannelBadge();
+          processFileSendQueue();
+        };
+        dc.onclose = () => updateFileChannelBadge();
+
+        dc.onmessage = (ev) => {
+          if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength < FILE_HEADER_SIZE) return;
+          const dv = new DataView(ev.data);
+          const seq = dv.getUint32(0, true);
+          const chunkIdx = dv.getUint32(4, true);
+          const payload = ev.data.slice(FILE_HEADER_SIZE);
+
+          const tObj = session.incomingFiles.get(seq);
+          if (!tObj || tObj.done) return;
+
+          if (!tObj.chunks[chunkIdx]) {
+            tObj.chunks[chunkIdx] = payload;
+            tObj.receivedChunks++;
+            tObj.received += payload.byteLength;
+            renderTransferProgress(tObj);
+            if (tObj.receivedChunks >= tObj.totalChunks) {
+              finalizeIncomingFile(session, tObj);
+            }
+          }
+        };
+      }
+
+      function finalizeIncomingFile(session, tObj) {
+        if (tObj.done) return;
+        const blob = new Blob(tObj.chunks, { type: tObj.mime });
+        tObj.chunks = [];
+        tObj.done = true;
+        tObj.received = tObj.size;
+        tObj.blobUrl = URL.createObjectURL(blob);
+        session.incomingFiles.delete(tObj.seq);
+        renderTransfers();
+        triggerDownload(tObj.blobUrl, tObj.name);
+        showToast(`已接收文件: ${tObj.name}`, 'ok');
+      }
+
+      function triggerDownload(url, filename) {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+
+      function getReadyFileSessions() {
+        const ready = [];
+        state.peers.forEach((s) => {
+          const openLanes = [];
+          s.fileChannels.forEach((dc) => {
+            if (dc.readyState === 'open') openLanes.push(dc);
+          });
+          if (openLanes.length > 0 && s.dcCtrl && s.dcCtrl.readyState === 'open') {
+            ready.push({ session: s, lanes: openLanes });
+          }
+        });
+        return ready;
+      }
+
+      function enqueueFilesForSend(fileList) {
+        const ready = getReadyFileSessions();
+        if (!ready.length) {
+          showToast('并发文件通道尚未就绪，请等待 P2P 连接完成', 'err');
+          return;
+        }
+        Array.from(fileList).forEach((file) => {
+          const id = 'f_' + randomString(10);
+          const seq = state.nextFileSeq++;
+          const totalChunks = Math.ceil(file.size / FILE_CHUNK_SIZE);
+          const tObj = {
+            id,
+            seq,
+            name: file.name,
+            size: file.size,
+            mime: file.type || 'application/octet-stream',
+            totalChunks,
+            dir: 'send',
+            sent: 0,
+            startedAt: performance.now(),
+            done: false,
+            file
+          };
+          state.transfers.set(id, tObj);
+          state.sendQueue.push(tObj);
+        });
+        renderTransfers();
+        processFileSendQueue();
+      }
+
+      function waitForBufferDrain(dc) {
+        if (dc.bufferedAmount <= FILE_HIGH_WATERMARK) return Promise.resolve();
+        return new Promise((resolve) => {
+          const onLow = () => {
+            clearInterval(poll);
+            dc.removeEventListener('bufferedamountlow', onLow);
+            resolve();
+          };
+          dc.addEventListener('bufferedamountlow', onLow);
+          const poll = setInterval(() => {
+            if (dc.readyState !== 'open' || dc.bufferedAmount <= FILE_LOW_WATERMARK) {
+              clearInterval(poll);
+              dc.removeEventListener('bufferedamountlow', onLow);
+              resolve();
+            }
+          }, 40);
+        });
+      }
+
+      function processFileSendQueue() {
+        while (state.activeFileSends < MAX_CONCURRENT_FILES && state.sendQueue.length > 0) {
+          const tObj = state.sendQueue.shift();
+          state.activeFileSends++;
+          sendSingleFileParallel(tObj).finally(() => {
+            state.activeFileSends--;
+            processFileSendQueue();
+          });
+        }
+      }
+
+      async function sendSingleFileParallel(tObj) {
+        const ready = getReadyFileSessions();
+        if (!ready.length) {
+          showToast(`发送中断（无可用并发通道）: ${tObj.name}`, 'err');
+          return;
+        }
+
+        tObj.startedAt = performance.now();
+        const metaMsg = JSON.stringify({
+          type: 'file-meta',
+          seq: tObj.seq,
+          id: tObj.id,
+          name: tObj.name,
+          size: tObj.size,
+          mime: tObj.mime,
+          totalChunks: tObj.totalChunks
+        });
+        ready.forEach(({ session }) => {
+          if (session.dcCtrl && session.dcCtrl.readyState === 'open') {
+            session.dcCtrl.send(metaMsg);
+          }
+        });
+
+        const file = tObj.file;
+        const laneCount = Math.min(...ready.map((r) => r.lanes.length));
+        let nextChunk = 0;
+
+        const worker = async (laneIdx) => {
+          while (nextChunk < tObj.totalChunks) {
+            const idx = nextChunk++;
+            const start = idx * FILE_CHUNK_SIZE;
+            const end = Math.min(start + FILE_CHUNK_SIZE, file.size);
+            const buf = await file.slice(start, end).arrayBuffer();
+
+            const packet = new Uint8Array(FILE_HEADER_SIZE + buf.byteLength);
+            const dv = new DataView(packet.buffer);
+            dv.setUint32(0, tObj.seq, true);
+            dv.setUint32(4, idx, true);
+            packet.set(new Uint8Array(buf), FILE_HEADER_SIZE);
+
+            for (const { lanes } of ready) {
+              const dc = lanes[laneIdx];
+              if (!dc || dc.readyState !== 'open') continue;
+              if (dc.bufferedAmount > FILE_HIGH_WATERMARK) {
+                await waitForBufferDrain(dc);
+              }
+              if (dc.readyState === 'open') {
+                dc.send(packet.buffer);
+              }
+            }
+
+            tObj.sent += buf.byteLength;
+            renderTransferProgress(tObj);
+          }
+        };
+
+        const workers = [];
+        for (let i = 0; i < laneCount; i++) workers.push(worker(i));
+        await Promise.all(workers);
+
+        const doneMsg = JSON.stringify({ type: 'file-done', seq: tObj.seq, id: tObj.id });
+        ready.forEach(({ session }) => {
+          if (session.dcCtrl && session.dcCtrl.readyState === 'open') {
+            session.dcCtrl.send(doneMsg);
+          }
+        });
+
+        tObj.done = true;
+        tObj.file = null;
+        renderTransfers();
+        showToast(`文件并发发送完成 (${laneCount}路): ${tObj.name}`, 'ok');
+      }
+
+      function renderTransfers() {
+        els.transferList.innerHTML = '';
+        const items = Array.from(state.transfers.values()).reverse();
+        items.forEach((t) => {
+          const div = document.createElement('div');
+          div.className = 'transfer-item';
+          div.id = 'tx_' + t.id;
+
+          const doneBytes = t.dir === 'send' ? t.sent : t.received;
+          const pct = t.size > 0 ? Math.min(100, Math.round((doneBytes / t.size) * 100)) : 100;
+          const elapsed = Math.max(0.05, (performance.now() - t.startedAt) / 1000);
+          const speed = formatBytes(doneBytes / elapsed) + '/s';
+          const dirTag = t.dir === 'send' ? '↑ 发送' : '↓ 接收';
+
+          div.innerHTML = `
+            <div class="transfer-top">
+              <span class="transfer-name" title="${escapeHtml(t.name)}">${dirTag} · ${escapeHtml(t.name)}</span>
+              ${t.done && t.blobUrl ? `<button class="btn btn-sm" data-dl="${t.id}">保存</button>` : `<span style="font-family:var(--mono);font-size:11px;color:var(--accent);" data-pct="${t.id}">${pct}%</span>`}
+            </div>
+            <div class="progress-bar"><div class="progress-fill" data-bar="${t.id}" style="width:${pct}%"></div></div>
+            <div class="transfer-meta">
+              <span data-bytes="${t.id}">${formatBytes(doneBytes)} / ${formatBytes(t.size)}</span>
+              <span data-speed="${t.id}">${t.done ? '完成' : speed}</span>
+            </div>
+          `;
+          els.transferList.appendChild(div);
+        });
+      }
+
+      function renderTransferProgress(t) {
+        const doneBytes = t.dir === 'send' ? t.sent : t.received;
+        const pct = t.size > 0 ? Math.min(100, Math.round((doneBytes / t.size) * 100)) : 100;
+        const elapsed = Math.max(0.05, (performance.now() - t.startedAt) / 1000);
+        const speed = formatBytes(doneBytes / elapsed) + '/s';
+
+        const bar = els.transferList.querySelector(`[data-bar="${t.id}"]`);
+        const pctEl = els.transferList.querySelector(`[data-pct="${t.id}"]`);
+        const bytesEl = els.transferList.querySelector(`[data-bytes="${t.id}"]`);
+        const speedEl = els.transferList.querySelector(`[data-speed="${t.id}"]`);
+        if (bar) bar.style.width = pct + '%';
+        if (pctEl) pctEl.textContent = pct + '%';
+        if (bytesEl) bytesEl.textContent = `${formatBytes(doneBytes)} / ${formatBytes(t.size)}`;
+        if (speedEl) speedEl.textContent = speed;
+      }
+
+      function escapeHtml(str) {
+        return String(str).replace(/[&<>"']/g, (c) => ({
+          '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[c]));
+      }
+
+      // ============================================================
+      // 8. Multi-Tracker WebTorrent WebSocket Signaling
+      // ============================================================
+      async function createOfferBatch(count = 2) {
+        const offers = [];
+        const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
+
+        for (let i = 0; i < count; i++) {
+          const offerId = randomString(20);
+          const pc = createPeerConnection();
+          const dcCtrl = pc.createDataChannel('ctrl', { ordered: true });
+
+          if (state.localStream) {
+            attachStreamToPc(pc, state.localStream);
+          }
+
+          const offer = await pc.createOffer({
+            offerToReceiveAudio: true,
+            offerToReceiveVideo: true
+          });
+          offer.sdp = mungeSdpForHighBitrate(offer.sdp, bitrateKbps, els.chkProAudio.checked);
+          await pc.setLocalDescription(offer);
+          await waitForIceGathering(pc);
+
+          state.pendingOffers.set(offerId, { pc, dcCtrl, createdAt: Date.now() });
+          offers.push({
+            offer_id: offerId,
+            offer: {
+              type: 'offer',
+              sdp: pc.localDescription.sdp
+            }
+          });
+        }
+        return offers;
+      }
+
+      function pruneOldOffers() {
+        const now = Date.now();
+        for (const [id, item] of state.pendingOffers.entries()) {
+          if (now - item.createdAt > 90000) {
+            try { item.pc.close(); } catch (_) {}
+            state.pendingOffers.delete(id);
+          }
+        }
+      }
+
+      async function startTrackers() {
+        stopTrackers();
+        state.infoHash = await computeInfoHash(state.roomId);
+        renderTrackerList();
+        setGlobalStatus('正在通过多 Tracker 寻址…', 'warn');
+
+        const offers = await createOfferBatch(2);
+
+        state.trackers.forEach((url) => {
+          connectSingleTracker(url, offers);
+        });
+
+        // Periodic re-announce every 25s for late joiners
+        state.announceTimer = setInterval(async () => {
+          if (state.mode === 'home') return;
+          pruneOldOffers();
+          const needed = Math.max(1, 2 - state.pendingOffers.size);
+          const freshOffers = await createOfferBatch(needed);
+          state.sockets.forEach((entry) => {
+            if (entry.ws && entry.ws.readyState === WebSocket.OPEN) {
+              sendAnnounce(entry.ws, freshOffers);
+            }
+          });
+        }, 25000);
+      }
+
+      function connectSingleTracker(url, initialOffers) {
+        const entry = { ws: null, status: 'wait', timer: null };
+        state.sockets.set(url, entry);
+        renderTrackerList();
+
+        let ws;
+        try {
+          ws = new WebSocket(url);
+        } catch (_) {
+          entry.status = 'err';
+          renderTrackerList();
+          return;
+        }
+        entry.ws = ws;
+
+        ws.onopen = () => {
+          entry.status = 'ok';
+          renderTrackerList();
+          sendAnnounce(ws, initialOffers);
+        };
+
+        ws.onmessage = async (ev) => {
+          let msg;
+          try { msg = JSON.parse(ev.data); } catch (_) { return; }
+          if (!msg || msg.info_hash !== state.infoHash) return;
+          if (msg.peer_id === state.peerId) return;
+
+          // Incoming Offer from remote peer
+          if (msg.offer && msg.offer_id && msg.peer_id) {
+            await handleIncomingOffer(ws, msg);
+          }
+          // Incoming Answer to one of our pending offers
+          else if (msg.answer && msg.offer_id && msg.peer_id) {
+            await handleIncomingAnswer(msg);
+          }
+        };
+
+        ws.onerror = () => {
+          entry.status = 'err';
+          renderTrackerList();
+        };
+
+        ws.onclose = () => {
+          if (entry.status !== 'err') entry.status = 'err';
+          renderTrackerList();
+        };
+      }
+
+      function sendAnnounce(ws, offers) {
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        const payload = {
+          action: 'announce',
+          info_hash: state.infoHash,
+          peer_id: state.peerId,
+          numwant: 10,
+          uploaded: 0,
+          downloaded: 0,
+          left: 1,
+          offers
+        };
+        try {
+          ws.send(JSON.stringify(payload));
+        } catch (_) {}
+      }
+
+      async function handleIncomingOffer(ws, msg) {
+        const remoteId = msg.peer_id;
+        // Deduplicate: already connected or connecting to this peer
+        if (state.peers.has(remoteId)) return;
+
+        // Glare prevention: if we also announced offers, both sides are polite based on peerId order
+        const pc = createPeerConnection(remoteId);
+        bindPeerSession(remoteId, pc, null);
+
+        try {
+          const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
+          const remoteSdp = mungeSdpForHighBitrate(msg.offer.sdp, bitrateKbps, els.chkProAudio.checked);
+          await pc.setRemoteDescription({ type: 'offer', sdp: remoteSdp });
+
+          if (state.localStream) {
+            attachStreamToPc(pc, state.localStream);
+          }
+
+          const answer = await pc.createAnswer();
+          answer.sdp = mungeSdpForHighBitrate(answer.sdp, bitrateKbps, els.chkProAudio.checked);
+          await pc.setLocalDescription(answer);
+          await waitForIceGathering(pc);
+
+          ws.send(JSON.stringify({
+            action: 'announce',
+            info_hash: state.infoHash,
+            peer_id: state.peerId,
+            to_peer_id: remoteId,
+            offer_id: msg.offer_id,
+            answer: {
+              type: 'answer',
+              sdp: pc.localDescription.sdp
+            }
+          }));
+          setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
+        } catch (err) {
+          console.warn('handleIncomingOffer error:', err);
+          cleanupPeer(remoteId);
+        }
+      }
+
+      async function handleIncomingAnswer(msg) {
+        const remoteId = msg.peer_id;
+        const pending = state.pendingOffers.get(msg.offer_id);
+        if (!pending) return;
+
+        // Already connected via another tracker
+        if (state.peers.has(remoteId)) {
+          try { pending.pc.close(); } catch (_) {}
+          state.pendingOffers.delete(msg.offer_id);
+          return;
+        }
+
+        state.pendingOffers.delete(msg.offer_id);
+        const { pc, dcCtrl } = pending;
+        bindPeerSession(remoteId, pc, dcCtrl);
+
+        try {
+          const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
+          const answerSdp = mungeSdpForHighBitrate(msg.answer.sdp, bitrateKbps, els.chkProAudio.checked);
+          await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+          setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
+        } catch (err) {
+          console.warn('handleIncomingAnswer error:', err);
+          cleanupPeer(remoteId);
+        }
+      }
+
+      function stopTrackers() {
+        clearInterval(state.announceTimer);
+        state.announceTimer = null;
+        state.sockets.forEach((entry) => {
+          try { entry.ws && entry.ws.close(); } catch (_) {}
+        });
+        state.sockets.clear();
+        state.pendingOffers.forEach((p) => {
+          try { p.pc.close(); } catch (_) {}
+        });
+        state.pendingOffers.clear();
+      }
+
+      function renderTrackerList() {
+        els.trackerStatusList.innerHTML = '';
+        let okCount = 0;
+        state.trackers.forEach((url) => {
+          const entry = state.sockets.get(url);
+          const st = entry ? entry.status : 'wait';
+          if (st === 'ok') okCount++;
+          const label = st === 'ok' ? '已连接' : st === 'err' ? '离线' : '连接中';
+          const shortUrl = url.replace(/^wss?:\/\//, '');
+          const div = document.createElement('div');
+          div.className = 'tracker-item';
+          div.innerHTML = `
+            <span class="tracker-url" title="${escapeHtml(url)}">${escapeHtml(shortUrl)}</span>
+            <span class="badge ${st}">${label}</span>
+          `;
+          els.trackerStatusList.appendChild(div);
+        });
+        els.trackerSummary.textContent = `${okCount}/${state.trackers.length}`;
+      }
+
+      // ============================================================
+      // 9. Media Capture (Camera / Screen / Pro Audio)
+      // ============================================================
+      function getAudioConstraints() {
+        if (els.chkProAudio.checked) {
+          return {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+            channelCount: 2,
+            sampleRate: 48000
+          };
+        }
+        return {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        };
+      }
+
+      async function startMedia(sourceType) {
+        stopLocalMedia();
+        const [w, h] = els.selResolution.value.split('x').map(Number);
+        const fps = parseInt(els.selFps.value, 10) || 60;
+
+        try {
+          let stream;
+          if (sourceType === 'screen') {
+            els.selHint.value = 'detail';
+            stream = await navigator.mediaDevices.getDisplayMedia({
+              video: { width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: fps } },
+              audio: getAudioConstraints()
+            });
+          } else {
+            els.selHint.value = 'motion';
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: { width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: fps } },
+              audio: getAudioConstraints()
+            });
+          }
+
+          state.localStream = stream;
+          state.isMuted = false;
+          state.isCamOff = false;
+
+          upsertVideoTile('local', stream, sourceType === 'screen' ? '本机 · 屏幕共享' : '本机 · 摄像头', true);
+          els.btnToggleMute.disabled = false;
+          els.btnToggleCam.disabled = false;
+          els.btnStopMedia.disabled = false;
+          els.btnToggleMute.textContent = '静音麦克风';
+          els.btnToggleCam.textContent = '暂停画面';
+
+          stream.getVideoTracks().forEach((t) => {
+            t.onended = () => stopLocalMedia();
+          });
+
+          // Attach to all connected peers & renegotiate
+          state.peers.forEach((session) => {
+            attachStreamToPc(session.pc, stream);
+            renegotiateWithPeer(session);
+          });
+
+          // Also refresh pending offers so new joiners get the stream immediately
+          if (state.mode === 'push') {
+            const freshOffers = await createOfferBatch(2);
+            state.sockets.forEach((entry) => {
+              if (entry.ws && entry.ws.readyState === WebSocket.OPEN) {
+                sendAnnounce(entry.ws, freshOffers);
+              }
+            });
+          }
+
+          showToast(sourceType === 'screen' ? '屏幕共享已开启' : '摄像头已开启', 'ok');
+        } catch (err) {
+          showToast('采集失败：' + (err.message || '权限被拒绝或设备不可用'), 'err');
+        }
+      }
+
+      function stopLocalMedia() {
+        if (state.localStream) {
+          state.localStream.getTracks().forEach((t) => t.stop());
+          state.localStream = null;
+        }
+        removeVideoTile('local');
+        els.btnToggleMute.disabled = true;
+        els.btnToggleCam.disabled = true;
+        els.btnStopMedia.disabled = true;
+      }
+
+      // ============================================================
+      // 10. Real-time WebRTC Stats Polling
+      // ============================================================
+      function startStatsLoop() {
+        stopStatsLoop();
+        state.lastBytes = 0;
+        state.lastStatsTime = performance.now();
+
+        state.statsTimer = setInterval(async () => {
+          const firstSession = Array.from(state.peers.values()).find((s) => s.connected);
+          if (!firstSession) {
+            els.statBitrate.textContent = '0.00 Mbps';
+            els.statRes.textContent = '--';
+            els.statRtt.textContent = '-- ms';
+            els.statLoss.textContent = '--';
+            els.icePairType.textContent = 'ICE: --';
+            els.hudStreamChip.textContent = '等待 P2P 直连…';
+            return;
+          }
+
+          try {
+            const report = await firstSession.pc.getStats();
+            const isPush = state.mode === 'push';
+            let videoBytes = 0;
+            let width = 0, height = 0, fps = 0;
+            let rttMs = null;
+            let packetsLost = 0;
+            let codecName = '';
+            let pairDesc = '';
+            const codecs = new Map();
+            const candidates = new Map();
+
+            report.forEach((r) => {
+              if (r.type === 'codec') codecs.set(r.id, r.mimeType || '');
+              if (r.type === 'local-candidate' || r.type === 'remote-candidate') candidates.set(r.id, r);
+            });
+
+            report.forEach((r) => {
+              if (isPush && r.type === 'outbound-rtp' && r.kind === 'video') {
+                videoBytes = r.bytesSent || 0;
+                width = r.frameWidth || 0;
+                height = r.frameHeight || 0;
+                fps = Math.round(r.framesPerSecond || 0);
+                if (r.codecId && codecs.has(r.codecId)) {
+                  codecName = codecs.get(r.codecId).replace('video/', '');
+                }
+              } else if (!isPush && r.type === 'inbound-rtp' && r.kind === 'video') {
+                videoBytes = r.bytesReceived || 0;
+                width = r.frameWidth || 0;
+                height = r.frameHeight || 0;
+                fps = Math.round(r.framesPerSecond || 0);
+                packetsLost = r.packetsLost || 0;
+                if (r.codecId && codecs.has(r.codecId)) {
+                  codecName = codecs.get(r.codecId).replace('video/', '');
+                }
+              } else if (r.type === 'candidate-pair' && (r.state === 'succeeded' || r.nominated)) {
+                if (typeof r.currentRoundTripTime === 'number') {
+                  rttMs = Math.round(r.currentRoundTripTime * 1000);
+                }
+                const loc = candidates.get(r.localCandidateId);
+                const rem = candidates.get(r.remoteCandidateId);
+                if (loc && rem) {
+                  pairDesc = `${loc.candidateType}↔${rem.candidateType}`;
+                }
+              }
+            });
+
+            const now = performance.now();
+            const dt = (now - state.lastStatsTime) / 1000;
+            let mbps = 0;
+            if (dt > 0.2 && state.lastBytes > 0 && videoBytes >= state.lastBytes) {
+              mbps = ((videoBytes - state.lastBytes) * 8) / (dt * 1_000_000);
+            }
+            state.lastBytes = videoBytes;
+            state.lastStatsTime = now;
+
+            els.statBitrate.textContent = mbps.toFixed(2) + ' Mbps';
+            els.statRes.textContent = width && height ? `${width}×${height} @${fps}` : '--';
+            els.statRtt.textContent = rttMs !== null ? `${rttMs} ms` : '-- ms';
+            els.statLoss.textContent = `${packetsLost} / ${codecName || '--'}`;
+            els.icePairType.textContent = 'ICE: ' + (pairDesc || 'P2P');
+            els.hudStreamChip.textContent =
+              width && height
+                ? `${width}×${height} @ ${fps}fps · ${mbps.toFixed(1)} Mbps · ${rttMs ?? '--'}ms`
+                : `P2P 已连接 · ${rttMs ?? '--'}ms`;
+          } catch (_) {}
+        }, 1000);
+      }
+
+      function stopStatsLoop() {
+        clearInterval(state.statsTimer);
+        state.statsTimer = null;
+      }
+
+      function updatePeerCount() {
+        els.peerCountLabel.textContent = '已连接节点: ' + state.peers.size;
+      }
+
+      function updateFileChannelBadge() {
+        const ready = getReadyFileSessions();
+        const totalLanes = ready.reduce((sum, r) => sum + r.lanes.length, 0);
+        els.fileChannelStatus.textContent = totalLanes > 0 ? `独立连接 · ${totalLanes} 路并发就绪` : '等待并发通道';
+        els.fileChannelStatus.style.color = totalLanes > 0 ? 'var(--accent)' : 'var(--text-muted)';
+      }
+
+      // ============================================================
+      // 11. Routing & View Management
+      // ============================================================
+      function buildShareUrls(roomId) {
+        const base = window.location.href.split('#')[0];
+        return {
+          obs: `${base}#view=${encodeURIComponent(roomId)}&clean=1`,
+          view: `${base}#view=${encodeURIComponent(roomId)}`,
+          push: `${base}#push=${encodeURIComponent(roomId)}`
+        };
+      }
+
+      function parseHash() {
+        const raw = (window.location.hash || '').replace(/^#/, '');
+        if (!raw) return { mode: 'home', roomId: '', clean: false };
+        const params = new URLSearchParams(raw);
+        if (params.has('push')) {
+          return { mode: 'push', roomId: normalizeRoomToken(params.get('push')) || generateMnemonicToken(10), clean: false };
+        }
+        if (params.has('view')) {
+          return { mode: 'view', roomId: normalizeRoomToken(params.get('view')), clean: params.get('clean') === '1' };
+        }
+        if (params.has('file')) {
+          return { mode: 'file', roomId: normalizeRoomToken(params.get('file')) || generateMnemonicToken(10), clean: false };
+        }
+        return { mode: 'home', roomId: '', clean: false };
+      }
+
+      async function enterMode(mode, roomId, clean = false) {
+        leaveCurrentRoom(false);
+
+        state.mode = mode;
+        state.roomId = normalizeRoomToken(roomId) || generateMnemonicToken(10);
+        state.cleanMode = clean;
+
+        if (mode === 'home') {
+          document.body.classList.remove('obs-clean');
+          els.landingView.classList.remove('hidden');
+          els.studioView.classList.add('hidden');
+          els.leaveRoomBtn.classList.add('hidden');
+          setGlobalStatus('就绪', '');
+          return;
+        }
+
+        els.landingView.classList.add('hidden');
+        els.studioView.classList.remove('hidden');
+        els.leaveRoomBtn.classList.remove('hidden');
+        els.p2pErrorOverlay.classList.add('hidden');
+
+        if (clean) {
+          document.body.classList.add('obs-clean');
+          els.exitCleanBtn.classList.remove('hidden');
+        } else {
+          document.body.classList.remove('obs-clean');
+          els.exitCleanBtn.classList.add('hidden');
+        }
+
+        const urls = buildShareUrls(state.roomId);
+        els.obsUrlInput.value = urls.obs;
+        els.viewUrlInput.value = urls.view;
+
+        if (mode === 'push') {
+          els.hudRoleChip.textContent = 'ROOM · 多人推流与同屏';
+          els.controlsCardTitle.textContent = '媒体采集与高码率参数';
+          els.pushControlsWrap.classList.remove('hidden');
+          els.viewControlsWrap.classList.add('hidden');
+          els.placeholderTitle.textContent = '尚未开启画面采集';
+          els.placeholderSub.textContent = '点击下方“开启摄像头”或“共享屏幕”，即可向远端超高清直推；也可以直接用右侧传文件。';
+        } else if (mode === 'view') {
+          els.hudRoleChip.textContent = clean ? 'OBS · 纯净拉流' : 'VIEW · 拉流端';
+          els.controlsCardTitle.textContent = '拉流播放控制';
+          els.pushControlsWrap.classList.add('hidden');
+          els.viewControlsWrap.classList.remove('hidden');
+          els.placeholderTitle.textContent = '正在等待推流端接入…';
+          els.placeholderSub.textContent = '已向多个公共 Tracker 广播房间 Hash，推流端进入同一房间后将自动 P2P 直连。';
+        } else if (mode === 'file') {
+          els.hudRoleChip.textContent = 'FILE · 纯文件快传';
+          els.controlsCardTitle.textContent = '纯文件传输模式（可随时追加视频流）';
+          els.pushControlsWrap.classList.remove('hidden');
+          els.viewControlsWrap.classList.add('hidden');
+          els.placeholderTitle.textContent = '纯 P2P 文件传输模式';
+          els.placeholderSub.textContent = '把右侧“普通观看 / 文件互传链接”发给对方，连上后直接在右侧拖入文件即可高速互传。';
+        }
+
+        updateFileChannelBadge();
+        startStatsLoop();
+        await startTrackers();
+      }
+
+      function leaveCurrentRoom(resetHash = true) {
+        stopLocalMedia();
+        stopTrackers();
+        stopStatsLoop();
+        Array.from(state.peers.keys()).forEach((id) => cleanupPeer(id));
+        els.videoGrid.innerHTML = '';
+        state.pinnedTileId = null;
+        els.videoGrid.classList.remove('has-pinned');
+        updateGridLayout();
+        els.p2pErrorOverlay.classList.add('hidden');
+        document.body.classList.remove('obs-clean');
+        if (resetHash) {
+          history.replaceState(null, '', window.location.pathname + window.location.search);
+        }
+      }
+
+      // ============================================================
+      // 12. Event Listeners
+      // ============================================================
+      els.brandHomeBtn.addEventListener('click', () => {
+        leaveCurrentRoom(true);
+        enterMode('home', '');
+      });
+
+      els.leaveRoomBtn.addEventListener('click', () => {
+        leaveCurrentRoom(true);
+        enterMode('home', '');
+      });
+
+      els.regenRoomBtn.addEventListener('click', () => {
+        els.roomInput.value = generateMnemonicToken(10);
+        showToast('已生成新的 10 词助记密钥（80-bit 熵）', 'ok');
+      });
+
+      els.copyRoomBtn.addEventListener('click', () => {
+        copyText(els.roomInput.value.trim(), '房间密钥已复制');
+      });
+
+      els.startPushBtn.addEventListener('click', () => {
+        const room = normalizeRoomToken(els.roomInput.value) || generateMnemonicToken(10);
+        window.location.hash = `push=${encodeURIComponent(room)}`;
+      });
+
+      els.startViewBtn.addEventListener('click', () => {
+        const room = normalizeRoomToken(els.roomInput.value);
+        if (!room) {
+          showToast('请先输入或粘贴对方的房间密钥', 'err');
+          return;
+        }
+        window.location.hash = `view=${encodeURIComponent(room)}`;
+      });
+
+      els.startFileBtn.addEventListener('click', () => {
+        const room = normalizeRoomToken(els.roomInput.value) || generateMnemonicToken(10);
+        window.location.hash = `file=${encodeURIComponent(room)}`;
+      });
+
+      els.trackerAccordionBtn.addEventListener('click', () => {
+        const isHidden = els.trackerAccordionBody.classList.toggle('hidden');
+        els.trackerAccordionArrow.textContent = isHidden ? '展开 ▾' : '收起 ▴';
+      });
+
+      els.resetTrackersBtn.addEventListener('click', () => {
+        saveTrackers([...DEFAULT_TRACKERS]);
+        els.trackerConfigInput.value = DEFAULT_TRACKERS.join('\n');
+        showToast('已恢复默认 Tracker 列表', 'ok');
+      });
+
+      els.saveTrackersBtn.addEventListener('click', () => {
+        const list = els.trackerConfigInput.value
+          .split('\n')
+          .map((s) => s.trim())
+          .filter((s) => s.startsWith('wss://') || s.startsWith('ws://'));
+        if (!list.length) {
+          showToast('请至少输入一个有效的 wss:// 地址', 'err');
+          return;
+        }
+        saveTrackers(list);
+        showToast(`已保存 ${list.length} 个 Tracker 节点`, 'ok');
+      });
+
+      // Push controls
+      els.btnStartCam.addEventListener('click', () => startMedia('camera'));
+      els.btnStartScreen.addEventListener('click', () => startMedia('screen'));
+      els.btnStopMedia.addEventListener('click', () => {
+        stopLocalMedia();
+        showToast('已停止本地采集', 'ok');
+      });
+
+      els.btnToggleMute.addEventListener('click', () => {
+        if (!state.localStream) return;
+        state.isMuted = !state.isMuted;
+        state.localStream.getAudioTracks().forEach((t) => { t.enabled = !state.isMuted; });
+        els.btnToggleMute.textContent = state.isMuted ? '取消静音' : '静音麦克风';
+      });
+
+      els.btnToggleCam.addEventListener('click', () => {
+        if (!state.localStream) return;
+        state.isCamOff = !state.isCamOff;
+        state.localStream.getVideoTracks().forEach((t) => { t.enabled = !state.isCamOff; });
+        els.btnToggleCam.textContent = state.isCamOff ? '恢复画面' : '暂停画面';
+      });
+
+      // Hot-update bitrate / fps / hint without reconnecting
+      [els.selBitrate, els.selFps, els.selHint].forEach((sel) => {
+        sel.addEventListener('change', () => {
+          state.peers.forEach((s) => applyLiveSenderBitrate(s.pc));
+          showToast(`已热更新推流参数 (${(parseInt(els.selBitrate.value, 10) / 1000).toFixed(0)} Mbps)`, 'ok');
+        });
+      });
+
+      // Multi-tile grid actions (Pin / Per-tile Mute)
+      els.videoGrid.addEventListener('click', (ev) => {
+        const pinBtn = ev.target.closest('[data-pin]');
+        if (pinBtn) {
+          togglePinTile(pinBtn.getAttribute('data-pin'));
+          return;
+        }
+        const muteBtn = ev.target.closest('[data-mute]');
+        if (muteBtn) {
+          const tile = document.getElementById('tile_' + muteBtn.getAttribute('data-mute'));
+          const v = tile && tile.querySelector('video');
+          if (v) {
+            v.muted = !v.muted;
+            muteBtn.textContent = v.muted ? '取消静音' : '静音';
+          }
+        }
+      });
+
+      // View controls
+      els.btnUnmuteView.addEventListener('click', () => {
+        els.videoGrid.querySelectorAll('.video-tile:not(#tile_local) video').forEach((v) => {
+          v.muted = false;
+          v.play().catch(() => {});
+        });
+        showToast('已尝试恢复所有远端有声播放', 'ok');
+      });
+
+      els.btnFullscreen.addEventListener('click', () => {
+        if (els.videoStage.requestFullscreen) els.videoStage.requestFullscreen().catch(() => {});
+      });
+
+      els.btnPip.addEventListener('click', () => {
+        const targetVideo = els.videoGrid.querySelector('.video-tile.pinned video') ||
+          els.videoGrid.querySelector('.video-tile:not(#tile_local) video') ||
+          els.videoGrid.querySelector('video');
+        if (document.pictureInPictureEnabled && targetVideo && targetVideo.requestPictureInPicture) {
+          targetVideo.requestPictureInPicture().catch(() => showToast('当前无法开启画中画', 'err'));
+        }
+      });
+
+      els.btnEnterClean.addEventListener('click', () => {
+        document.body.classList.add('obs-clean');
+        els.exitCleanBtn.classList.remove('hidden');
+      });
+
+      els.exitCleanBtn.addEventListener('click', () => {
+        document.body.classList.remove('obs-clean');
+        els.exitCleanBtn.classList.add('hidden');
+      });
+
+      els.btnReconnectView.addEventListener('click', () => {
+        Array.from(state.peers.keys()).forEach((id) => cleanupPeer(id));
+        els.p2pErrorOverlay.classList.add('hidden');
+        startTrackers();
+        showToast('正在重新发起多 Tracker 握手…', 'ok');
+      });
+
+      els.retryP2pBtn.addEventListener('click', () => {
+        Array.from(state.peers.keys()).forEach((id) => cleanupPeer(id));
+        els.p2pErrorOverlay.classList.add('hidden');
+        startTrackers();
+      });
+
+      els.dismissErrorBtn.addEventListener('click', () => {
+        els.p2pErrorOverlay.classList.add('hidden');
+      });
+
+      // Copy URLs
+      els.copyObsUrlBtn.addEventListener('click', () => copyText(els.obsUrlInput.value, 'OBS 纯净拉流链接已复制'));
+      els.copyViewUrlBtn.addEventListener('click', () => copyText(els.viewUrlInput.value, '观看与文件互传链接已复制'));
+
+      // File Drop & Input
+      els.fileDropZone.addEventListener('click', () => els.fileInput.click());
+      els.fileInput.addEventListener('change', (ev) => {
+        if (ev.target.files && ev.target.files.length) {
+          enqueueFilesForSend(ev.target.files);
+          ev.target.value = '';
+        }
+      });
+
+      els.fileDropZone.addEventListener('dragover', (ev) => {
+        ev.preventDefault();
+        els.fileDropZone.classList.add('dragover');
+      });
+      els.fileDropZone.addEventListener('dragleave', () => {
+        els.fileDropZone.classList.remove('dragover');
+      });
+      els.fileDropZone.addEventListener('drop', (ev) => {
+        ev.preventDefault();
+        els.fileDropZone.classList.remove('dragover');
+        if (ev.dataTransfer && ev.dataTransfer.files.length) {
+          enqueueFilesForSend(ev.dataTransfer.files);
+        }
+      });
+
+      // Transfer list download button delegation
+      els.transferList.addEventListener('click', (ev) => {
+        const btn = ev.target.closest('[data-dl]');
+        if (!btn) return;
+        const t = state.transfers.get(btn.getAttribute('data-dl'));
+        if (t && t.blobUrl) triggerDownload(t.blobUrl, t.name);
+      });
+
+      // Hash change listener
+      window.addEventListener('hashchange', () => {
+        const parsed = parseHash();
+        enterMode(parsed.mode, parsed.roomId, parsed.clean);
+      });
+
+      // Day / Night Paper Theme Toggle (Antiphon style)
+      const THEME_STORAGE_KEY = 'v_donz_si_theme_v1';
+      const themeToggleBtn = $('themeToggleBtn');
+      function applyTheme(mode) {
+        document.body.setAttribute('data-mode', mode);
+        if (themeToggleBtn) themeToggleBtn.textContent = mode === 'night' ? '昼' : '夜';
+        try { localStorage.setItem(THEME_STORAGE_KEY, mode); } catch (_) {}
+      }
+      if (themeToggleBtn) {
+        themeToggleBtn.addEventListener('click', () => {
+          const cur = document.body.getAttribute('data-mode') === 'night' ? 'day' : 'night';
+          applyTheme(cur);
+        });
+      }
+      try {
+        const savedTheme = localStorage.getItem(THEME_STORAGE_KEY);
+        if (savedTheme === 'night' || savedTheme === 'day') applyTheme(savedTheme);
+      } catch (_) {}
+
+      // ============================================================
+      // 13. Init
+      // ============================================================
+      els.roomInput.value = generateMnemonicToken(10);
+      els.trackerConfigInput.value = state.trackers.join('\n');
+
+      const initial = parseHash();
+      enterMode(initial.mode, initial.roomId, initial.clean);
+    })();
+  </script>
+</body>
+</html>
