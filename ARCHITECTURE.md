@@ -150,6 +150,6 @@ URL Hash 增加 `signal=mqtt|nostr|manual|auto` 字段并随分享链接传播�
 
 * **超大文件（> 2 GB）内存限制**：当前接收端使用内存 `Blob` 组装分片，数百 MB 至 1\~2 GB 通常无压力；若需传输 10 GB+ 超大文件，可接入 Chrome 的 **File System Access API**（`showSaveFilePicker`）直接流式落盘。
 
-* **国内网络下的公共节点连通性**：内置 10 个公共 WSS Tracker（涵盖 WebTorrent 社区节点与 PeerTube 公共中继）以及 4 个 MQTT / 7 个 Nostr 公共节点（默认列表由自托管 `signaling.js` 的 `SIGNAL_ENDPOINTS` 提供，其中本次新增的 8 个节点均经实际浏览器验证协议转发；所有公共节点不承诺可用性）；顶栏「信令节点」面板提供可持久化的三组自定义列表（非法行整组拒绝、重复去重、恢复默认即移除覆盖），房间内可一键「应用已保存节点」按当前信令方式重新寻址且保留已建立的 P2P 会话；如果特定网络环境屏蔽了默认节点，可随时替换为可用的地址。
+* **国内网络下的公共节点连通性**：内置 10 个公共 WSS Tracker（涵盖 WebTorrent 社区节点与 PeerTube 公共中继）以及 4 个 MQTT / 7 个 Nostr 公共节点（MQTT / Nostr 的默认列表由自托管 `signaling.js` 的 `SIGNAL_ENDPOINTS` 提供；其中本次在 Tracker / MQTT / Nostr 三组新增的 8 个节点均经实际浏览器验证协议转发；所有公共节点不承诺可用性）；顶栏「信令节点」面板提供可持久化的三组自定义列表（非法行整组拒绝、重复去重、恢复默认即移除覆盖），房间内可一键「应用已保存节点」按当前信令方式重新寻址且保留已建立的 P2P 会话；如果特定网络环境屏蔽了默认节点，可随时替换为可用的地址。
 
 * **对称型 NAT**：按设计原则不引入 TURN，遇到此类网络时最快的无成本替代是让两端连入同一虚拟局域网（如 Tailscale / ZeroTier），此时 ICE 会直接走 `host` 候选秒通。

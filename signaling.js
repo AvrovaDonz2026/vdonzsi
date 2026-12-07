@@ -16,9 +16,7 @@ const loadNoble = () => (nobleLoad ??= Promise.all([
   import('./vendor/noble/hashes/utils.js'),
 ]));
 
-// Operator-documented public nodes (see README for provenance). Small explicit list;
-// availability is never guaranteed and callers must treat each entry as best-effort.
-// Every entry below was probe-checked for WSS protocol forwarding before inclusion.
+// Public defaults are best-effort. See README.md for how to replace them.
 export const SIGNAL_ENDPOINTS = {
   mqtt: [
     'wss://broker.emqx.io:8084/mqtt',
