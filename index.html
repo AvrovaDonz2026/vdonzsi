@@ -1237,6 +1237,40 @@
             <button class="btn" id="btnEnterClean" data-i18n="btn.view.clean">预览 OBS 纯净模式</button>
             <button class="btn" id="btnReconnectView" data-i18n="btn.view.reconnect">强制重连</button>
           </div>
+          <div class="settings-grid" style="margin-top: 12px;">
+            <div class="field">
+              <label for="viewQualitySource" data-i18n="view.quality.source">视频来源</label>
+              <select class="select" id="viewQualitySource">
+                <option value="" data-i18n="view.quality.source.none">等待视频来源…</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="viewQualityResolution" data-i18n="view.quality.resolution">分辨率上限</label>
+              <select class="select" id="viewQualityResolution">
+                <option value="auto" data-i18n="opt.res.auto">跟随推流端</option>
+                <option value="3840x2160" data-i18n="opt.res.3840">4K</option>
+                <option value="2560x1440" data-i18n="opt.res.2560">1440p</option>
+                <option value="1920x1080" data-i18n="opt.res.1920">1080p</option>
+                <option value="1280x720" data-i18n="opt.res.1280">720p</option>
+                <option value="854x480" data-i18n="opt.res.480">480p</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="viewQualityBitrate" data-i18n="view.quality.bitrate">视频码率上限</label>
+              <select class="select" id="viewQualityBitrate">
+                <option value="auto" data-i18n="opt.br.auto">跟随推流端</option>
+                <option value="1000" data-i18n="opt.br.1">1 Mbps</option>
+                <option value="2000" data-i18n="opt.br.2">2 Mbps</option>
+                <option value="4000" data-i18n="opt.br.4">4 Mbps</option>
+                <option value="10000" data-i18n="opt.br.10">10 Mbps</option>
+                <option value="20000" data-i18n="opt.br.20">20 Mbps</option>
+                <option value="35000" data-i18n="opt.br.35">35 Mbps</option>
+                <option value="50000" data-i18n="opt.br.50">50 Mbps</option>
+              </select>
+            </div>
+          </div>
+          <div id="viewQualityStatus" role="status" aria-live="polite" style="font-family: var(--mono); font-size: 11px; color: var(--text-muted); margin-top: 8px; min-height: 15px;"></div>
+          <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;" data-i18n="view.quality.note">仅作用于所选来源到本接收端。仅设上限；实际值可更低，不会放大。以实时遥测为准。</div>
         </div>
       </div>
     </section>
@@ -1513,7 +1547,10 @@
         sendQueue: [],
         activeFileSends: 0,
         nextFileSeq: 1,
-        pinnedTileId: null
+        pinnedTileId: null,
+        viewQualityPreferences: new Map(),
+        viewQualitySequence: 0,
+        selectedViewPeerId: null
       };
 
       // ============================================================
@@ -1587,6 +1624,10 @@
         btnPip: $('btnPip'),
         btnEnterClean: $('btnEnterClean'),
         btnReconnectView: $('btnReconnectView'),
+        viewQualitySource: $('viewQualitySource'),
+        viewQualityResolution: $('viewQualityResolution'),
+        viewQualityBitrate: $('viewQualityBitrate'),
+        viewQualityStatus: $('viewQualityStatus'),
         obsUrlInput: $('obsUrlInput'),
         copyObsUrlBtn: $('copyObsUrlBtn'),
         viewUrlInput: $('viewUrlInput'),
@@ -1899,28 +1940,48 @@
       // carry a transaction ID, so concurrent writes from UI, ICE, and track
       // replacement must each fetch a fresh snapshot after the prior write.
       const senderParameterWrites = new WeakMap();
+      const VIEWER_QUALITY_RESOLUTIONS = new Set(['3840x2160', '2560x1440', '1920x1080', '1280x720', '854x480']);
+      const VIEWER_QUALITY_BITRATES = new Set([1000, 2000, 4000, 10000, 20000, 35000, 50000]);
+      const VIEWER_QUALITY_CAPABILITY = 'viewer-quality-v1';
 
-      function enqueueSenderParameterWrite(sender, kind) {
+      function enqueueSenderParameterWrite(sender, kind, session) {
         const previous = senderParameterWrites.get(sender) || Promise.resolve();
         const write = previous.catch(() => {}).then(async () => {
           if (!sender.track || sender.track.kind !== kind) return 'skipped';
+          if (typeof sender.getParameters !== 'function' || typeof sender.setParameters !== 'function') return 'unsupported';
           const params = sender.getParameters();
           const encodings = Array.isArray(params.encodings) ? params.encodings : [];
           if (!encodings.length) return 'skipped'; // Negotiation has not created sender encodings yet
 
           if (kind === 'video') {
-            const bitrate = selectedVideoBitrateKbps() * 1000;
+            const requestedBitrate = session && session.remoteVideoQuality && session.remoteVideoQuality.bitrateKbps;
+            const bitrateKbps = Number.isFinite(requestedBitrate)
+              ? Math.min(selectedVideoBitrateKbps(), requestedBitrate)
+              : selectedVideoBitrateKbps();
             const fps = parseInt(els.selFps.value, 10) || 60;
+            const resolution = session && session.remoteVideoQuality && session.remoteVideoQuality.resolution;
+            let scale = 1;
+            let resolutionUnsupported = false;
+            if (resolution) {
+              const [targetWidth, targetHeight] = resolution.split('x').map(Number);
+              const settings = sender.track.getSettings ? sender.track.getSettings() : {};
+              if (Number.isFinite(settings.width) && Number.isFinite(settings.height) && targetWidth && targetHeight) {
+                scale = Math.max(1, settings.width / targetWidth, settings.height / targetHeight);
+              } else {
+                resolutionUnsupported = true;
+              }
+            }
             encodings.forEach((enc) => {
-              enc.maxBitrate = bitrate;
+              enc.maxBitrate = bitrateKbps * 1000;
               enc.maxFramerate = fps;
-              enc.scaleResolutionDownBy = 1;
+              enc.scaleResolutionDownBy = scale;
             });
             params.degradationPreference = 'maintain-resolution';
-          } else {
-            encodings.forEach((enc) => { enc.maxBitrate = 510000; });
+            await sender.setParameters(params);
+            return resolutionUnsupported ? 'resolution-unsupported' : 'written';
           }
 
+          encodings.forEach((enc) => { enc.maxBitrate = 510000; });
           await sender.setParameters(params);
           return 'written';
         }).catch((err) => {
@@ -1931,9 +1992,9 @@
         return write;
       }
 
-      async function writePeerSenderSettings(pc, { video = true, audio = true } = {}) {
+      async function writePeerSenderSettings(pc, { video = true, audio = true } = {}, session = null) {
         if (!pc || pc.connectionState === 'closed') {
-          return { writes: 0, failed: 0, audioWrites: 0, audioFailed: 0 };
+          return { writes: 0, failed: 0, unsupported: 0, pending: 0, resolutionUnsupported: 0, audioWrites: 0, audioFailed: 0 };
         }
         const videoWrites = [];
         const audioWrites = [];
@@ -1941,31 +2002,179 @@
           if (!sender.track) continue;
           if (video && sender.track.kind === 'video') {
             applyTrackContentHint(sender.track);
-            videoWrites.push(enqueueSenderParameterWrite(sender, 'video'));
+            videoWrites.push(enqueueSenderParameterWrite(sender, 'video', session));
           } else if (audio && sender.track.kind === 'audio' && els.chkProAudio.checked) {
-            audioWrites.push(enqueueSenderParameterWrite(sender, 'audio'));
+            audioWrites.push(enqueueSenderParameterWrite(sender, 'audio', session));
           }
         }
         const [videoResults, audioResults] = await Promise.all([
           Promise.all(videoWrites), Promise.all(audioWrites)
         ]);
         return {
-          writes: videoResults.filter((result) => result === 'written').length,
+          writes: videoResults.filter((result) => result === 'written' || result === 'resolution-unsupported').length,
           failed: videoResults.filter((result) => result === 'failed').length,
+          unsupported: videoResults.filter((result) => result === 'unsupported').length,
+          pending: videoResults.filter((result) => result === 'skipped').length,
+          resolutionUnsupported: videoResults.filter((result) => result === 'resolution-unsupported').length,
           audioWrites: audioResults.filter((result) => result === 'written').length,
           audioFailed: audioResults.filter((result) => result === 'failed').length
         };
       }
 
+      function viewerQualityStatusForResult(result) {
+        if (result.failed > 0) return 'rejected';
+        if (result.unsupported > 0) return 'unsupported';
+        if (result.pending > 0 || result.writes === 0) return 'pending';
+        if (result.resolutionUnsupported > 0) return 'partial';
+        return 'applied';
+      }
+
       async function applyLiveSenderBitrate(pc, { video = true, audio = true } = {}) {
-        const pcs = pc ? [pc] : Array.from(state.peers.values(), (session) => session.pc);
-        const results = await Promise.all(pcs.map((peerPc) => writePeerSenderSettings(peerPc, { video, audio })));
+        const targets = pc
+          ? [{ pc, session: Array.from(state.peers.values()).find((peer) => peer.pc === pc) || null }]
+          : Array.from(state.peers.values(), (session) => ({ pc: session.pc, session }));
+        const results = await Promise.all(targets.map(async ({ pc: peerPc, session }) => {
+          const requestId = session ? session.remoteQualityRequestId : null;
+          const result = await writePeerSenderSettings(peerPc, { video, audio }, session);
+          if (video && (state.mode === 'push' || state.mode === 'file') && session && requestId !== null && requestId === session.remoteQualityRequestId) {
+            sendViewerQualityResult(session, requestId, viewerQualityStatusForResult(result));
+          }
+          return result;
+        }));
         return results.reduce((total, result) => ({
           writes: total.writes + result.writes,
           failed: total.failed + result.failed,
+          unsupported: total.unsupported + result.unsupported,
+          pending: total.pending + result.pending,
+          resolutionUnsupported: total.resolutionUnsupported + result.resolutionUnsupported,
           audioWrites: total.audioWrites + result.audioWrites,
           audioFailed: total.audioFailed + result.audioFailed
-        }), { writes: 0, failed: 0, audioWrites: 0, audioFailed: 0 });
+        }), { writes: 0, failed: 0, unsupported: 0, pending: 0, resolutionUnsupported: 0, audioWrites: 0, audioFailed: 0 });
+      }
+      function sendViewerQualityResult(session, requestId, status) {
+        if (!isCurrentPeerSession(session) || session.remoteQualityRequestId !== requestId ||
+          !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
+        try {
+          session.dcCtrl.send(JSON.stringify({ type: 'viewer-quality-result', requestId, status }));
+        } catch (_) {}
+      }
+
+      async function handleViewerQualityRequest(session, msg) {
+        if ((state.mode !== 'push' && state.mode !== 'file') || !Number.isSafeInteger(msg.requestId) || msg.requestId < 1) return;
+        if (msg.resolution !== 'auto' && !VIEWER_QUALITY_RESOLUTIONS.has(msg.resolution)) return;
+        if (msg.bitrateKbps !== null && !VIEWER_QUALITY_BITRATES.has(msg.bitrateKbps)) return;
+        if (session.remoteQualityRequestId !== null && msg.requestId <= session.remoteQualityRequestId) return;
+        session.remoteQualityRequestId = msg.requestId;
+        session.remoteVideoQuality = {
+          resolution: msg.resolution === 'auto' ? null : msg.resolution,
+          bitrateKbps: msg.bitrateKbps
+        };
+        await applyLiveSenderBitrate(session.pc, { video: true, audio: false });
+      }
+
+      function getViewQualityPreference(remotePeerId) {
+        let preference = state.viewQualityPreferences.get(remotePeerId);
+        if (!preference) {
+          preference = { resolution: null, bitrateKbps: null, requestId: 0, status: 'waiting' };
+          state.viewQualityPreferences.set(remotePeerId, preference);
+        }
+        return preference;
+      }
+
+      function isViewQualitySource(session) {
+        return !!session.device?.capabilities?.includes(VIEWER_QUALITY_CAPABILITY) ||
+          !!session.remoteStream?.getVideoTracks().length;
+      }
+
+      function renderViewQualityControls() {
+        if (state.mode !== 'view' || !els.viewQualitySource) return;
+        const sessions = Array.from(state.peers.values()).filter(isViewQualitySource);
+        let selected = sessions.find((session) => session.remotePeerId === state.selectedViewPeerId) || null;
+        if (!selected && !state.selectedViewPeerId) {
+          selected = sessions[0] || null;
+          state.selectedViewPeerId = selected ? selected.remotePeerId : null;
+        }
+
+        els.viewQualitySource.replaceChildren();
+        if (!sessions.length) {
+          const option = document.createElement('option');
+          option.value = '';
+          option.textContent = t('view.quality.source.none');
+          els.viewQualitySource.appendChild(option);
+        } else {
+          sessions.forEach((session) => {
+            const option = document.createElement('option');
+            option.value = session.remotePeerId;
+            option.textContent = t('view.quality.peer', { id: session.remotePeerId.slice(-5) });
+            els.viewQualitySource.appendChild(option);
+          });
+        }
+        els.viewQualitySource.value = selected ? selected.remotePeerId : '';
+        els.viewQualitySource.disabled = sessions.length === 0;
+        els.viewQualityResolution.disabled = !selected;
+        els.viewQualityBitrate.disabled = !selected;
+        if (!selected) {
+          els.viewQualityStatus.textContent = t('view.quality.status.no-source');
+          return;
+        }
+
+        const preference = getViewQualityPreference(selected.remotePeerId);
+        els.viewQualityResolution.value = preference.resolution || 'auto';
+        els.viewQualityBitrate.value = preference.bitrateKbps === null ? 'auto' : String(preference.bitrateKbps);
+        els.viewQualityStatus.textContent = t('view.quality.status.' + preference.status);
+      }
+
+      function sendViewerQualityRequest(session) {
+        if (state.mode !== 'view' || !session || session.remotePeerId !== state.selectedViewPeerId || !isCurrentPeerSession(session)) return;
+        const preference = getViewQualityPreference(session.remotePeerId);
+        if (!isViewQualitySource(session)) {
+          preference.status = 'waiting';
+          renderViewQualityControls();
+          return;
+        }
+        if (!session.dcCtrl || session.dcCtrl.readyState !== 'open') {
+          preference.status = 'waiting';
+          renderViewQualityControls();
+          return;
+        }
+        if (session.deviceInfoReceived && !session.device?.capabilities?.includes(VIEWER_QUALITY_CAPABILITY)) {
+          preference.status = 'unsupported';
+          renderViewQualityControls();
+          return;
+        }
+
+        const requestId = ++state.viewQualitySequence;
+        preference.requestId = requestId;
+        preference.status = 'sending';
+        clearTimeout(session.viewQualityTimer);
+        try {
+          session.dcCtrl.send(JSON.stringify({
+            type: 'viewer-quality-request',
+            requestId,
+            resolution: preference.resolution || 'auto',
+            bitrateKbps: preference.bitrateKbps
+          }));
+        } catch (_) {
+          preference.status = 'waiting';
+          renderViewQualityControls();
+          return;
+        }
+        session.viewQualityTimer = setTimeout(() => {
+          if (!isCurrentPeerSession(session) || preference.requestId !== requestId || preference.status !== 'sending') return;
+          preference.status = 'no-response';
+          renderViewQualityControls();
+        }, 5000);
+        renderViewQualityControls();
+      }
+
+      function handleViewerQualityResult(session, msg) {
+        if (state.mode !== 'view' || !Number.isSafeInteger(msg.requestId)) return;
+        const preference = getViewQualityPreference(session.remotePeerId);
+        const statuses = ['applied', 'pending', 'unsupported', 'rejected', 'partial'];
+        if (msg.requestId !== preference.requestId || !statuses.includes(msg.status)) return;
+        clearTimeout(session.viewQualityTimer);
+        preference.status = msg.status;
+        if (state.selectedViewPeerId === session.remotePeerId) renderViewQualityControls();
       }
 
       // The explicit bitrate action uses the same serialized writer as
@@ -2016,7 +2225,10 @@
           const s = track.getSettings ? track.getSettings() : {};
           showToast(t('capture.rejected', { w, h, cur: (s.width && s.height) ? s.width + '×' + s.height : '—' }), 'warn');
         }
-        if (seq === captureSync.seq) renderCaptureReadout();
+        if (seq === captureSync.seq) {
+          renderCaptureReadout();
+          state.peers.forEach((session) => applyLiveSenderBitrate(session.pc, { video: true, audio: false }));
+        }
       }
 
       function setMediaButtonStates() {
@@ -2217,12 +2429,20 @@
           watchdog: null,
           device: null, // Self-reported coarse receiver device: { os, browser, app }
           deviceSent: false, // env 'device-info' sent on this ctrl channel
+          deviceInfoReceived: false,
+          remoteVideoQuality: null,
+          remoteQualityRequestId: null,
+          viewQualityTimer: null,
           monitor: null, // Latest per-peer outbound video metrics row
           statsSample: null // Per-session stats baseline; never compare receivers
         };
 
         state.peers.set(remotePeerId, session);
         updatePeerCount();
+        if (state.mode === 'view') {
+          getViewQualityPreference(remotePeerId).status = 'waiting';
+          renderViewQualityControls();
+        }
 
         // Start 15s strict P2P watchdog — deferred in manual mode only while an
         // invite is outstanding for a human-typed answer (no short 15s failure).
@@ -2266,6 +2486,10 @@
           if (!session.remoteStream.getTracks().includes(ev.track)) {
             session.remoteStream.addTrack(ev.track);
           }
+          if (state.mode === 'view') {
+            renderViewQualityControls();
+            if (state.selectedViewPeerId === remotePeerId) sendViewerQualityRequest(session);
+          }
           const shortPeer = remotePeerId.slice(-5);
           // Alternate file-only rooms negotiate sendrecv slots up front, so a
           // muted/blank track can arrive long before the sender starts. Don't
@@ -2291,6 +2515,7 @@
                 removeVideoTile('peer_' + remotePeerId);
               }
             }
+            if (state.mode === 'view') renderViewQualityControls();
           };
         });
 
@@ -2341,6 +2566,7 @@
         if (!session || (expectedSession && session !== expectedSession)) return;
         state.peers.delete(remotePeerId);
         clearTimeout(session.watchdog);
+        clearTimeout(session.viewQualityTimer);
         // Trickle ownership dies with the bound session: stop scheduled
         // flushes and queued applies so nothing lingers or replays.
         if (session.pc && session.pc._trickle) teardownTrickle(session.pc);
@@ -2353,6 +2579,7 @@
         updatePeerCount();
         updateFileChannelBadge();
         renderReceiverMonitors(); // Row disappears with the session
+        renderViewQualityControls();
       }
 
       function attachStreamToPc(pc, stream) {
@@ -2388,6 +2615,10 @@
           if (!isCurrentPeerSession(session)) return;
           updateFileChannelBadge();
           sendDeviceInfo(session);
+          if (state.mode === 'view') {
+            renderViewQualityControls();
+            if (state.selectedViewPeerId === session.remotePeerId) sendViewerQualityRequest(session);
+          }
           // If we already have a local stream and tracks weren't in initial SDP, renegotiate.
           // Sessions with pre-negotiated sendrecv slots (envelope/manual offers,
           // any method) already replaced tracks — adding tracks here would
@@ -2406,6 +2637,14 @@
           let msg;
           try { msg = JSON.parse(ev.data); } catch (_) { return; }
 
+          if (msg.type === 'viewer-quality-request') {
+            await handleViewerQualityRequest(session, msg);
+            return;
+          }
+          if (msg.type === 'viewer-quality-result') {
+            handleViewerQualityResult(session, msg);
+            return;
+          }
           if (msg.type === 'renegotiate-offer') {
             try {
               await session.pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
@@ -2443,7 +2682,21 @@
               }
             } catch (_) {}
           } else if (msg.type === 'device-info') {
+            session.deviceInfoReceived = true;
             session.device = sanitizeDeviceInfo(msg.device);
+            if (state.mode === 'view') {
+              renderViewQualityControls();
+              if (state.selectedViewPeerId === session.remotePeerId) {
+                const preference = getViewQualityPreference(session.remotePeerId);
+                if (!session.device?.capabilities?.includes(VIEWER_QUALITY_CAPABILITY)) {
+                  clearTimeout(session.viewQualityTimer);
+                  preference.status = 'unsupported';
+                  renderViewQualityControls();
+                } else if (preference.status === 'waiting') {
+                  sendViewerQualityRequest(session);
+                }
+              }
+            }
             renderReceiverMonitors();
           } else if (msg.type === 'file-meta') {
             const tObj = {
@@ -2508,7 +2761,9 @@
         const device = {
           os: pick(raw.os, DEVICE_OS),
           browser: pick(raw.browser, DEVICE_BROWSER),
-          app: pick(raw.app, DEVICE_APP)
+          app: pick(raw.app, DEVICE_APP),
+          capabilities: Array.isArray(raw.capabilities) && raw.capabilities[0] === VIEWER_QUALITY_CAPABILITY
+            ? [VIEWER_QUALITY_CAPABILITY] : []
         };
         return (device.os || device.browser || device.app) ? device : null;
       }
@@ -2517,7 +2772,9 @@
         if (!session.dcCtrl || session.dcCtrl.readyState !== 'open' || session.deviceSent) return;
         session.deviceSent = true;
         try {
-          session.dcCtrl.send(JSON.stringify({ type: 'device-info', device: localDeviceInfo() }));
+          const device = localDeviceInfo();
+          if (state.mode === 'push' || state.mode === 'file') device.capabilities = [VIEWER_QUALITY_CAPABILITY];
+          session.dcCtrl.send(JSON.stringify({ type: 'device-info', device }));
         } catch (_) { session.deviceSent = false; }
       }
 
@@ -3574,7 +3831,10 @@
 
           stream.getVideoTracks().forEach((track) => {
             track.onended = () => stopLocalMedia();
-            track.addEventListener('configurationchange', renderCaptureReadout);
+            track.addEventListener('configurationchange', () => {
+              renderCaptureReadout();
+              state.peers.forEach((session) => applyLiveSenderBitrate(session.pc, { video: true, audio: false }));
+            });
           });
 
           // Attach to connected peers by per-session negotiation shape, never
@@ -3718,7 +3978,9 @@
                 }
               });
             }
-            const firstSession = connectedSessions[0] || null;
+            const firstSession = mode === 'view'
+              ? connectedSessions.find((session) => session.remotePeerId === state.selectedViewPeerId) || null
+              : connectedSessions[0] || null;
             const captureTrack = isPush && capture ? capture.getVideoTracks()[0] || null : null;
             if (!firstSession || (isPush && (!captureTrack || captureTrack.readyState !== 'live'))) {
               if (isPush) {
@@ -5122,6 +5384,7 @@
           els.placeholderTitle.textContent = t('ph.file.title');
           els.placeholderSub.textContent = t('ph.file.sub');
         }
+        if (m === 'view') renderViewQualityControls();
       }
 
       function buildShareUrls(roomId) {
@@ -5237,6 +5500,8 @@
         stopStatsLoop();
         stopDiscoveryNotice();
         Array.from(state.peers.keys()).forEach((id) => cleanupPeer(id));
+        state.viewQualityPreferences.clear();
+        state.selectedViewPeerId = null;
         els.videoGrid.innerHTML = '';
         state.pinnedTileId = null;
         els.videoGrid.classList.remove('has-pinned');
@@ -5528,7 +5793,6 @@
       });
       els.selFps.addEventListener('change', () => {
         applyCaptureConstraints();
-        state.peers.forEach((s) => applyLiveSenderBitrate(s.pc));
       });
       els.selHint.addEventListener('change', () => {
         applyContentHintToAllLocalTracks();
@@ -5544,6 +5808,24 @@
           showToast(t('settings.bitrate.applied', { n: selectedVideoBitrateKbps() / 1000 }), 'ok');
         }
       });
+      els.viewQualitySource.addEventListener('change', () => {
+        state.selectedViewPeerId = els.viewQualitySource.value || null;
+        resetStatsReadout();
+        renderViewQualityControls();
+        const session = state.peers.get(state.selectedViewPeerId);
+        if (session) sendViewerQualityRequest(session);
+      });
+
+      const applyViewQualitySelection = () => {
+        const session = state.peers.get(state.selectedViewPeerId);
+        if (!session) return;
+        const preference = getViewQualityPreference(session.remotePeerId);
+        preference.resolution = els.viewQualityResolution.value === 'auto' ? null : els.viewQualityResolution.value;
+        preference.bitrateKbps = els.viewQualityBitrate.value === 'auto' ? null : parseInt(els.viewQualityBitrate.value, 10);
+        sendViewerQualityRequest(session);
+      };
+      els.viewQualityResolution.addEventListener('change', applyViewQualitySelection);
+      els.viewQualityBitrate.addEventListener('change', applyViewQualitySelection);
 
       // Multi-tile grid actions (Pin / Per-tile Mute)
       els.videoGrid.addEventListener('click', (ev) => {

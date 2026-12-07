@@ -98,8 +98,9 @@ URL Hash 增加 `signal=mqtt|nostr|manual|auto` 字段并随分享链接传播�
 
 4. **推流期实时热调参**：
 
-   * 通过 `RTCRtpSender.setParameters()` 动态修改 `maxBitrate`（最高 50 Mbps）、`maxFramerate`、`scaleResolutionDownBy: 1` 及 `degradationPreference: 'maintain-resolution'`，**切换码率 / 帧率上限无需断线重连**；码率是发送上限，不等于实测网络速率。
+   * 通过 `RTCRtpSender.setParameters()` 动态修改 `maxBitrate`（最高 50 Mbps）、`maxFramerate`、`scaleResolutionDownBy`（默认 `1`）及 `degradationPreference: 'maintain-resolution'`，**切换码率 / 帧率上限无需断线重连**；码率是发送上限，不等于实测网络速率。
    * 分辨率 / 帧率变更会尝试应用到当前摄像头或屏幕轨道（浏览器支持 `applyConstraints()` 时原地生效）；编码偏好仍按现有协商路径，在下次协商 / 连接时生效。
+   * 接收端可按视频来源通过既有 `ctrl` DataChannel 为本条 P2P 连接请求分辨率 / 码率上限；推流端按连接独立应用，Auto 恢复源分辨率与推流端自身码率上限。目标只是上限，受源尺寸与网络限制且不会放大；无活动轨道、旧版本或参数被拒绝时会明确显示状态。
 
 ### 3.3 显式 P2P 打洞失败检测（No-TURN 策略）
 
