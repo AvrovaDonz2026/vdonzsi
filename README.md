@@ -45,7 +45,7 @@ npx playwright install --no-shell chromium
 npm test
 ```
 
-`npm test` 运行 `node meeting.e2e.mjs`。GitHub Actions 的 PR 与推到 `main` 的检查（Browser E2E）只跑这一路本机回环测试，结果确定，不依赖公网基础设施。
+`npm test` 运行 `node meeting.e2e.mjs`。GitHub Actions 的 PR 与推到 `main` 的检查（Browser E2E）只跑这一路本机回环测试，不依赖公网基础设施。
 
 生产冒烟（Production smoke）是另一道独立检查，只能在 Actions 里手动触发或由每日定时运行：它把同样的测试指向生产站 `https://v.donz.si/`，走公共信令与相同的 ICE 路径。冒烟失败不会拦截 PR 合入，也不需要任何生产密钥。
 

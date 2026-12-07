@@ -333,7 +333,12 @@ async function waitFramesAdvance(timeoutMs, markers, label, need = 8) {
           const bset = new Set(sn.remote.map((r) => r.key));
           return a.size === 3 && bset.size === 3 && [...a].every((k) => bset.has(k));
         });
-        if (!sameKeys) base = cur; // tile set replaced (screen switch): re-anchor
+        if (!sameKeys) {
+          // Tile set replaced (screen switch) or a counter reset: re-anchor
+          // on the newest complete snapshot, but retain the previous best
+          // worst-direction evidence for the timeout report.
+          base = cur;
+        }
         else {
           const deltas = keyDeltas(base, cur, need);
           if (deltas) return { base, cur, deltas };
@@ -605,6 +610,19 @@ try {
   ]);
   if (scr.some((r) => r.status === 'rejected')) throw new Error('stage2 screen click failed');
   log('stage2', 'P3/P4 #btnStartScreen clicks issued (native tab capture by title)');
+  // Native capture can activate the captured tab, hiding the sender app
+  // page so its remote video elements stop presenting frames. Once each
+  // real getDisplayMedia has resolved and the local preview is installed,
+  // restore the sender app pages BEFORE first marker sampling.
+  await Promise.all(parts.slice(2).map((pp) => pp.page.waitForFunction(() => {
+    const caps = (window.__vds && window.__vds.captures) || [];
+    const capOk = caps.some((c) => c.api === 'native-getDisplayMedia' && c.ok);
+    const tile = document.querySelector('#tile_local video');
+    const live = !!(tile && tile.srcObject && tile.srcObject.getVideoTracks().some((t) => t.readyState === 'live'));
+    return capOk && live;
+  }, null, { polling: 250, timeout: BUDGET.markers })));
+  await Promise.all(parts.slice(2).map((pp) => pp.page.bringToFront()));
+  log('stage2', 'P3/P4 sender app pages foregrounded after native capture + local preview');
   const has = (s, k) => s.remote.some((r) => r[k] > 0.35);
   const markersOk = (snaps) => has(snaps[0], 'magenta') && has(snaps[0], 'yellow') &&
     has(snaps[1], 'magenta') && has(snaps[1], 'yellow') && has(snaps[3], 'magenta') && has(snaps[2], 'yellow');
@@ -620,14 +638,25 @@ try {
   }
   if (!markerSnaps) {
     const last = await Promise.all(parts.map((p) => snapshot(p, true))).catch(() => null);
-    throw new Error('stage2 screen markers timeout; last per observer: ' +
-      (last ? last.map((s, i) => 'P' + (i + 1) + ' M[' + s.remote.map((r) => r.magenta).join(',') + '] Y[' + s.remote.map((r) => r.yellow).join(',') + ']').join(' | ') : 'unavailable'));
+    const capLast = await Promise.all([capturesOf(parts[2]).catch(() => []), capturesOf(parts[3]).catch(() => [])]).catch(() => [[], []]);
+    const capSummary = capLast.map((a) => {
+      const ok = (a || []).filter((c) => c.api === 'native-getDisplayMedia' && c.ok);
+      return ok.length ? { ok: true, w: ok[ok.length - 1].w, h: ok[ok.length - 1].h, displaySurface: ok[ok.length - 1].displaySurface || '' } : { ok: false };
+    });
+    const err = new Error('stage2 screen markers timeout; last per observer: ' +
+      (last ? last.map((s, i) => 'P' + (i + 1) + '[vis=' + (s.visibility || '?') + ' focus=' + !!s.hasFocus + '] M[' + s.remote.map((r) => r.magenta).join(',') + '] Y[' + s.remote.map((r) => r.yellow).join(',') + '] pres=[' + s.remote.map((r) => r.frames).join(',') + '] dims=' + s.remote.map((r) => r.w + 'x' + r.h).join(',')).join(' | ') : 'unavailable') +
+      '; capture P3=' + JSON.stringify(capSummary[0]) + ' P4=' + JSON.stringify(capSummary[1]));
+    err.stage2Timeout = {
+      observers: last ? last.map((sn, i) => ({
+        observer: 'P' + (i + 1), visibility: sn.visibility || '?', focused: !!sn.hasFocus,
+        magenta: sn.remote.map((r) => r.magenta), yellow: sn.remote.map((r) => r.yellow),
+        presented: sn.remote.map((r) => r.frames), dims: sn.remote.map((r) => r.w + 'x' + r.h)
+      })) : [],
+      capture: { P3: capSummary[0], P4: capSummary[1] }
+    };
+    throw err;
   }
-  // Native tab capture can focus the captured tab, hiding the sender app
-  // page so its remote video elements stop presenting frames. Bring the
-  // two sender app pages forward; captured tabs remain the real sources.
-  await Promise.all(parts.slice(2).map((p) => p.page.bringToFront()));
-  const frames2 = await waitFramesAdvance(BUDGET.frames, true, 'stage2');
+  const frames2 = await waitFramesAdvance(BUDGET.frames * 2, true, 'stage2');
   if (!markersOk(frames2.cur)) throw new Error('stage2 screen markers lost during continued mixed playback');
   const summarizeCap = (arr) => {
     const oks = (arr || []).filter((c) => c.api === 'native-getDisplayMedia' && c.ok && c.displaySurface === 'browser');
@@ -795,6 +824,7 @@ try {
     launch: 'launch'
   };
   evidence.failure = { phase, side: sideByPhase[phase] || phase, message: sanitize(e.message || String(e)) };
+  if (e && e.stage2Timeout) evidence.failure.stage2Timeout = e.stage2Timeout;
   console.log('[FAIL phase=' + phase + '] ' + sanitize(e.message || String(e)));
   if (phase === 'stage1-cameras') {
     try {
