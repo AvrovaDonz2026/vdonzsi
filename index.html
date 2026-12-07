@@ -1158,6 +1158,13 @@
           <span id="controlsCardTitle" data-i18n="controls.push">采集与参数</span>
           <span style="font-family: var(--mono); font-weight: 500; color: var(--text-muted);" id="peerCountLabel">已连接节点: 0</span>
         </div>
+        <div class="field" style="margin-bottom: 12px;">
+          <label for="displayNameInput" data-i18n="display.name.label">显示名称</label>
+          <div class="link-row" style="margin-bottom: 0;">
+            <input type="text" class="input" id="displayNameInput" maxlength="24" data-i18n-placeholder="display.name.placeholder" placeholder="例：小明" spellcheck="false" autocomplete="off">
+            <button class="btn btn-sm btn-primary" id="displayNameSaveBtn" data-i18n="display.name.save">保存</button>
+          </div>
+        </div>
 
         <!-- Push Controls -->
         <div id="pushControlsWrap">
@@ -1363,6 +1370,7 @@
         <div class="card-title">
           <span data-i18n="rcv.title">接收方</span>
         </div>
+        <div id="selfInfoLine" style="font-size: 11px; font-family: var(--mono); color: var(--text-muted); margin-bottom: 8px;"></div>
         <div class="tracker-list" id="receiverList"></div>
       </div>
 
@@ -1499,6 +1507,9 @@
       const STORAGE_KEY_TRACKERS = 'v_donz_si_trackers_v2';
       const STORAGE_KEY_MQTT = 'v_donz_si_mqtt_v1';
       const STORAGE_KEY_NOSTR = 'v_donz_si_nostr_v1';
+      const DISPLAY_NAME_STORAGE_KEY = 'v_donz_si_display_name_v1';
+      const DISPLAY_NAME_MAX_LENGTH = 24;
+      const USER_AGENT_MAX_LENGTH = 200;
       // Manual code envelope: 'VD1' magic + version byte + flags byte + CRC32 + deflate-raw/base64 payload
       const MANUAL_CODE_PREFIX = 'VD1:';
       const MANUAL_CODE_MAX_BYTES = 128 * 1024; // Bounded decompressed SDP payload
@@ -1559,7 +1570,10 @@
         pinnedTileId: null,
         viewQualityPreferences: new Map(),
         viewQualitySequence: 0,
-        selectedViewPeerId: null
+        selectedViewPeerId: null,
+        displayName: loadStoredDisplayName(),
+        localSourceType: 'camera',
+        localAddress: null
       };
 
       // ============================================================
@@ -1603,6 +1617,7 @@
         captureStatus: $('captureStatus'),
         receiverMonitorCard: $('receiverMonitorCard'),
         receiverList: $('receiverList'),
+        selfInfoLine: $('selfInfoLine'),
         placeholderIcon: $('placeholderIcon'),
         placeholderTitle: $('placeholderTitle'),
         placeholderSub: $('placeholderSub'),
@@ -1628,6 +1643,8 @@
         selCodec: $('selCodec'),
         selHint: $('selHint'),
         chkProAudio: $('chkProAudio'),
+        displayNameInput: $('displayNameInput'),
+        displayNameSaveBtn: $('displayNameSaveBtn'),
         btnUnmuteView: $('btnUnmuteView'),
         btnFullscreen: $('btnFullscreen'),
         btnPip: $('btnPip'),
@@ -1820,6 +1837,8 @@
         renderTransfers();
         renderCaptureReadout();
         renderModeTexts(state.mode);
+        refreshAllTileLabels();
+        renderSelfInfoLine();
         if (state.mode !== 'home') syncPanelApplyRow();
         setMediaButtonStates();
       }
@@ -2351,7 +2370,7 @@
           tile.innerHTML = `
             <video autoplay playsinline></video>
             <div class="tile-bar">
-              <span class="tile-label">${escapeHtml(label)}</span>
+              <span class="tile-label"></span>
               <div class="tile-actions">
                 <button class="tile-btn" data-pin="${escapeHtml(tileId)}">${escapeHtml(t('tile.pin'))}</button>
                 ${isLocal ? '' : `<button class="tile-btn" data-mute="${escapeHtml(tileId)}">${escapeHtml(t('tile.mute'))}</button>`}
@@ -2359,9 +2378,19 @@
             </div>
           `;
           els.videoGrid.appendChild(tile);
+          const newLbl = tile.querySelector('.tile-label');
+          if (newLbl) newLbl.textContent = label;
         } else {
           const lbl = tile.querySelector('.tile-label');
           if (lbl) lbl.textContent = label;
+        }
+        if (!isLocal && typeof tileId === 'string' && tileId.slice(0, 5) === 'peer_') {
+          const peerSession = state.peers.get(tileId.slice(5));
+          if (peerSession) {
+            const infoTitle = buildPeerInfoTitle(peerSession);
+            if (infoTitle) tile.title = infoTitle;
+            else tile.removeAttribute('title');
+          }
         }
         video = tile.querySelector('video');
         if (video.srcObject !== stream) {
@@ -2447,6 +2476,10 @@
           device: null, // Self-reported coarse receiver device: { os, browser, app }
           deviceSent: false, // env 'device-info' sent on this ctrl channel
           deviceInfoReceived: false,
+          remoteDisplayName: null,
+          remoteUA: null,
+          remoteAddress: null,
+          localAddress: null,
           remoteVideoQuality: null,
           remoteQualityRequestId: null,
           viewQualityTimer: null,
@@ -2515,14 +2548,14 @@
           if (ev.track.muted) {
             const showWhenLive = () => {
               if (!isCurrentPeerSession(session)) return;
-              upsertVideoTile('peer_' + remotePeerId, session.remoteStream, t('tile.remote', { id: shortPeer }), false);
+              upsertVideoTile('peer_' + remotePeerId, session.remoteStream, getRemoteTileLabel(session), false);
             };
             ev.track.addEventListener('unmute', showWhenLive, { once: true });
             ev.track.addEventListener('ended', () => {
               ev.track.removeEventListener('unmute', showWhenLive);
             }, { once: true });
           } else {
-            upsertVideoTile('peer_' + remotePeerId, session.remoteStream, t('tile.remote', { id: shortPeer }), false);
+            upsertVideoTile('peer_' + remotePeerId, session.remoteStream, getRemoteTileLabel(session), false);
           }
           ev.track.onended = () => {
             if (!isCurrentPeerSession(session)) return;
@@ -2769,6 +2802,7 @@
           if (!isCurrentPeerSession(session)) return;
           updateFileChannelBadge();
           sendDeviceInfo(session);
+          sendDisplayName(session);
           if (state.mode === 'view') {
             renderViewQualityControls();
             if (state.selectedViewPeerId === session.remotePeerId) sendViewerQualityRequest(session);
@@ -2790,12 +2824,12 @@
         dc.onclose = () => {
           if (!isCurrentPeerSession(session)) return;
           failIncomingFiles(session);
+          updateFileChannelBadge();
         };
         dc.onmessage = async (ev) => {
           if (!isCurrentPeerSession(session)) return;
           let msg;
           try { msg = JSON.parse(ev.data); } catch (_) { return; }
-
           if (msg.type === 'viewer-quality-request') {
             await handleViewerQualityRequest(session, msg);
             return;
@@ -2818,9 +2852,16 @@
             }
           } else if (msg.type === 'file-pc-ice') {
             queueFileIceCandidate(session, msg.candidate);
+          } else if (msg.type === 'display-name') {
+            const name = sanitizeDisplayName(msg.name);
+            session.remoteDisplayName = name || null;
+            updateRemoteTileLabel(session);
+            if (state.mode === 'push' || state.mode === 'file') renderReceiverMonitors();
           } else if (msg.type === 'device-info') {
             session.deviceInfoReceived = true;
             session.device = sanitizeDeviceInfo(msg.device);
+            session.remoteUA = session.device && session.device.ua ? session.device.ua : null;
+            updateRemoteTileLabel(session);
             if (state.mode === 'view') {
               renderViewQualityControls();
               if (state.selectedViewPeerId === session.remotePeerId) {
@@ -2903,9 +2944,10 @@
           browser: pick(raw.browser, DEVICE_BROWSER),
           app: pick(raw.app, DEVICE_APP),
           capabilities: Array.isArray(raw.capabilities) && raw.capabilities[0] === VIEWER_QUALITY_CAPABILITY
-            ? [VIEWER_QUALITY_CAPABILITY] : []
+            ? [VIEWER_QUALITY_CAPABILITY] : [],
+          ua: sanitizeUserAgent(raw.ua)
         };
-        return (device.os || device.browser || device.app) ? device : null;
+        return (device.os || device.browser || device.app || device.ua) ? device : null;
       }
 
       function sendDeviceInfo(session) {
@@ -2913,9 +2955,114 @@
         session.deviceSent = true;
         try {
           const device = localDeviceInfo();
+          device.ua = sanitizeUserAgent(navigator.userAgent || '') || undefined;
           if (state.mode === 'push' || state.mode === 'file') device.capabilities = [VIEWER_QUALITY_CAPABILITY];
           session.dcCtrl.send(JSON.stringify({ type: 'device-info', device }));
         } catch (_) { session.deviceSent = false; }
+      }
+      function sanitizeDisplayName(raw) {
+        if (typeof raw !== 'string') return '';
+        const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+        return Array.from(cleaned).slice(0, DISPLAY_NAME_MAX_LENGTH).join('').trim();
+      }
+      function loadStoredDisplayName() {
+        try { return sanitizeDisplayName(localStorage.getItem(DISPLAY_NAME_STORAGE_KEY) || ''); } catch (_) { return ''; }
+      }
+      function persistDisplayName(name) {
+        try {
+          if (name) localStorage.setItem(DISPLAY_NAME_STORAGE_KEY, name);
+          else localStorage.removeItem(DISPLAY_NAME_STORAGE_KEY);
+        } catch (_) {}
+      }
+      function sanitizeUserAgent(raw) {
+        if (typeof raw !== 'string') return null;
+        const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, USER_AGENT_MAX_LENGTH);
+        return cleaned || null;
+      }
+      function truncateText(text, max) {
+        if (!text) return '';
+        const chars = Array.from(text);
+        return chars.length <= max ? text : chars.slice(0, max).join('') + '…';
+      }
+      function formatCandidateAddress(candidate) {
+        if (!candidate || typeof candidate.address !== 'string') return null;
+        const address = candidate.address.trim().slice(0, 128);
+        if (!address) return null;
+        return typeof candidate.port === 'number' && candidate.port > 0 ? `${address}:${candidate.port}` : address;
+      }
+      function getLocalTileLabel() {
+        return state.displayName || t(state.localSourceType === 'screen' ? 'tile.local.screen' : 'tile.local.camera');
+      }
+      function getRemoteTileLabel(session) {
+        if (session && session.remoteDisplayName) return session.remoteDisplayName;
+        return t('tile.remote', { id: session.remotePeerId.slice(-5) });
+      }
+      function buildPeerInfoTitle(session) {
+        if (!session) return '';
+        const lines = [];
+        if (session.remoteDisplayName) lines.push(`${t('display.name.label')}: ${session.remoteDisplayName}`);
+        if (session.remoteAddress) lines.push(`${t('peer.ip.label')}: ${session.remoteAddress}`);
+        const ua = session.remoteUA || (session.device && session.device.ua) || null;
+        if (ua) lines.push(`${t('peer.ua.label')}: ${ua}`);
+        return lines.join('\n');
+      }
+      function updateLocalTileLabel() {
+        const tile = document.getElementById('tile_local');
+        if (!tile) return;
+        const lbl = tile.querySelector('.tile-label');
+        if (lbl) lbl.textContent = getLocalTileLabel();
+      }
+      function updateRemoteTileLabel(session) {
+        if (!session || !isCurrentPeerSession(session)) return;
+        const tile = document.getElementById('tile_peer_' + session.remotePeerId);
+        if (!tile) return;
+        const lbl = tile.querySelector('.tile-label');
+        if (lbl) lbl.textContent = getRemoteTileLabel(session);
+        const infoTitle = buildPeerInfoTitle(session);
+        if (infoTitle) tile.title = infoTitle;
+        else tile.removeAttribute('title');
+      }
+      function refreshAllTileLabels() {
+        updateLocalTileLabel();
+        els.videoGrid.querySelectorAll('.video-tile').forEach((tile) => {
+          const pinBtn = tile.querySelector('[data-pin]');
+          if (pinBtn) pinBtn.textContent = tile.classList.contains('pinned') ? t('tile.unpin') : t('tile.pin');
+          const muteBtn = tile.querySelector('[data-mute]');
+          const v = tile.querySelector('video');
+          if (muteBtn && v) muteBtn.textContent = v.muted ? t('tile.unmute') : t('tile.mute');
+        });
+        state.peers.forEach((session) => updateRemoteTileLabel(session));
+      }
+      function sendDisplayName(session) {
+        if (!session || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
+        try { session.dcCtrl.send(JSON.stringify({ type: 'display-name', name: state.displayName || '' })); } catch (_) {}
+      }
+      function broadcastDisplayName() {
+        state.peers.forEach((session) => sendDisplayName(session));
+      }
+      function applyDisplayNameFromInput() {
+        const name = sanitizeDisplayName(els.displayNameInput ? els.displayNameInput.value : '');
+        state.displayName = name;
+        if (els.displayNameInput) els.displayNameInput.value = name;
+        persistDisplayName(name);
+        updateLocalTileLabel();
+        broadcastDisplayName();
+        renderSelfInfoLine();
+      }
+      function renderSelfInfoLine() {
+        const el = els.selfInfoLine;
+        if (!el) return;
+        const ua = sanitizeUserAgent(navigator.userAgent || '');
+        const parts = [t('peer.self.label')];
+        if (state.displayName) parts.push(state.displayName);
+        if (state.localAddress) parts.push(`${t('peer.ip.label')}: ${state.localAddress}`);
+        if (ua) parts.push(`${t('peer.ua.label')}: ${truncateText(ua, 40)}`);
+        el.textContent = parts.join(' · ');
+        const lines = [t('peer.self.label')];
+        if (state.displayName) lines.push(`${t('display.name.label')}: ${state.displayName}`);
+        if (state.localAddress) lines.push(`${t('peer.ip.label')}: ${state.localAddress}`);
+        if (ua) lines.push(`${t('peer.ua.label')}: ${ua}`);
+        el.title = lines.join('\n');
       }
 
       // Only connected media peers retain monitor rows or outbound samples.
@@ -2936,7 +3083,8 @@
         const wrap = els.receiverList;
         if (!wrap) return;
         wrap.innerHTML = '';
-        if (state.mode !== 'push') return;
+        renderSelfInfoLine();
+        if (state.mode !== 'push' && state.mode !== 'file') return;
         Array.from(state.peers.values()).filter(isPeerTransportConnected).forEach((session) => {
           const div = document.createElement('div');
           div.className = 'tracker-item rcv-item';
@@ -2953,17 +3101,30 @@
           const devLabel = dev
             ? `${t('rcv.title')} · ${osLabel} · ${brLabel}`
             : t('rcv.unknown');
-          const m = session.monitor;
+          const nameSpan = document.createElement('span');
+          nameSpan.className = 'tracker-url';
+          nameSpan.textContent = session.remoteDisplayName || devLabel;
+          div.appendChild(nameSpan);
           const parts = [];
-          if (m && m.res) parts.push(t('rcv.metrics.partial', { res: m.res, fps: m.fps ?? '--' }));
-          else parts.push(t('rcv.wait'));
-          parts.push(m && m.mbps != null ? `${m.mbps.toFixed(1)} Mbps` : '-- Mbps');
-          parts.push(`RTT ${m && m.rtt != null ? m.rtt : '--'} ms`);
-          if (m && m.codec) parts.push(t('rcv.codec', { codec: m.codec }));
-          div.innerHTML = `
-            <span class="tracker-url">${escapeHtml(devLabel)}</span>
-            <span class="badge ok">${escapeHtml(parts.join(' · '))}</span>
-          `;
+          if (state.mode === 'push') {
+            const m = session.monitor;
+            if (m && m.res) parts.push(t('rcv.metrics.partial', { res: m.res, fps: m.fps ?? '--' }));
+            else parts.push(t('rcv.wait'));
+            parts.push(m && m.mbps != null ? `${m.mbps.toFixed(1)} Mbps` : '-- Mbps');
+            parts.push(`RTT ${m && m.rtt != null ? m.rtt : '--'} ms`);
+            if (m && m.codec) parts.push(t('rcv.codec', { codec: m.codec }));
+          }
+          if (session.remoteAddress) parts.push(`${t('peer.ip.label')}: ${session.remoteAddress}`);
+          const ua = session.remoteUA || (dev && dev.ua) || null;
+          if (ua) parts.push(`${t('peer.ua.label')}: ${truncateText(ua, 40)}`);
+          if (parts.length) {
+            const badge = document.createElement('span');
+            badge.className = 'badge ok';
+            badge.textContent = parts.join(' · ');
+            div.appendChild(badge);
+          }
+          const infoTitle = buildPeerInfoTitle(session);
+          if (infoTitle) div.title = infoTitle;
           wrap.appendChild(div);
         });
       }
@@ -2974,10 +3135,13 @@
       // ============================================================
       async function initFilePeerConnection(session, isInitiator) {
         if (session.filePc) {
-          try { session.filePc.close(); } catch (_) {}
+          const oldFilePc = session.filePc;
+          session.filePc = null;
+          session.fileChannels.clear();
+          failIncomingFiles(session);
+          try { oldFilePc.close(); } catch (_) {}
         }
         const fpc = new RTCPeerConnection({ iceServers: ICE_SERVERS, iceCandidatePoolSize: 4 });
-        session.filePc = fpc;
 
         fpc.addEventListener('icecandidate', (ev) => {
           if (ev.candidate && session.dcCtrl && session.dcCtrl.readyState === 'open') {
@@ -3076,12 +3240,17 @@
         dc.bufferedAmountLowThreshold = FILE_LOW_WATERMARK;
 
         dc.onopen = () => {
+          if (!isCurrentPeerSession(session)) return;
           updateFileChannelBadge();
           processFileSendQueue();
         };
-        dc.onclose = () => updateFileChannelBadge();
+        dc.onclose = () => {
+          if (!isCurrentPeerSession(session)) return;
+          updateFileChannelBadge();
+        };
 
         dc.onmessage = (ev) => {
+          if (!isCurrentPeerSession(session)) return;
           if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength < FILE_HEADER_SIZE) return;
           const dv = new DataView(ev.data);
           const seq = dv.getUint32(0, true);
@@ -4080,7 +4249,8 @@
           state.isMuted = false;
           state.isCamOff = false;
 
-          upsertVideoTile('local', stream, sourceType === 'screen' ? t('tile.local.screen') : t('tile.local.camera'), true);
+          state.localSourceType = sourceType;
+          upsertVideoTile('local', stream, getLocalTileLabel(), true);
           applyLocalStreamHint();
           renderCaptureReadout();
           setMediaButtonStates();
@@ -4148,6 +4318,8 @@
         let pairDesc = '';
         let selectedPair = null;
         let fallbackPair = null;
+        let localAddress = null;
+        let remoteAddress = null;
         const codecs = new Map();
         const candidates = new Map();
         const mediaSources = new Map();
@@ -4188,8 +4360,10 @@
           const loc = candidates.get(pair.localCandidateId);
           const rem = candidates.get(pair.remoteCandidateId);
           if (loc && rem) pairDesc = `${loc.candidateType}↔${rem.candidateType}`;
+          if (loc) localAddress = formatCandidateAddress(loc);
+          if (rem) remoteAddress = formatCandidateAddress(rem);
         }
-        return { videoBytes, width, height, fps, packetsLost, codecName, rttMs, pairDesc };
+        return { videoBytes, width, height, fps, packetsLost, codecName, rttMs, pairDesc, localAddress, remoteAddress };
       }
 
       function samplePeerBitrate(session, bytes, mode, captureTrack, now) {
@@ -4247,6 +4421,8 @@
                 });
                 renderReceiverMonitors();
               }
+              if (!firstSession) state.localAddress = null;
+              renderSelfInfoLine();
               resetStatsReadout();
               return;
             }
@@ -4284,6 +4460,10 @@
               }
 
               const metrics = parsePeerStats(report, isPush, captureTrack);
+              session.remoteAddress = metrics.remoteAddress || null;
+              session.localAddress = metrics.localAddress || null;
+              if (metrics.localAddress) state.localAddress = metrics.localAddress;
+              updateRemoteTileLabel(session);
               const now = performance.now();
               const mbps = samplePeerBitrate(session, metrics.videoBytes, mode, captureTrack, now);
               if (isPush) {
@@ -4316,10 +4496,13 @@
                 if (!attached) {
                   session.monitor = null;
                   session.statsSample = null;
+                  session.remoteAddress = null;
+                  session.localAddress = null;
                 }
               });
               renderReceiverMonitors();
             }
+            renderSelfInfoLine();
             if (!firstUpdated) resetStatsReadout();
           } finally {
             tickRunning = false;
@@ -5604,7 +5787,7 @@
       // Mode texts (HUD chip, card title, placeholders) for the current mode;
       // also the re-render path on language change.
       function renderModeTexts(m) {
-        els.receiverMonitorCard.classList.toggle('hidden', m !== 'push');
+        els.receiverMonitorCard.classList.toggle('hidden', m !== 'push' && m !== 'file');
         els.meetingLinkWrap.classList.toggle('hidden', m !== 'push');
         if (m === 'push') renderReceiverMonitors();
         if (m === 'home') {
@@ -6026,6 +6209,15 @@
       // Push controls
       els.btnStartCam.addEventListener('click', () => startMedia('camera'));
       els.btnStartScreen.addEventListener('click', () => startMedia('screen'));
+      els.displayNameInput.value = state.displayName || '';
+      els.displayNameSaveBtn.addEventListener('click', applyDisplayNameFromInput);
+      els.displayNameInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          applyDisplayNameFromInput();
+        }
+      });
+      renderSelfInfoLine();
       els.btnStopMedia.addEventListener('click', () => {
         stopLocalMedia();
         showToast(t('capture.stopped'), 'ok');
