@@ -463,6 +463,60 @@ async function iceCounts(p) {
     });
   } catch { return { pcs: 0, counts: {} }; }
 }
+// Bounded, sanitized per-participant snapshot for stage1 failures: local
+// track state, remote tiles (no tile keys), per-PC kind/states/candidates.
+// Types and states only — never SDP, addresses, or peer IDs. Never throws.
+async function stage1Snapshot(p) {
+  const withTimeout = (promise, ms) => Promise.race([
+    promise,
+    new Promise((res) => setTimeout(() => res(null), ms))
+  ]);
+  try {
+    return await withTimeout(p.page.evaluate(async () => {
+      const localTile = document.querySelector('#tile_local video');
+      let local = { present: !!localTile, tracks: [] };
+      try {
+        const stream = localTile && localTile.srcObject;
+        local.tracks = stream ? stream.getTracks().map((t) => ({
+          kind: t.kind, ready: t.readyState, enabled: !!t.enabled, muted: !!t.muted
+        })) : [];
+      } catch {}
+      const remote = Array.from(document.querySelectorAll('#videoGrid .video-tile:not(#tile_local) video')).map((v) => {
+        let q = null;
+        try { q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null; } catch {}
+        const total = q ? (q.totalVideoFrames || 0) : 0;
+        const dropped = q ? (q.droppedVideoFrames || 0) : 0;
+        return { w: v.videoWidth, h: v.videoHeight, ready: v.readyState, paused: !!v.paused, presented: Math.max(0, total - dropped) };
+      });
+      const pcs = [];
+      for (const pc of ((window.__vds && window.__vds.pcs) || [])) {
+        const entry = { sig: pc.signalingState, ice: pc.iceConnectionState, conn: pc.connectionState, gather: pc.iceGatheringState, kind: 'media', trx: [], localCands: {}, remoteCands: {}, pair: null };
+        try {
+          const trx = pc.getTransceivers();
+          const hasMedia = trx.some((t) => t.sender.track || t.receiver.track);
+          entry.kind = trx.length === 0 ? 'file' : (hasMedia ? 'media' : 'file');
+          entry.trx = trx.map((t) => ({
+            dir: t.direction,
+            s: t.sender.track ? { kind: t.sender.track.kind, ready: t.sender.track.readyState, muted: !!t.sender.track.muted } : null,
+            r: t.receiver.track ? { kind: t.receiver.track.kind, ready: t.receiver.track.readyState, muted: !!t.receiver.track.muted } : null
+          }));
+        } catch {}
+        try {
+          const rep = await pc.getStats();
+          const cand = new Map(); let sel = null;
+          rep.forEach((r) => {
+            if (r.type === 'local-candidate') { cand.set(r.id, r.candidateType + ':' + (r.protocol || '')); entry.localCands[r.candidateType || '?'] = (entry.localCands[r.candidateType || '?'] || 0) + 1; }
+            if (r.type === 'remote-candidate') { cand.set(r.id, r.candidateType + ':' + (r.protocol || '')); entry.remoteCands[r.candidateType || '?'] = (entry.remoteCands[r.candidateType || '?'] || 0) + 1; }
+            if (r.type === 'candidate-pair' && (r.selected || r.nominated)) sel = r;
+          });
+          if (sel) entry.pair = (cand.get(sel.localCandidateId) || '?') + '<->' + (cand.get(sel.remoteCandidateId) || '?');
+        } catch {}
+        pcs.push(entry);
+      }
+      return { local, remote, pcs, visibility: document.visibilityState };
+    }), 5000);
+  } catch { return null; }
+}
 async function capturesOf(p) {
   try { return await p.page.evaluate(() => (window.__vds ? window.__vds.captures : [])); }
   catch { return []; }
@@ -742,6 +796,15 @@ try {
   };
   evidence.failure = { phase, side: sideByPhase[phase] || phase, message: sanitize(e.message || String(e)) };
   console.log('[FAIL phase=' + phase + '] ' + sanitize(e.message || String(e)));
+  if (phase === 'stage1-cameras') {
+    try {
+      const snaps = await Promise.race([
+        Promise.all(parts.map((pp) => (pp ? stage1Snapshot(pp) : Promise.resolve(null)))),
+        new Promise((res) => setTimeout(() => res(parts.map(() => null)), 8000))
+      ]);
+      evidence.failure.stage1Snapshot = parts.map((pp, i) => ({ participant: 'P' + (i + 1), ...(snaps[i] || { error: 'snapshot-unavailable' }) }));
+    } catch { evidence.failure.stage1Snapshot = parts.map((pp, i) => ({ participant: 'P' + (i + 1), error: 'snapshot-unavailable' })); }
+  }
 } finally {
   evidence.pageErrors = {
     participants: parts.map((p, i) => ({
