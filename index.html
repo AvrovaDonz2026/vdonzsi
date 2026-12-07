@@ -62,7 +62,7 @@
       --text-muted: var(--muted);
     }
 
-    body[data-mode="night"] {
+    html[data-mode="night"] {
       --wall: #070706;
       --wall-2: #100E0B;
       --on-wall: #F2EDE3;
@@ -459,6 +459,17 @@
       align-items: center;
       justify-content: center;
     }
+    .video-stage:fullscreen {
+      width: 100%;
+      height: 100%;
+      max-width: none;
+      border: none;
+      aspect-ratio: auto;
+      background: #0A0908;
+    }
+    .video-stage::backdrop {
+      background: #0A0908;
+    }
 
     .video-grid {
       width: 100%;
@@ -799,6 +810,7 @@
       width: min(560px, 92vw);
       max-height: min(82vh, 720px);
       overflow-y: auto;
+      margin: auto;
       padding: 20px 22px;
       background: var(--panel);
       color: var(--ink);
@@ -809,7 +821,7 @@
     .signal-config-dialog::backdrop {
       background: rgba(17, 15, 12, 0.55);
     }
-    body[data-mode="night"] .signal-config-dialog::backdrop {
+    html[data-mode="night"] .signal-config-dialog::backdrop {
       background: rgba(0, 0, 0, 0.6);
     }
     .signal-config-head {
@@ -963,6 +975,10 @@
     }
 
     /* OBS Clean Mode */
+    html:has(body.obs-clean) {
+      background: #000;
+      background-image: none;
+    }
     body.obs-clean {
       background: #000;
       background-image: none;
@@ -5392,13 +5408,13 @@
       const THEME_STORAGE_KEY = 'v_donz_si_theme_v1';
       const themeToggleBtn = $('themeToggleBtn');
       function applyTheme(mode) {
-        document.body.setAttribute('data-mode', mode);
+        document.documentElement.setAttribute('data-mode', mode);
         if (themeToggleBtn) themeToggleBtn.textContent = t(mode === 'night' ? 'theme.day' : 'theme.night');
         try { localStorage.setItem(THEME_STORAGE_KEY, mode); } catch (_) {}
       }
       if (themeToggleBtn) {
         themeToggleBtn.addEventListener('click', () => {
-          const cur = document.body.getAttribute('data-mode') === 'night' ? 'day' : 'night';
+          const cur = document.documentElement.getAttribute('data-mode') === 'night' ? 'day' : 'night';
           applyTheme(cur);
         });
       }
