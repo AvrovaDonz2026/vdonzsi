@@ -6,8 +6,8 @@
 
 | 维度 | 设计决策 | 理由 | 
 | ----- | ----- | ----- | 
-| **部署形态** | 单文件 HTML（零构建、零外部 JS 依赖） | 直接丢进 GitHub Pages / Cloudflare Pages / Vercel 甚至双击打开即可运行，不依赖第三方 CDN 存活。 | 
-| **信令机制** | 9 个公共 WebTorrent WSS Tracker 并行握手 | 彻底免去自建 WebSocket 信令服务器；多节点并行可对冲单个免费节点抽风或高延迟。 | 
+| **部署形态** | 静态三件套（`index.html`、`signaling.js`、`vendor/`，零构建） | 新房间默认自动并行会用到 `signaling.js` 与其自带资源。三件套一起放到 HTTPS 静态托管并保持相对路径。Tracker 单独路径仍只用页面本身。 |
+| **信令机制** | 新房间默认三路并行握手（多 Tracker 加 MQTT 加 Nostr） | 新链接默认带 `&signal=auto` 并同时打开三条信令。任意一条可用就能完成握手，旧链接不带参数时仍走多 Tracker。手动码保持独立路径不参与并行。 |
 | **房间隐私** | 10 词助记密钥（256 词库 / 80-bit 熵）存入 URL `#hash` | 兼顾高熵防碰撞与口播/手输可读性（自动兼容空格与连字符）；Hash 不发往静态托管服务器，本地归一化后 SHA-1 哈希为 `info_hash` 再上公网 Tracker。 | 
 | **NAT 穿透策略** | 仅公共 STUN，**禁用 TURN**，失败显式报错 | 保持绝对零服务器带宽成本；15 秒 ICE Watchdog 超时或 `failed` 时明确提示“P2P 直连失败”及本地候选诊断。 | 
 | **多人视频与高码率** | Full-Mesh 多人自适应宫格 + SDP Munging + `RTCRtpSender` 热调参 | 房间内多人全互联同屏（支持单人聚焦与 OBS 多人纯净宫格），最高支持 50 Mbps 推流与 510 kbps 立体声 Opus 音频。 | 
@@ -15,45 +15,41 @@
 
 ## 2. 系统整体架构
 
-整个应用只在浏览器端运行，公共网络节点仅参与最初 1\~3 秒的“牵线”与公网 IP 探测，建立直连后所有音视频帧与文件分片均走端到端加密通道（DTLS-SRTP / SCTP）。
+整个应用只在浏览器端运行。信令节点参与发现与 SDP 交换并在房间存续期间维持可用性。Tracker 路径靠周期补发维护发现，MQTT 与 Nostr 靠 presence 心跳维持发现。建立直连后音视频帧与文件分片走端到端加密通道（DTLS-SRTP / SCTP）。
 
 ```
 flowchart LR
-    subgraph Push["推流端 Browser (#push=随机密钥)"]
+    subgraph Push["推流端 Browser (#push=随机密钥&signal=auto)"]
         Cap["媒体采集<br/>4K/60fps · Pro Audio"]
         FileA["文件分片队列<br/>64KB + 背压流控"]
-        SigA["并行信令引擎<br/>SHA-1 info_hash"]
+        SigA["并行信令引擎<br/>hello / offer / answer"]
     end
 
-    subgraph PublicInfra["零成本公共基础设施（仅握手阶段）"]
-        T1["WSS Tracker 1<br/>openwebtorrent"]
-        T2["WSS Tracker 2<br/>webtorrent.dev"]
-        T3["WSS Tracker 3~9<br/>ftorrent / btorrent / PeerTube 等"]
+    subgraph PublicInfra["公共节点（仅信令）"]
+        T1["WSS Tracker<br/>多节点并行"]
+        MQ["MQTT over WSS<br/>加密 topic"]
+        NO["Nostr 中继<br/>加密事件"]
         STUN["公共 STUN<br/>Google / Cloudflare"]
     end
 
-    subgraph View["拉流端 / OBS 浏览器源 (#view=随机密钥&clean=1)"]
+    subgraph View["拉流端 / OBS 浏览器源 (#view=随机密钥&clean=1&signal=auto)"]
         Player["纯净全屏播放器<br/>实时码率/RTT遥测"]
         FileB["分片重组与自动保存"]
         SigB["并行信令引擎"]
     end
 
-    SigA <-->|"SDP Offer / Answer (JSON)"| T1
-    SigA <-->|"并行广播"| T2
-    SigA <-->|"并行广播"| T3
+    SigA <-->|"SDP Offer / Answer"| T1
+    SigA <-->|"加密信封"| MQ
+    SigA <-->|"加密事件"| NO
     T1 <--> SigB
-    T2 <--> SigB
-    T3 <--> SigB
+    MQ <--> SigB
+    NO <--> SigB
 
     SigA -.->|"探测公网映射 IP:Port"| STUN
     SigB -.->|"探测公网映射 IP:Port"| STUN
 
     Cap ===|"SRTP 超高码率音视频直连 (最高 50 Mbps)"| Player
     FileA <===>|"独立 filePc · 4 路并发二进制通道 (file-0~3)"| FileB
-
-
-
-
 
 
 ```
@@ -74,7 +70,7 @@ flowchart LR
 
 ### 3.1a 备选信令路径：MQTT / Nostr / 手动码
 
-URL Hash 增加 `signal=mqtt|nostr|manual` 字段并随分享链接传播；缺省仍为多 Tracker 路径，完全向后兼容。三种路径互斥：进入房间时只打开所选方式的信令通道。
+URL Hash 增加 `signal=mqtt|nostr|manual|auto` 字段并随分享链接传播。新建房间链接默认带 `&signal=auto`。自动并行下 Tracker、MQTT 与 Nostr 三条信令同时打开。两边在任一传输上共用一个可达节点即可完成握手。MQTT 与 Nostr 的节点列表各自维护。不带 `signal` 的旧链接仍走多 Tracker 路径。手动码保持独立。状态按传输分别展示。同一远端最终只建立一个会话。重复 offer 与 answer 按会话是否已建立裁决。
 
 * **MQTT over WSS / Nostr 中继**：每条路径维护可编辑的公共节点列表（默认列表由自托管 `signaling.js` 模块提供，模块同时暴露 `SIGNAL_ENDPOINTS`、`openSignalSocket`（返回 `{send, close}`，自身不重试）、`createSignalRoom`（房间级加密 seal/open）与 `signalQrDataUrl`）。应用对每个节点沿用 Tracker 的连通期限 + 指数退避（按连接持续 ≥8 秒重置）+ 抖动重连逻辑。载荷不是明文 SDP：应用把信令封包（`hello`/`offer`/`answer` JSON）经 `room.seal()` 加密后发出，中转节点只见密文，房间归属由加密 topic 本身证明，封包内不再冗余指纹。**确定性发现**：收到 `hello` 后，同一对两端按 `peerId` 字典序唯一确定发起方——较小的一方为该对端创建一个专用、寻址的 pending PC 与 `offerId`（每对端同时最多一个，30 秒内无应答即作废释放，后续 hello 可重建，不会重放陈旧 SDP），较大的一方只应答；`hello` 回声与跨节点重复由按 `peerId` 的去重窗口合并。应答按 `offerId` 与对端相关联校验后才绑定；发现超时提示保持武装直到真正收到有效 Offer/Answer。所有异步等待后都按捕获的 run/方法/room 校验再继续，被放弃的 PC 就地关闭；模块加载失败与网络错误分别以真实错误提示，不吞成"成功"。备选模式的 PC 在发起时就带 sendrecv 音视频 transceiver：发起方在 `createOffer` 前添加，应答方在 `setRemoteDescription` 之后把既有 transceiver 调成 sendrecv 并 `replaceTrack`，之后开摄像头/屏幕只是 `replaceTrack`，不再 addTrack/重协商，后续视频与 ctrl/文件通道全部走既有流程。
 
@@ -140,15 +136,15 @@ URL Hash 增加 `signal=mqtt|nostr|manual` 字段并随分享链接传播；缺�
 
 ### URL Hash 路由规范
 
-* **推流端**：`https://v.donz.si/#push=<10词助记密钥>`
+* **推流端**：`https://v.donz.si/#push=<10词助记密钥>&signal=auto`
 
-* **普通观看 / 文件互传端**：`https://v.donz.si/#view=<10词助记密钥>`
+* **普通观看端**：`https://v.donz.si/#view=<10词助记密钥>&signal=auto`
 
-* **OBS 浏览器源纯净模式**：`https://v.donz.si/#view=<10词助记密钥>&clean=1`
+* **OBS 纯净模式**：`https://v.donz.si/#view=<10词助记密钥>&clean=1&signal=auto`
 
   * 在 OBS 中添加 **浏览器源（Browser Source）**，分辨率设为 `1920×1080`（或 `3840×2160`），勾选 **“通过 OBS 控制音频”** 即可直接接入导播台。
 
-* **纯文件快传模式**：`https://v.donz.si/#file=<10词助记密钥>`
+* **纯文件模式**：`https://v.donz.si/#file=<10词助记密钥>&signal=auto`
 
 ## 5. 已知边界与后续可扩展方向
 

@@ -1064,7 +1064,8 @@
       <div class="room-input-row">
         <input type="text" class="input" id="roomInput" placeholder="输入或生成 10 个随机单词助记密钥（如 amber-cedar-linen-...）" spellcheck="false" autocomplete="off">
         <select class="select" id="signalSelect" style="max-width: 230px;" title="选择信令方式">
-          <option value="tracker" selected>信令：多 Tracker（默认）</option>
+          <option value="auto" selected>信令：自动并行（Tracker + MQTT + Nostr）</option>
+          <option value="tracker">信令：多 Tracker</option>
           <option value="mqtt">信令：MQTT over WSS</option>
           <option value="nostr">信令：Nostr 中继</option>
           <option value="manual">信令：手动码（离线 QR）</option>
@@ -1357,7 +1358,10 @@
           <span id="signalStatusTitle">信令节点状态</span>
           <span style="font-family: var(--mono); font-size: 11px; color: var(--text-muted);" id="signalSummary">0/0</span>
         </div>
-        <div class="tracker-list" id="signalStatusList"></div>
+        <div style="font-size: 11px; color: var(--text-muted); margin: 4px 0 2px;">MQTT</div>
+        <div class="tracker-list" id="mqttStatusList" data-group="mqtt"></div>
+        <div style="font-size: 11px; color: var(--text-muted); margin: 8px 0 2px;">Nostr</div>
+        <div class="tracker-list" id="nostrStatusList" data-group="nostr"></div>
       </div>
     </aside>
   </main>
@@ -1409,6 +1413,9 @@
       const MANUAL_CODE_PREFIX = 'VD1:';
       const MANUAL_CODE_MAX_BYTES = 128 * 1024; // Bounded decompressed SDP payload
       const SIGNAL_METHODS = ['tracker', 'mqtt', 'nostr', 'manual'];
+      const AUTO_METHOD = 'auto'; // signal=auto: Tracker + MQTT + Nostr concurrently; manual stays zero-socket
+      const AUTO_ENCRYPTED_METHODS = ['mqtt', 'nostr']; // one logical envelope, two transports
+      const HELLO_TTL_MS = 25000; // Presence replay window; mirrors the 25s hello cadence
 
       // ============================================================
       // 2. App State
@@ -1419,12 +1426,14 @@
         roomId: '',
         infoHash: '',
         peerId: generatePeerId(),
-        runId: 0, // Active tracker session identity; bumped by startTrackers, guards stale callbacks
+        runId: 0, // Active signaling session identity; bumped on room entry/restart/leave, guards stale callbacks
         signalMethod: 'tracker', // 'tracker' | 'mqtt' | 'nostr' | 'manual'
         signalEntries: new Map(), // method -> Map(url -> { socket, timer, retryTimer, ... } for mqtt/nostr)
         signalRoom: null, // createSignalRoom() handle {topic, seal, open} for mqtt/nostr
         signalHellosSeen: new Map(), // peerId -> timestamp, dedup hello across endpoints
         pendingSignalOffers: new Map(), // remoteId -> { pc, dcCtrl, offerId, expiry, run }
+        seenOfferIds: new Map(), // offerId -> timestamp, dedup one logical envelope across routes
+        helloTimer: null, // 25s presence keepalive in auto/mqtt/nostr rooms
         manualPending: null, // Single pending manual invite: { offerId, pc, dcCtrl }
         manualAppliedOffers: new Set(), // Offer IDs already consumed
         trackers: loadTrackers(),
@@ -1525,7 +1534,8 @@
         signalStatusCard: $('signalStatusCard'),
         signalStatusTitle: $('signalStatusTitle'),
         signalSummary: $('signalSummary'),
-        signalStatusList: $('signalStatusList'),
+        mqttStatusList: $('mqttStatusList'),
+        nostrStatusList: $('nostrStatusList'),
         saveMqttBtn: $('saveMqttBtn'),
         saveNostrBtn: $('saveNostrBtn'),
         mqttConfigInput: $('mqttConfigInput'),
@@ -1953,7 +1963,7 @@
           session.pc.connectionState === 'connected';
       }
 
-      function bindPeerSession(remotePeerId, pc, dcCtrl, direction) {
+      function bindPeerSession(remotePeerId, pc, dcCtrl, direction, negotiated = false) {
         // Close existing session if replacing
         if (state.peers.has(remotePeerId)) {
           cleanupPeer(remotePeerId, state.peers.get(remotePeerId));
@@ -1964,6 +1974,7 @@
           pc,
           dcCtrl,
           direction,
+          negotiated, // true: pre-negotiated sendrecv slots (envelope/manual) → replaceTrack; false: legacy tracker SDP → addTrack+renegotiate
           filePc: null,
           fileChannels: new Map(), // laneIdx (0..3) -> RTCDataChannel
           incomingFiles: new Map(), // fileSeq -> TransferObj
@@ -1977,7 +1988,7 @@
         // Start 15s strict P2P watchdog — deferred in manual mode only while an
         // invite is outstanding for a human-typed answer (no short 15s failure).
         // After the answer applies, the normal watchdog runs.
-        const deferWatchdog = state.signalMethod === 'manual' && !session.connected;
+        const deferWatchdog = state.signalMethod === 'manual' && !session.connected; // Envelope sessions use the normal 15s watchdog
         session.watchdog = deferWatchdog ? null : setTimeout(() => {
           if (!session.connected && pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') {
             triggerP2pFailure(session, 'ICE 打洞超时 (15s)');
@@ -2050,9 +2061,15 @@
 
         if (dcCtrl) setupCtrlChannel(session);
 
-        // Attach local stream if pushing
+        // Attach local stream if pushing. Slotted sessions (envelope / manual
+        // offers) already own sendrecv m-lines: replace tracks onto them, never
+        // addTrack — that would create extra m-lines and break the handshake.
         if (state.localStream) {
-          attachStreamToPc(pc, state.localStream);
+          if (negotiated) {
+            replaceTracksOnNegotiatedPc(pc, state.localStream);
+          } else {
+            attachStreamToPc(pc, state.localStream);
+          }
         }
 
         return session;
@@ -2124,9 +2141,10 @@
           if (!isCurrentPeerSession(session)) return;
           updateFileChannelBadge();
           // If we already have a local stream and tracks weren't in initial SDP, renegotiate.
-          // Alternate modes negotiated sendrecv slots at offer time and already
-          // replaced tracks — adding tracks here would create extra m-lines, so skip.
-          if (state.localStream && state.mode === 'push' && state.signalMethod === 'tracker') {
+          // Sessions with pre-negotiated sendrecv slots (envelope/manual offers,
+          // any method) already replaced tracks — adding tracks here would
+          // create extra m-lines, so only legacy tracker SDP renegotiates.
+          if (state.localStream && state.mode === 'push' && !session.negotiated) {
             attachStreamToPc(session.pc, state.localStream);
             renegotiateWithPeer(session);
           }
@@ -2533,6 +2551,14 @@
         return state.mode !== 'home' && runId === state.runId;
       }
 
+      // Room token captured by the last run bump; async handlers verify BOTH
+      // identity and room so a stale hash assignment can never land in a
+      // newer room that reused the counter identity.
+      let runRoomToken = '';
+      function roomTokenForRun(runId) {
+        return runId === state.runId ? runRoomToken : '';
+      }
+
       async function createOfferBatch(count = 2, runId = state.runId) {
         const offers = [];
         const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
@@ -2621,10 +2647,31 @@
       function renderDiscoveryNotice(runId) {
         if (!state.discoveryFired || !isCurrentRun(runId)) return;
         if (state.discoveryHadProgress || state.peers.size > 0) return;
+        if (state.signalMethod === AUTO_METHOD) {
+          // Auto: one honest overall status over the three families.
+          const groups = [];
+          let okTotal = 0, listedTotal = 0;
+          state.sockets.forEach((entry) => { if (entry.runId === runId) { listedTotal++; if (entry.status === 'ok') okTotal++; } });
+          if (listedTotal) groups.push(`Tracker ${okTotal}/${listedTotal}`);
+          AUTO_ENCRYPTED_METHODS.forEach((m) => {
+            const label = m === 'mqtt' ? 'MQTT' : 'Nostr';
+            const map = state.signalEntries.get(m);
+            if (!map || !map.size) return;
+            let ok = 0, total = 0;
+            map.forEach((entry) => { if (entry.runId === runId) { total++; if (entry.status === 'ok') ok++; } });
+            if (total) { groups.push(`${label} ${ok}/${total}`); okTotal += ok; listedTotal += total; }
+          });
+          if (okTotal === 0) {
+            setGlobalStatus(`寻址超时：所有信令通道均离线（${groups.join(' · ')}），正在重连…`, 'error');
+          } else {
+            setGlobalStatus(`寻址超时：未发现同房间对端，继续并行寻址（${groups.join(' · ')}）…`, 'warn');
+          }
+          return;
+        }
         const methodLabel = state.signalMethod === 'mqtt' ? 'MQTT'
           : state.signalMethod === 'nostr' ? 'Nostr'
           : 'Tracker';
-        const { ok } = state.signalMethod === 'tracker' ? countTrackerStatus() : countSignalStatus(state.signalMethod);
+        const { ok } = state.signalMethod === 'tracker' ? countTrackerStatus() : countEncryptedStatus(state.signalMethod);
         if (ok === 0) {
           setGlobalStatus(`寻址超时：无在线 ${methodLabel}，正在重连…`, 'error');
         } else {
@@ -2632,10 +2679,10 @@
         }
       }
 
-      function countSignalStatus(method) {
-        const entries = state.signalEntries.get(method);
+      function countEncryptedStatus(method) {
+        const map = state.signalEntries.get(method);
         let ok = 0;
-        if (entries) entries.forEach((entry) => {
+        if (map) map.forEach((entry) => {
           if (entry.runId === state.runId && entry.status === 'ok') ok++;
         });
         return { ok };
@@ -2666,13 +2713,55 @@
         return Array.from(state.peers.values()).some((s) => s.connected);
       }
 
-      async function startTrackers() {
+      // ===== Auto parallel signaling (signal=auto): Tracker + MQTT + Nostr =====
+      // One run, three transport families, one shared discovery/offer engine.
+      // Each family owns its own sockets, deadlines and backoff and survives
+      // failures of the others; all three feed the SAME deterministic peer
+      // arbitration (glareAcceptInboundOffer), so MQTT and Nostr share one
+      // logical envelope/offer round per remote peer.
+      function startAutoSignaling(runId) {
+        (async () => {
+          const mod = await ensureSignalModule();
+          if (!isCurrentRun(runId) || roomTokenForRun(runId) !== state.roomId) return;
+          const room = await mod.createSignalRoom(state.roomId);
+          if (!isCurrentRun(runId) || roomTokenForRun(runId) !== state.roomId) return;
+          state.signalRoom = room;
+          AUTO_ENCRYPTED_METHODS.forEach((m) => startSignalEndpoints(m, runId, room));
+        })().catch((err) => {
+          console.warn('auto encrypted signaling start failed:', err);
+          if (isCurrentRun(runId)) {
+            AUTO_ENCRYPTED_METHODS.forEach((m) => {
+              markGroupUnavailable(m, '模块未加载');
+              renderSignalList(m);
+            });
+          }
+          // Tracker continues regardless.
+        });
+        startTrackers(runId);
+      }
+
+      // Pure closer for both socket families (no run bump; caller owns it).
+      function stopAllSignalFamilies() {
         stopTrackers();
-        const runId = ++state.runId;
-        state.infoHash = await computeInfoHash(state.roomId);
-        if (!isCurrentRun(runId)) return;
+        AUTO_ENCRYPTED_METHODS.forEach((method) => stopSignalSockets(method));
+        if (state.helloTimer) { clearInterval(state.helloTimer); state.helloTimer = null; }
+        state.signalRoom = null;
+        state.signalHellosSeen.clear();
+        state.seenOfferIds.clear();
+        state.pendingSignalOffers.forEach((entry, remoteId) => discardPendingSignalOffer(remoteId, entry));
+      }
+
+      async function startTrackers(runId) {
+        // runId is owned by the caller (enterMode / restartSelectedSignaling /
+        // startAutoSignaling); the shared stop ran once before this call, so no
+        // redundant close and no bump here.
+        runId = runId ?? state.runId;
+        const hash = await computeInfoHash(state.roomId);
+        // Room may have switched during the async hash: never overwrite a newer
+        // room's infoHash / never start sockets for a dead run.
+        if (!isCurrentRun(runId) || state.roomId !== roomTokenForRun(runId)) return;
+        state.infoHash = hash;
         renderTrackerList();
-        setGlobalStatus('正在通过多 Tracker 寻址…', 'warn');
 
         const offers = await createOfferBatch(2, runId);
         if (!isCurrentRun(runId)) return;
@@ -2680,8 +2769,6 @@
         state.trackers.forEach((url) => {
           connectSingleTracker(url, runId);
         });
-
-        armDiscoveryNotice(runId);
 
         // Periodic re-announce every 25s for late joiners: top the pool back
         // up to 2 usable offers, then send the newest batch to open sockets.
@@ -2759,6 +2846,7 @@
         };
 
         ws.onmessage = async (ev) => {
+          if (!isCurrentRun(runId)) return; // Entry run guard at callback start
           let msg;
           try { msg = JSON.parse(ev.data); } catch (_) { return; }
           if (!msg || msg.info_hash !== state.infoHash) return;
@@ -2855,13 +2943,13 @@
 
       async function handleIncomingOffer(ws, msg, entry) {
         const remoteId = msg.peer_id;
-        // Deduplicate: already connected or connecting to this peer
-        if (state.peers.has(remoteId)) return;
-
         const runId = state.runId;
+        // Shared arbitration across ALL routes (tracker + encrypted envelopes):
+        // duplicate offers ignored, established sessions never replaced.
+        if (!glareAcceptInboundOffer(remoteId, msg.offer_id)) return;
         noteSignalingProgress(runId);
         const pc = createPeerConnection(remoteId);
-        const session = bindPeerSession(remoteId, pc, null, 'inbound');
+        const session = bindPeerSession(remoteId, pc, null, 'inbound', false);
 
         try {
           const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
@@ -2888,8 +2976,9 @@
           if (!isCurrentRun(runId) || !entry || entry.ws !== ws ||
             ws.readyState !== WebSocket.OPEN) {
             if (!session.connected) {
-              // Handshake never completed: free only this provisional session so
-              // a fresh offer after reconnect is not deduped forever.
+              // Handshake never completed: free only this provisional session
+              // so a fresh offer after reconnect is not deduped forever.
+              forgetSeenOfferId(remoteId, msg.offer_id);
               cleanupPeer(remoteId, session);
             }
             return;
@@ -2906,7 +2995,7 @@
               sdp: pc.localDescription.sdp
             }
           }));
-          if (!session.connected) setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
+          if (!session.connected && !hasConnectedPeer()) setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
         } catch (err) {
           if (isCurrentPeerSession(session)) {
             console.warn('handleIncomingOffer error:', err);
@@ -2923,6 +3012,9 @@
         noteSignalingProgress(answerRunId);
 
         const existing = state.peers.get(remoteId);
+        // Baseline reciprocal glare: the lower peerId may replace its own
+        // not-yet-established INBOUND reservation with the correctly matched
+        // outbound attempt. Established sessions are never replaced.
         const replaceInbound = existing && existing.direction === 'inbound' &&
           !isPeerSessionEstablished(existing) && state.peerId < remoteId;
         if (existing && !replaceInbound) {
@@ -2933,7 +3025,7 @@
 
         state.pendingOffers.delete(msg.offer_id);
         const { pc, dcCtrl } = pending;
-        const session = bindPeerSession(remoteId, pc, dcCtrl, 'outbound');
+        const session = bindPeerSession(remoteId, pc, dcCtrl, 'outbound', false);
 
         try {
           const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
@@ -2946,7 +3038,7 @@
             cleanupPeer(remoteId, session);
             return;
           }
-          if (!session.connected) setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
+          if (!session.connected && !hasConnectedPeer()) setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
         } catch (err) {
           if (isCurrentPeerSession(session)) {
             console.warn('handleIncomingAnswer error:', err);
@@ -2956,7 +3048,10 @@
       }
 
       function stopTrackers() {
-        state.runId++; // Invalidate every socket/async callback of the previous run
+        // Pure closer: NO run bump here. Callers (leaveCurrentRoom,
+        // restartSelectedSignaling, startAutoSignaling family starts) bump once
+        // so BOTH socket families are invalidated together — a bump inside a
+        // single-family stop would strand the other family's sockets.
         clearInterval(state.announceTimer);
         state.announceTimer = null;
         stopDiscoveryNotice();
@@ -3088,21 +3183,23 @@
             t.onended = () => stopLocalMedia();
           });
 
-          // Attach to connected peers. Tracker mode keeps its addTrack +
-          // renegotiate flow (legacy SDP without pre-negotiated slots);
-          // alternate modes use the pre-negotiated sendrecv slots.
+          // Attach to connected peers by per-session negotiation shape, never
+          // by room-global method: in auto a peer may have connected via
+          // Tracker (legacy SDP → addTrack + renegotiate) while another came
+          // via the pre-negotiated sendrecv envelope slots (replaceTrack).
           state.peers.forEach((session) => {
-            if (state.signalMethod === 'tracker') {
+            if (session.negotiated) {
+              replaceTracksOnNegotiatedPc(session.pc, stream);
+            } else {
               attachStreamToPc(session.pc, stream);
               renegotiateWithPeer(session);
-            } else {
-              replaceTracksOnNegotiatedPc(session.pc, stream);
             }
           });
 
-          // Tracker mode refreshes pending offers so new joiners get the stream
-          // immediately; alternate modes never touch Tracker pendingOffers.
-          if (state.mode === 'push' && state.signalMethod === 'tracker') {
+          // Tracker family refreshes pending offers so new joiners get the
+          // stream immediately (explicit tracker rooms AND auto).
+          if (state.mode === 'push' &&
+            (state.signalMethod === 'tracker' || state.signalMethod === AUTO_METHOD)) {
             const runId = state.runId;
             const freshOffers = await createOfferBatch(2, runId);
             if (!freshOffers) return;
@@ -3404,41 +3501,66 @@
       // solely by syncSignalCards() on room entry — async retry/status ticks
       // never toggle unrelated cards.
       function signalStatusRender(method, label) {
-        const entries = state.signalEntries.get(method);
-        if (!entries) return;
-        els.signalStatusTitle.textContent = label + ' 信令节点状态';
-        els.signalStatusList.innerHTML = '';
+        const map = state.signalEntries.get(method);
+        if (!map) return;
+        const listEl = method === 'mqtt' ? els.mqttStatusList : els.nostrStatusList;
+        if (!listEl) return;
+        els.signalStatusTitle.textContent = 'MQTT / Nostr 信令节点状态';
+        listEl.innerHTML = '';
         let ok = 0;
         const { list } = signalEndpointList(method, method === 'mqtt' ? STORAGE_KEY_MQTT : STORAGE_KEY_NOSTR);
         list.forEach((url) => {
-          const entry = entries.get(url);
+          const entry = map.get(url);
           const st = entry && entry.runId === state.runId ? entry.status : 'wait';
           if (st === 'ok') ok++;
-          const labelTxt = st === 'ok' ? '已连接' : st === 'err' ? '离线' : st === 'retry' ? '重连中' : '连接中';
+          const labelTxt = st === 'ok' ? '已连接'
+            : st === 'err' ? (entry && entry.unavailable ? entry.unavailable : '离线')
+            : st === 'retry' ? '重连中' : '连接中';
           const div = document.createElement('div');
           div.className = 'tracker-item';
           div.innerHTML = `
             <span class="tracker-url" title="${escapeHtml(url)}">${escapeHtml(url.replace(/^wss?:\/\//, ''))}</span>
-            <span class="badge ${st}">${labelTxt}</span>
+            <span class="badge ${st}">${escapeHtml(labelTxt)}</span>
           `;
-          els.signalStatusList.appendChild(div);
+          listEl.appendChild(div);
         });
-        els.signalSummary.textContent = `${ok}/${list.length}`;
+        const group = { mqtt: 'M', nostr: 'N' }[method] || method;
+        renderSignalSummary(group, ok, list.length);
       }
 
-      // Single owner of the three signaling-related card visibilities: exactly
-      // one selected per room entry. Tracker default/legacy → tracker card;
-      // mqtt/nostr → signal status card; manual → manual panel only.
+      function renderSignalSummary(group, ok, total) {
+        if (!renderSignalSummary.parts) renderSignalSummary.parts = { M: null, N: null };
+        renderSignalSummary.parts[group] = { ok, total };
+        const m = renderSignalSummary.parts.M, n = renderSignalSummary.parts.N;
+        if (!m && !n) { els.signalSummary.textContent = '0/0'; return; }
+        if (!n) { els.signalSummary.textContent = `${m.ok}/${m.total}`; return; }
+        if (!m) { els.signalSummary.textContent = `${n.ok}/${n.total}`; return; }
+        els.signalSummary.textContent = `M ${m.ok}/${m.total} · N ${n.ok}/${n.total}`;
+      }
+
+      // Single owner of the signaling-related card visibilities on room entry:
+      // auto → tracker card AND grouped signal card; tracker → tracker card;
+      // mqtt/nostr → signal card with the inactive group hidden; manual →
+      // manual panel only (tracker card hidden). Any room/route change resets
+      // the memoized per-group counts so stale totals never persist.
       function syncSignalCards() {
         const method = state.signalMethod || 'tracker';
-        els.trackerStatusCard.classList.toggle('hidden', method !== 'tracker');
-        els.signalStatusCard.classList.toggle('hidden', method !== 'mqtt' && method !== 'nostr');
+        els.trackerStatusCard.classList.toggle('hidden', method !== 'tracker' && method !== AUTO_METHOD);
+        els.signalStatusCard.classList.toggle('hidden', method !== 'mqtt' && method !== 'nostr' && method !== AUTO_METHOD);
         els.manualPanel.classList.toggle('hidden', method !== 'manual');
+        els.mqttStatusList.classList.toggle('hidden', method === 'nostr');
+        els.nostrStatusList.classList.toggle('hidden', method === 'mqtt');
+        if (method !== 'mqtt' && method !== 'nostr' && method !== AUTO_METHOD) {
+          renderSignalSummary.parts = { M: null, N: null };
+          els.signalSummary.textContent = '0/0';
+          els.mqttStatusList.innerHTML = '';
+          els.nostrStatusList.innerHTML = '';
+        }
       }
 
-      function scheduleSignalRetry(method, url, runId, base, max) {
-        const entries = state.signalEntries.get(method);
-        const entry = entries && entries.get(url);
+      function scheduleSignalRetry(method, url, runId, base, max, room) {
+        const map = state.signalEntries.get(method);
+        const entry = map && map.get(url);
         if (!entry || entry.runId !== runId || entry.retryTimer || state.mode === 'home') return;
         entry.status = 'retry';
         entry.consecutiveFailures = (entry.consecutiveFailures || 0) + 1;
@@ -3449,7 +3571,7 @@
         entry.retryTimer = setTimeout(() => {
           entry.retryTimer = null;
           if (!isCurrentRun(runId)) return;
-          openSignalEndpoint(method, url, runId);
+          openSignalEndpoint(method, url, runId, room);
         }, delay);
       }
 
@@ -3461,11 +3583,14 @@
       // One socket per endpoint URL (like trackers); the module does NOT retry,
       // the app owns the deadline/backoff. Envelope dedup handles cross-endpoint
       // hello/offer duplication.
-      function openSignalEndpoint(method, url, runId) {
-        const entries = state.signalEntries.get(method);
-        if (!entries) return;
-        const entry = entries.get(url) || { socket: null, status: 'wait', timer: null, retryTimer: null, consecutiveFailures: 0, runId };
-        entries.set(url, entry);
+      function openSignalEndpoint(method, url, runId, room) {
+        if (!isCurrentRun(runId)) return; // Entry run guard at callback start
+        const map = state.signalEntries.get(method);
+        if (!map) return;
+        const activeRoom = room || state.signalRoom;
+        if (!activeRoom) return;
+        const entry = map.get(url) || { socket: null, status: 'wait', timer: null, retryTimer: null, consecutiveFailures: 0, runId };
+        map.set(url, entry);
         entry.runId = runId;
         entry.status = 'wait';
         renderSignalList(method);
@@ -3482,7 +3607,7 @@
           if (!mod) throw new Error('signaling module not loaded');
           socket = mod.openSignalSocket(method, {
             url,
-            topic: state.signalRoom.topic,
+            topic: activeRoom.topic,
             onReady: () => {
               if (entry.runId !== runId) return;
               opened = true;
@@ -3494,7 +3619,7 @@
               renderDiscoveryNotice(runId);
             },
             onMessage: (raw) => {
-              if (entry.runId !== runId) return;
+              if (entry.runId !== runId || !isCurrentRun(runId)) return;
               handleSignalMessage(runId, raw).catch(() => {});
             },
             onClose: () => {
@@ -3534,9 +3659,9 @@
       }
 
       function stopSignalSockets(method) {
-        const entries = state.signalEntries.get(method);
-        if (entries) {
-          entries.forEach((entry) => {
+        const map = state.signalEntries.get(method);
+        if (map) {
+          map.forEach((entry) => {
             clearTimeout(entry.timer);
             clearTimeout(entry.retryTimer);
             if (entry.socket) {
@@ -3545,11 +3670,10 @@
           });
           state.signalEntries.delete(method);
         }
-        // Pending discovery offers tied to this method can no longer be sent.
-        state.pendingSignalOffers.forEach((entry, remoteId) => {
-          if (entry.run && entry.run.method === method) discardPendingSignalOffer(remoteId, entry);
-        });
-        state.signalHellosSeen.clear();
+        // Auto keeps the shared presence/discovery bookkeeping alive: the other
+        // encrypted family and the tracker family still serve the same run.
+        // Pending discovery offers are NOT discarded here — a remote reached
+        // over this method may still complete over a live one.
         signalModuleCache && signalModuleCache.resetEphemeral && signalModuleCache.resetEphemeral();
       }
 
@@ -3561,6 +3685,71 @@
 
       function isOffererForPair(remoteId) {
         return state.peerId < remoteId;
+      }
+
+      // Shared arbitration for inbound offers from ALL routes (tracker announce
+      // payloads and sealed envelopes). Decides which inbound attempt to accept
+      // for a remote peer, so Tracker / MQTT / Nostr offers for the same peer
+      // never create duplicate PCs.
+      //   duplicate offerId (remote-scoped key) → retransmit/replay: ignore,
+      //     WITHOUT recording it again and without touching any session — the
+      //     same sealed offer can land twice via MQTT + Nostr while the first
+      //     SRD is still pending; closing on the replay would strand the pair.
+      //   existing session → first same-direction reservation wins until
+      //     definite failed-send cleanup or the 15s watchdog frees it; late
+      //     offers then recover against the freed slot (a freed slot also
+      //     forgets its seen ID so a replay after cleanup re-accepts).
+      //   local pending discovery offer is NOT a rejection reason: matched-
+      //     answer glare arbitration resolves opposite-direction races.
+      function glareAcceptInboundOffer(remoteId, offerId) {
+        if (state.peers.has(remoteId)) return null; // Reservation owns the slot
+        if (offerId) {
+          const key = remoteId + ':' + offerId;
+          if (state.seenOfferIds.has(key)) return null;
+          state.seenOfferIds.set(key, Date.now());
+          if (state.seenOfferIds.size > 400) pruneSeenOfferIds();
+        }
+        return true;
+      }
+
+      function forgetSeenOfferId(remoteId, offerId) {
+        if (offerId) state.seenOfferIds.delete(remoteId + ':' + offerId);
+      }
+
+      function pruneSeenOfferIds() {
+        const now = Date.now();
+        for (const [key, ts] of state.seenOfferIds) {
+          if (now - ts > 120000) state.seenOfferIds.delete(key);
+        }
+      }
+
+      // Seals once and fans the SAME sealed envelope out over every ready
+      // encrypted socket of the given method group(s). Post-seal guards:
+      // identity, room handle and — for per-session answers — owning session.
+      async function signalSend(methods, envelope, owningSession = null) {
+        const room = state.signalRoom;
+        if (!room || !isCurrentRun(state.runId)) return;
+        // Accepted groups: 'auto' (both encrypted families) or one of them.
+        if (methods !== AUTO_METHOD && !AUTO_ENCRYPTED_METHODS.includes(methods)) return;
+        let sealed;
+        try {
+          sealed = await room.seal(JSON.stringify(envelope));
+        } catch (err) {
+          console.warn('signal seal error:', err);
+          return;
+        }
+        // Re-check AFTER sealing: room entry may have changed while we waited.
+        if (state.signalRoom !== room || !isCurrentRun(state.runId)) return;
+        if (owningSession && state.peers.get(owningSession.remotePeerId) !== owningSession) return;
+        const groups = methods === AUTO_METHOD ? AUTO_ENCRYPTED_METHODS : [methods];
+        groups.forEach((method) => {
+          state.signalEntries.get(method)?.forEach((entry) => {
+            if (entry.runId === state.runId && entry.status === 'ok' && entry.socket) {
+              const sent = entry.socket.send(sealed);
+              if (!sent) console.warn('signal send dropped:', envelope.type);
+            }
+          });
+        });
       }
 
       // Alternate-mode media slots: sendrecv transceivers from the start so a
@@ -3592,26 +3781,6 @@
         } catch (_) {}
       }
 
-      async function signalSend(method, envelope) {
-        const room = state.signalRoom;
-        if (!room || !isCurrentRun(state.runId) || state.signalMethod !== method) return;
-        let sealed;
-        try {
-          sealed = await room.seal(JSON.stringify(envelope));
-        } catch (err) {
-          console.warn('signal seal error:', err);
-          return;
-        }
-        const entries = state.signalEntries.get(method);
-        if (!entries) return;
-        entries.forEach((entry) => {
-          if (entry.runId === state.runId && entry.status === 'ok' && entry.socket) {
-            const sent = entry.socket.send(sealed);
-            if (!sent) console.warn('signal send dropped:', envelope.type);
-          }
-        });
-      }
-
       function helloEnvelope() {
         // Bounded echo for presence: no gen, no fingerprint inside the sealed
         // room payload (AES-authenticated topic already proves the room).
@@ -3620,67 +3789,69 @@
 
       async function publishHello(runId) {
         if (!isCurrentRun(runId) || !state.signalRoom) return;
-        await signalSend(state.signalMethod, helloEnvelope());
+        await signalSend(AUTO_METHOD, helloEnvelope());
       }
 
       function discardPendingSignalOffer(remoteId, entry, { keepPc = false } = {}) {
         clearTimeout(entry.expiry);
         state.pendingSignalOffers.delete(remoteId);
-        if (state.pendingOffers.get(entry.offerId) === entry) {
-          state.pendingOffers.delete(entry.offerId);
-        }
+        // Envelope discovery PCs are NOT tracker pendingOffers: only real
+        // tracker announce payloads live in state.pendingOffers (no fake
+        // .offer bookkeeping, so prune/announce never touch them).
         if (!keepPc) {
           try { entry.pc.close(); } catch (_) {}
         }
       }
 
-      // Deterministic single-offerer discovery on hello.
-      async function onPeerDiscovered(runId, remoteId) {
+      // Deterministic single-offerer discovery on hello (runs in auto AND
+      // explicit mqtt/nostr rooms — the engine is method-agnostic).
+      function onPeerDiscovered(runId, remoteId) {
         if (!isCurrentRun(runId)) return;
         // Hello alone is not signaling progress; the discovery notice stays
         // armed until a valid offer or answer moves the needle.
         if (!isOffererForPair(remoteId)) return; // Higher peerId waits for the offer
         if (state.peers.has(remoteId)) return;   // Glare: session wins
         if (state.pendingSignalOffers.has(remoteId)) return; // One per remote
+        const room = state.signalRoom;
+        if (!room) return;
+        const run = { runId, room };
 
-        const run = { runId, method: state.signalMethod, room: state.signalRoom };
-        if (!run.room) return;
         const offerId = randomString(20);
         const pc = createPeerConnection(remoteId);
         const dcCtrl = pc.createDataChannel('ctrl', { ordered: true });
         addAlternateSendrecvTransceivers(pc);
-
         if (state.localStream) attachStreamToPc(pc, state.localStream);
 
         const entry = { pc, dcCtrl, offerId, remoteId, createdAt: Date.now(), run };
         state.pendingSignalOffers.set(remoteId, entry);
-        state.pendingOffers.set(offerId, entry);
 
-        try {
-          const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
-          const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
-          offer.sdp = mungeSdpForHighBitrate(offer.sdp, bitrateKbps, els.chkProAudio.checked);
-          await pc.setLocalDescription(offer);
-          await waitForIceGathering(pc);
-          if (!isCurrentRun(run.runId) || run.method !== state.signalMethod || state.signalRoom !== run.room) {
-            discardPendingSignalOffer(remoteId, entry);
-            return;
-          }
-          await signalSend(run.method, {
-            v: 1, type: 'offer', to: remoteId, from: state.peerId, offerId,
-            offer: { type: 'offer', sdp: pc.localDescription.sdp }
-          });
-          // Bounded expiry: if no answer in time, free the PC so a fresh hello /
-          // retry can create a clean one (no replay of stale SDP).
-          entry.expiry = setTimeout(() => {
-            if (state.pendingSignalOffers.get(remoteId) === entry) {
+        (async () => {
+          try {
+            const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
+            const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
+            offer.sdp = mungeSdpForHighBitrate(offer.sdp, bitrateKbps, els.chkProAudio.checked);
+            await pc.setLocalDescription(offer);
+            await waitForIceGathering(pc);
+            if (!isCurrentRun(run.runId) || state.signalRoom !== run.room || roomTokenForRun(run.runId) !== state.roomId) {
               discardPendingSignalOffer(remoteId, entry);
+              return;
             }
-          }, SIGNAL_OFFER_TTL_MS);
-        } catch (err) {
-          console.warn('offer generation error:', err);
-          discardPendingSignalOffer(remoteId, entry);
-        }
+            await signalSend(AUTO_METHOD, {
+              v: 1, type: 'offer', to: remoteId, from: state.peerId, offerId,
+              offer: { type: 'offer', sdp: pc.localDescription.sdp }
+            });
+            // Bounded expiry: if no answer in time, free the PC so a fresh hello /
+            // retry can create a clean one (no replay of stale SDP).
+            entry.expiry = setTimeout(() => {
+              if (state.pendingSignalOffers.get(remoteId) === entry) {
+                discardPendingSignalOffer(remoteId, entry);
+              }
+            }, SIGNAL_OFFER_TTL_MS);
+          } catch (err) {
+            console.warn('offer generation error:', err);
+            discardPendingSignalOffer(remoteId, entry);
+          }
+        })();
       }
 
       async function handleSignalMessage(runId, raw) {
@@ -3694,6 +3865,8 @@
           console.warn('signal open error:', err);
           return;
         }
+        // The room may have changed while the decrypt was pending.
+        if (!isCurrentRun(runId) || state.signalRoom !== room) return;
         let env;
         try { env = JSON.parse(plain); } catch (_) { return; }
         if (!env || env.v !== 1) return;
@@ -3704,16 +3877,16 @@
           const now = Date.now();
           if (seen && now - seen < 15000) return; // Cross-endpoint coalesced
           state.signalHellosSeen.set(env.from, now);
-          await onPeerDiscovered(runId, env.from);
+          onPeerDiscovered(runId, env.from);
           // Echo hello once so the other side learns us too (coalesced by its dedup).
-          await signalSend(state.signalMethod, helloEnvelope());
+          signalSend(AUTO_METHOD, helloEnvelope());
           return;
         }
 
         if (env.type === 'offer') {
           if (env.to !== state.peerId || !env.offerId || !env.offer || !env.offer.sdp) return;
           noteSignalingProgress(runId);
-          await acceptSignaledOffer(runId, env);
+          acceptSignaledOffer(runId, env);
           return;
         }
 
@@ -3725,44 +3898,72 @@
         }
       }
 
-      async function startSignalRoom(method, runId) {
+      // Explicit mqtt/nostr room entry: creates the room handle, then starts
+      // one encrypted family (no tracker sockets).
+      async function startEncryptedRoom(method, runId) {
         const mod = await ensureSignalModule();
-        const label = method === 'mqtt' ? 'MQTT' : 'Nostr';
-        const storedKey = method === 'mqtt' ? STORAGE_KEY_MQTT : STORAGE_KEY_NOSTR;
-        const { list } = signalEndpointList(method, storedKey);
-
-        if (!list.length) {
-          // Module is the sole default source; surface a real error, no fallback.
-          setGlobalStatus(`${label} 信令不可用：signaling.js 未提供默认节点`, 'error');
-          return;
+        if (!isCurrentRun(runId) || roomTokenForRun(runId) !== state.roomId) return;
+        const room = await mod.createSignalRoom(state.roomId);
+        if (!isCurrentRun(runId) || roomTokenForRun(runId) !== state.roomId) return;
+        state.signalRoom = room;
+        startSignalEndpoints(method, runId, room);
+        // Presence keepalive so late joiners discover us (shared by explicit
+        // mqtt/nostr rooms and the auto family; cleared by stopAllSignalFamilies).
+        if (!state.helloTimer) {
+          state.helloTimer = setInterval(() => {
+            if (state.mode === 'home') return;
+            publishHello(state.runId);
+          }, 25000);
         }
-
-        renderSignalList(method);
-        setGlobalStatus(`正在通过 ${label} 信令寻址…`, 'warn');
-
-        state.signalRoom = await mod.createSignalRoom(state.roomId);
-        if (!isCurrentRun(runId)) {
-          state.signalRoom = null;
-          return;
-        }
-
-        state.signalEntries.set(method, new Map());
-        list.forEach((url) => openSignalEndpoint(method, url, runId));
-        armDiscoveryNotice(runId);
-
-        state.announceTimer = setInterval(() => {
-          if (state.mode === 'home') return;
-          // Keep presence alive so late joiners discover us.
-          publishHello(state.runId);
-        }, 25000);
       }
 
-      // --- Offer/Answer plumbing shared by mqtt/nostr envelopes and manual codes ---
+      // Endpoint entry point for explicit mqtt/nostr rooms AND the auto
+      // encrypted family. Pure start (no close, no bump) — the caller owns the
+      // room handle and the run identity. Initializes its method map here so
+      // explicit rooms open sockets without a caller-side init. armDiscovery/
+      // status live once at the common room-entry path, NOT per family.
+      function startSignalEndpoints(method, runId, room) {
+        const storedKey = method === 'mqtt' ? STORAGE_KEY_MQTT : STORAGE_KEY_NOSTR;
+        const { list } = signalEndpointList(method, storedKey);
+        state.signalEntries.set(method, new Map());
+        if (!list.length) {
+          // Module is the sole default source; mark this group only, never kill
+          // the other families in auto.
+          markGroupUnavailable(method, '未提供默认节点');
+          renderSignalList(method);
+          return;
+        }
+        list.forEach((url) => openSignalEndpoint(method, url, runId, room));
+      }
+
+      // Known startup failure of one transport group (auto): mark its rows
+      // only; the other families keep running.
+      function markGroupUnavailable(method, reason) {
+        const map = state.signalEntries.get(method);
+        if (!map) return;
+        const { list } = signalEndpointList(method, method === 'mqtt' ? STORAGE_KEY_MQTT : STORAGE_KEY_NOSTR);
+        const label = reason || '不可用';
+        const target = list.length ? list : ['本地'];
+        target.forEach((url) => {
+          const entry = map.get(url) || { runId: state.runId };
+          entry.runId = state.runId;
+          entry.status = 'err';
+          entry.unavailable = label;
+          entry.socket = null;
+          entry.timer = null;
+          entry.retryTimer = null;
+          map.set(url, entry);
+        });
+      }
+
+      // --- Offer/Answer plumbing shared by tracker payloads, envelopes and manual codes ---
       async function acceptSignaledOffer(runId, env) {
         const remoteId = env.from;
-        if (state.peers.has(remoteId)) return; // Glare: existing session wins
+        // Glare + dedup arbitration across ALL routes (tracker + encrypted):
+        // duplicates ignored, established sessions never replaced.
+        if (!glareAcceptInboundOffer(remoteId, env.offerId)) return;
         const pc = createPeerConnection(remoteId);
-        const session = bindPeerSession(remoteId, pc, null, 'inbound');
+        const session = bindPeerSession(remoteId, pc, null, 'inbound', true);
         try {
           const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
           const remoteSdp = mungeSdpForHighBitrate(env.offer.sdp, bitrateKbps, els.chkProAudio.checked);
@@ -3777,22 +3978,46 @@
           if (!isCurrentPeerSession(session)) return;
           await waitForIceGathering(pc);
           if (!isCurrentPeerSession(session)) return;
-          if (!isCurrentRun(runId) || !state.signalRoom) {
+          const room = state.signalRoom;
+          if (!isCurrentRun(runId) || !room) {
             // Room/method/room handle changed while we waited: close this PC,
             // it can no longer answer through a valid room socket.
             cleanupPeer(remoteId, session);
             return;
           }
-          await signalSend(state.signalMethod, {
+          // Session-owned send: signalSend re-checks ownership after sealing, so
+          // an abandoned answer can never leak to a newer room / newer session.
+          await signalSend(AUTO_METHOD, {
             v: 1, type: 'answer', to: remoteId, from: state.peerId,
             offerId: env.offerId,
             answer: { type: 'answer', sdp: pc.localDescription.sdp }
-          });
-          if (!session.connected) setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
+          }, session);
+          if (!isCurrentPeerSession(session)) return;
+          if (!session.connected) {
+            // Definite send failure (no live encrypted socket carried it): the
+            // attempt is dead — free it so a later offer (e.g. over Tracker)
+            // can be accepted instead of a permanently stranded pair.
+            if (!countLiveEncryptedSockets()) {
+              forgetSeenOfferId(remoteId, env.offerId);
+              cleanupPeer(remoteId, session);
+              return;
+            }
+            if (!hasConnectedPeer()) setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
+          }
         } catch (err) {
           console.warn('acceptSignaledOffer error:', err);
           if (isCurrentPeerSession(session)) cleanupPeer(remoteId, session);
         }
+      }
+
+      function countLiveEncryptedSockets() {
+        let live = 0;
+        AUTO_ENCRYPTED_METHODS.forEach((m) => {
+          state.signalEntries.get(m)?.forEach((entry) => {
+            if (entry.runId === state.runId && entry.status === 'ok' && entry.socket) live++;
+          });
+        });
+        return live;
       }
 
       function applySignaledAnswer(runId, env) {
@@ -3800,6 +4025,7 @@
         const pending = state.pendingSignalOffers.get(remoteId);
         if (!pending || pending.offerId !== env.offerId) return; // Expired/replaced offer
         const existing = state.peers.get(remoteId);
+        // Baseline reciprocal glare (same rule as the tracker route).
         const replaceInbound = existing && existing.direction === 'inbound' &&
           !isPeerSessionEstablished(existing) && state.peerId < remoteId;
         if (existing && !replaceInbound) {
@@ -3808,14 +4034,14 @@
         }
         discardPendingSignalOffer(remoteId, pending, { keepPc: true });
         const { pc, dcCtrl } = pending;
-        const session = bindPeerSession(remoteId, pc, dcCtrl, 'outbound');
+        const session = bindPeerSession(remoteId, pc, dcCtrl, 'outbound', true);
         (async () => {
           try {
             const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
             const answerSdp = mungeSdpForHighBitrate(env.answer.sdp, bitrateKbps, els.chkProAudio.checked);
             await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
             if (!isCurrentPeerSession(session)) return;
-            if (!session.connected) setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
+            if (!session.connected && !hasConnectedPeer()) setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
           } catch (err) {
             console.warn('applySignaledAnswer error:', err);
             if (isCurrentPeerSession(session)) cleanupPeer(remoteId, session);
@@ -3936,7 +4162,11 @@
           }
           if (!owns()) return;
           const pc = createPeerConnection(obj.from);
-          const session = bindPeerSession(obj.from, pc, null, 'inbound');
+          // The manual offer's SDP pre-negotiates sendrecv audio/video slots
+          // (same shape as envelope offers): primeAnswererTransceivers tunes
+          // them, so this session must use existing-slot replacement, never
+          // addTrack + renegotiation.
+          const session = bindPeerSession(obj.from, pc, null, 'inbound', true);
           const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
           const remoteSdp = mungeSdpForHighBitrate(obj.offer.sdp, bitrateKbps, els.chkProAudio.checked);
           await pc.setRemoteDescription({ type: 'offer', sdp: remoteSdp });
@@ -4006,10 +4236,14 @@
           // Applied answer: bind through the normal lifecycle — the ctrl channel
           // created at invite time now registers via bindPeerSession, so the
           // deterministic filePc and renegotiation path work. Normal ICE
-          // watchdog applies from here (human wait is over).
+          // watchdog applies from here (human wait is over). The slotted bind
+          // tail is the single attachment point: it replaces tracks onto the
+          // offerer's sendrecv slots with the intended current stream
+          // (replaceTrack only, no new m-lines), covering capture that
+          // started/stopped while the invite was pending.
           const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
           const answerSdp = mungeSdpForHighBitrate(obj.answer.sdp, bitrateKbps, els.chkProAudio.checked);
-          const session = bindPeerSession(obj.from, pending.pc, pending.dcCtrl, 'outbound');
+          const session = bindPeerSession(obj.from, pending.pc, pending.dcCtrl, 'outbound', true);
           clearTimeout(pending.timer);
           await pending.pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
           if (!isCurrentPeerSession(session) || !owns()) return;
@@ -4079,17 +4313,18 @@
         const raw = (window.location.hash || '').replace(/^#/, '');
         if (!raw) return { mode: 'home', roomId: '', clean: false, signal: '' };
         const params = new URLSearchParams(raw);
-        const signal = SIGNAL_METHODS.includes(params.get('signal')) ? params.get('signal') : '';
+        const signal = params.get('signal');
+        const normalized = signal === AUTO_METHOD || SIGNAL_METHODS.includes(signal) ? signal : '';
         if (params.has('push')) {
-          return { mode: 'push', roomId: normalizeRoomToken(params.get('push')) || generateMnemonicToken(10), clean: false, signal };
+          return { mode: 'push', roomId: normalizeRoomToken(params.get('push')) || generateMnemonicToken(10), clean: false, signal: normalized };
         }
         if (params.has('view')) {
-          return { mode: 'view', roomId: normalizeRoomToken(params.get('view')), clean: params.get('clean') === '1', signal };
+          return { mode: 'view', roomId: normalizeRoomToken(params.get('view')), clean: params.get('clean') === '1', signal: normalized };
         }
         if (params.has('file')) {
-          return { mode: 'file', roomId: normalizeRoomToken(params.get('file')) || generateMnemonicToken(10), clean: false, signal };
+          return { mode: 'file', roomId: normalizeRoomToken(params.get('file')) || generateMnemonicToken(10), clean: false, signal: normalized };
         }
-        return { mode: 'home', roomId: '', clean: false, signal };
+        return { mode: 'home', roomId: '', clean: false, signal: normalized };
       }
 
       async function enterMode(mode, roomId, clean = false, signal = '') {
@@ -4101,7 +4336,7 @@
         // Absent signal in a room URL always means Tracker (no sticky leak from
         // a previous alternate room); home keeps the picker preference for the
         // next explicit start click, but navigation without the field is legacy.
-        if (SIGNAL_METHODS.includes(signal)) {
+        if (signal === AUTO_METHOD || SIGNAL_METHODS.includes(signal)) {
           state.signalMethod = signal;
           els.signalSelect.value = signal;
         } else if (mode !== 'home') {
@@ -4115,7 +4350,9 @@
           els.studioView.classList.add('hidden');
           els.leaveRoomBtn.classList.add('hidden');
           setGlobalStatus('就绪', '');
-          syncSignalCards();
+          els.trackerStatusCard.classList.remove('hidden'); // Tracker is the default option card on home
+          els.signalStatusCard.classList.add('hidden');
+          els.manualPanel.classList.add('hidden');
           return;
         }
 
@@ -4151,6 +4388,8 @@
           els.placeholderTitle.textContent = '正在等待推流端接入…';
           if (state.signalMethod === 'manual') {
             els.placeholderSub.textContent = '手动码模式：用右侧「手动信令码」面板与推流端交换邀请/应答码，完成后自动 P2P 直连。';
+          } else if (state.signalMethod === AUTO_METHOD) {
+            els.placeholderSub.textContent = '自动并行信令：Tracker + MQTT + Nostr 三路同时寻址，任一路连通即可 P2P 直连。';
           } else if (state.signalMethod === 'mqtt' || state.signalMethod === 'nostr') {
             els.placeholderSub.textContent = `正在通过 ${state.signalMethod === 'mqtt' ? 'MQTT' : 'Nostr'} 信令节点等待推流端进入同一房间，进入后自动 P2P 直连。`;
           } else {
@@ -4167,26 +4406,42 @@
 
         updateFileChannelBadge();
         startStatsLoop();
-        // Exactly one signaling card selected for this room entry.
+        // Signaling cards selected for this room entry (auto shows both).
         syncSignalCards();
-        if (state.signalMethod === 'mqtt' || state.signalMethod === 'nostr') {
-          await startSignalRoom(state.signalMethod, state.runId);
-        } else if (state.signalMethod === 'manual') {
+        // One run bump per room entry: every family joins the same identity.
+        const runId = ++state.runId;
+        runRoomToken = state.roomId;
+        if (state.signalMethod === 'manual') {
           // No signaling sockets at all; human-paced code exchange.
           setGlobalStatus('手动信令：等待交换码…', 'warn');
         } else {
-          await startTrackers();
+          // Seeking pill + discovery notice armed ONCE per room entry, before
+          // any family opens — family startups never overwrite a live status.
+          if (state.signalMethod === AUTO_METHOD) {
+            setGlobalStatus('自动并行信令：Tracker + MQTT + Nostr 三路寻址中…', 'warn');
+          } else if (state.signalMethod === 'mqtt' || state.signalMethod === 'nostr') {
+            setGlobalStatus(`正在通过 ${state.signalMethod === 'mqtt' ? 'MQTT' : 'Nostr'} 信令寻址…`, 'warn');
+          } else {
+            setGlobalStatus('正在通过多 Tracker 寻址…', 'warn');
+          }
+          armDiscoveryNotice(runId);
+          if (state.signalMethod === 'mqtt' || state.signalMethod === 'nostr') {
+            await startEncryptedRoom(state.signalMethod, runId);
+          } else if (state.signalMethod === AUTO_METHOD) {
+            startAutoSignaling(runId);
+          } else {
+            await startTrackers(runId);
+          }
         }
       }
 
       function leaveCurrentRoom(resetHash = true) {
         stopLocalMedia();
-        stopTrackers();
-        stopSignalSockets('mqtt');
-        stopSignalSockets('nostr');
-        state.signalRoom = null;
-        state.signalHellosSeen.clear();
-        state.pendingSignalOffers.forEach((entry, remoteId) => discardPendingSignalOffer(remoteId, entry));
+        // One bump invalidates both socket families together, then a pure
+        // close of every family runs — no partial-family stop race.
+        state.runId++;
+        runRoomToken = '';
+        stopAllSignalFamilies();
         manualDiscardInvite();
         stopStatsLoop();
         stopDiscoveryNotice();
@@ -4410,7 +4665,8 @@
       });
 
       // One selected-method retry for both manual reconnect buttons. The local
-      // stream is preserved (not stopped); signaling restarts for the method.
+      // stream is preserved (not stopped); one run bump invalidates the old
+      // work, then the family(ies) for this room restart on the new run.
       async function restartSelectedSignaling() {
         Array.from(state.peers.keys()).forEach((id) => cleanupPeer(id));
         els.p2pErrorOverlay.classList.add('hidden');
@@ -4420,14 +4676,26 @@
           showToast('手动模式无服务器可重连，请重新交换邀请码', 'ok');
           return;
         }
+        // One bump invalidates the old run, then ONE shared close of every
+        // family (tracker + encrypted + hello timer + discovery PCs) before
+        // any new transport opens — replacing maps without stopping leaks
+        // handles of the previous run.
+        const runId = ++state.runId;
+        runRoomToken = state.roomId;
+        stopAllSignalFamilies();
+        const stillOwnsRun = () => isCurrentRun(runId) && roomTokenForRun(runId) === state.roomId;
         if (state.signalMethod === 'mqtt' || state.signalMethod === 'nostr') {
-          stopSignalSockets(state.signalMethod);
-          await startSignalRoom(state.signalMethod, ++state.runId);
-          showToast(`正在重新发起 ${state.signalMethod === 'mqtt' ? 'MQTT' : 'Nostr'} 握手…`, 'ok');
+          await startEncryptedRoom(state.signalMethod, runId);
+          if (stillOwnsRun()) showToast(`正在重新发起 ${state.signalMethod === 'mqtt' ? 'MQTT' : 'Nostr'} 握手…`, 'ok');
           return;
         }
-        await startTrackers();
-        showToast('正在重新发起多 Tracker 握手…', 'ok');
+        if (state.signalMethod === AUTO_METHOD) {
+          startAutoSignaling(runId);
+          if (stillOwnsRun()) showToast('正在重新发起三路并行握手（Tracker + MQTT + Nostr）…', 'ok');
+          return;
+        }
+        await startTrackers(runId);
+        if (stillOwnsRun()) showToast('正在重新发起多 Tracker 握手…', 'ok');
       }
 
       els.btnReconnectView.addEventListener('click', () => {
