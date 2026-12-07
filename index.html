@@ -2609,16 +2609,51 @@
         renderViewQualityControls();
       }
 
+      // Reuse one sender per kind: after stopLocalMedia the old track is ended
+      // but its sender/m-line remains the anchor. A restarted camera/screen
+      // must replaceTrack onto that m-line instead of addTrack() into a new
+      // one (duplicated m-lines leave the receiver presenting the first,
+      // frozen track). A rejected replacement NEVER falls back to addTrack —
+      // that recreates the duplicate-m-line bug. Returns true only when a
+      // sender was actually added, so callers queue legacy renegotiation for
+      // additions, never for swaps. Fully synchronous: no await boundaries at
+      // any call site (initial attach before SDP stays atomic).
       function attachStreamToPc(pc, stream) {
-        const existingTracks = new Set(pc.getSenders().map((s) => s.track).filter(Boolean));
-        stream.getTracks().forEach((track) => {
-          if (!existingTracks.has(track)) {
-            if (track.kind === 'video') applyTrackContentHint(track);
+        let added = false;
+        const replacements = [];
+        const claimed = new Set();
+        const senders = pc.getSenders();
+
+        for (const track of stream.getTracks()) {
+          if (senders.some((sender) => sender.track === track)) continue; // identical: ignore
+          if (track.kind === 'video') applyTrackContentHint(track);
+
+          const sender = senders.find((candidate) =>
+            candidate.track &&
+            candidate.track.kind === track.kind &&
+            !claimed.has(candidate)
+          );
+
+          if (!sender) {
             pc.addTrack(track, stream);
+            added = true;
+          } else {
+            claimed.add(sender);
+            try {
+              replacements.push(sender.replaceTrack(track));
+            } catch (err) {
+              console.warn('Failed to replace peer track:', err);
+            }
           }
-        });
+        }
+
         applyCodecPreference(pc);
-        applyLiveSenderBitrate(pc);
+        if (replacements.length) {
+          Promise.allSettled(replacements).then(() => applyLiveSenderBitrate(pc));
+        } else {
+          applyLiveSenderBitrate(pc);
+        }
+        return added;
       }
 
       // Legacy (tracker) renegotiation: one serialized op chain per session
@@ -2742,8 +2777,9 @@
           // any method) already replaced tracks — adding tracks here would
           // create extra m-lines, so only legacy tracker SDP renegotiates.
           if (state.localStream && state.mode === 'push' && !session.negotiated) {
-            attachStreamToPc(session.pc, state.localStream);
-            queueLegacyRenegotiation(session);
+            if (attachStreamToPc(session.pc, state.localStream) || session.renegotiationPending) {
+              queueLegacyRenegotiation(session);
+            }
           }
           // Deterministic initiator spins up dedicated filePc (isolated from media congestion control)
           if (state.peerId > session.remotePeerId && !session.filePc) {
@@ -3980,8 +4016,7 @@
           state.peers.forEach((session) => {
             if (session.negotiated) {
               replaceTracksOnNegotiatedPc(session.pc, stream);
-            } else {
-              attachStreamToPc(session.pc, stream);
+            } else if (attachStreamToPc(session.pc, stream)) {
               queueLegacyRenegotiation(session);
             }
           });
