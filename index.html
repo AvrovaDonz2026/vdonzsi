@@ -2601,6 +2601,7 @@
         session.fileChannels.forEach((dc) => { try { dc.close(); } catch (_) {} });
         session.fileChannels.clear();
         try { session.filePc && session.filePc.close(); } catch (_) {}
+        failIncomingFiles(session); // Unfinished receives die with the session; finalized rows keep their blob/download.
         try { session.pc && session.pc.close(); } catch (_) {}
         removeVideoTile('peer_' + remotePeerId);
         updatePeerCount();
@@ -2786,6 +2787,10 @@
             initFilePeerConnection(session, true);
           }
         };
+        dc.onclose = () => {
+          if (!isCurrentPeerSession(session)) return;
+          failIncomingFiles(session);
+        };
         dc.onmessage = async (ev) => {
           if (!isCurrentPeerSession(session)) return;
           let msg;
@@ -2854,6 +2859,9 @@
             if (tObj && !tObj.done && tObj.totalChunks === 0) {
               finalizeIncomingFile(session, tObj);
             }
+          } else if (msg.type === 'file-abort') {
+            const tObj = session.incomingFiles.get(msg.seq);
+            if (tObj && failIncomingFile(session, tObj)) renderTransfers();
           }
         };
       }
@@ -3081,7 +3089,7 @@
           const payload = ev.data.slice(FILE_HEADER_SIZE);
 
           const tObj = session.incomingFiles.get(seq);
-          if (!tObj || tObj.done) return;
+          if (!tObj || tObj.done || tObj.failed) return;
 
           if (!tObj.chunks[chunkIdx]) {
             tObj.chunks[chunkIdx] = payload;
@@ -3096,7 +3104,7 @@
       }
 
       function finalizeIncomingFile(session, tObj) {
-        if (tObj.done) return;
+        if (tObj.done || tObj.failed) return;
         const blob = new Blob(tObj.chunks, { type: tObj.mime });
         tObj.chunks = [];
         tObj.done = true;
@@ -3106,6 +3114,26 @@
         renderTransfers();
         triggerDownload(tObj.blobUrl, tObj.name);
         showToast(t('file.saved.toast', { name: tObj.name }), 'ok');
+      }
+
+      // Abort one unfinished receive: free its buffered chunks, drop it from
+      // the pending map (late chunks then find nothing), mark the row failed.
+      // Finalized rows are already out of the map and keep their blob.
+      function failIncomingFile(session, tObj) {
+        if (!tObj || tObj.done || tObj.failed) return false;
+        tObj.failed = true;
+        tObj.chunks = [];
+        session.incomingFiles.delete(tObj.seq);
+        return true;
+      }
+
+      function failIncomingFiles(session) {
+        if (!session || !session.incomingFiles || session.incomingFiles.size === 0) return;
+        let changed = false;
+        Array.from(session.incomingFiles.values()).forEach((tObj) => {
+          if (failIncomingFile(session, tObj)) changed = true;
+        });
+        if (changed) renderTransfers();
       }
 
       function triggerDownload(url, filename) {
@@ -3194,6 +3222,9 @@
       async function sendSingleFileParallel(tObj) {
         const ready = getReadyFileSessions();
         if (!ready.length) {
+          tObj.failed = true;
+          tObj.file = null;
+          renderTransfers();
           showToast(t('file.send.aborted', { name: tObj.name }), 'err');
           return;
         }
@@ -3208,22 +3239,51 @@
           mime: tObj.mime,
           totalChunks: tObj.totalChunks
         });
-        ready.forEach(({ session }) => {
-          if (session.dcCtrl && session.dcCtrl.readyState === 'open') {
-            session.dcCtrl.send(metaMsg);
+        const abortMsg = JSON.stringify({ type: 'file-abort', seq: tObj.seq, id: tObj.id });
+
+        // Per-recipient state rides on the ready records (no per-chunk state):
+        // `failed` latches the first time a lane stops or throws for that
+        // recipient; the abort goes out once, on ctrl, while ctrl can carry it.
+        ready.forEach((r) => { r.failed = false; });
+        let activeRecipients = ready.length;
+        const failRecipient = (r) => {
+          if (r.failed) return;
+          r.failed = true;
+          activeRecipients--;
+          const ctrl = r.session.dcCtrl;
+          if (ctrl && ctrl.readyState === 'open') {
+            try { ctrl.send(abortMsg); } catch (_) {}
           }
+        };
+
+        ready.forEach((r) => {
+          const ctrl = r.session.dcCtrl;
+          if (!ctrl || ctrl.readyState !== 'open') { failRecipient(r); return; }
+          try { ctrl.send(metaMsg); } catch (_) { failRecipient(r); }
         });
 
         const file = tObj.file;
         const laneCount = Math.min(...ready.map((r) => r.lanes.length));
+        const usedLanes = Math.min(laneCount, tObj.totalChunks);
         let nextChunk = 0;
 
         const worker = async (laneIdx) => {
-          while (nextChunk < tObj.totalChunks) {
+          while (nextChunk < tObj.totalChunks && activeRecipients > 0) {
             const idx = nextChunk++;
             const start = idx * FILE_CHUNK_SIZE;
             const end = Math.min(start + FILE_CHUNK_SIZE, file.size);
-            const buf = await file.slice(start, end).arrayBuffer();
+            let buf;
+            try {
+              buf = await file.slice(start, end).arrayBuffer();
+            } catch (_) {
+              ready.forEach((r) => failRecipient(r));
+              break;
+            }
+            if (buf.byteLength !== end - start) {
+              ready.forEach((r) => failRecipient(r));
+              break;
+            }
+            if (activeRecipients === 0) break;
 
             const packet = new Uint8Array(FILE_HEADER_SIZE + buf.byteLength);
             const dv = new DataView(packet.buffer);
@@ -3231,19 +3291,28 @@
             dv.setUint32(4, idx, true);
             packet.set(new Uint8Array(buf), FILE_HEADER_SIZE);
 
-            for (const { lanes } of ready) {
-              const dc = lanes[laneIdx];
-              if (!dc || dc.readyState !== 'open') continue;
+            let delivered = false;
+            for (const r of ready) {
+              if (r.failed) continue;
+              const dc = r.lanes[laneIdx];
+              if (!dc || dc.readyState !== 'open') { failRecipient(r); continue; }
               if (dc.bufferedAmount > FILE_HIGH_WATERMARK) {
                 await waitForBufferDrain(dc);
               }
-              if (dc.readyState === 'open') {
+              if (r.failed) continue;
+              if (!dc || dc.readyState !== 'open') { failRecipient(r); continue; }
+              try {
                 dc.send(packet.buffer);
+                delivered = true;
+              } catch (_) {
+                failRecipient(r);
               }
             }
 
-            tObj.sent += buf.byteLength;
-            renderTransferProgress(tObj);
+            if (delivered) {
+              tObj.sent += buf.byteLength;
+              renderTransferProgress(tObj);
+            }
           }
         };
 
@@ -3251,15 +3320,32 @@
         for (let i = 0; i < laneCount; i++) workers.push(worker(i));
         await Promise.all(workers);
 
-        const doneMsg = JSON.stringify({ type: 'file-done', seq: tObj.seq, id: tObj.id });
-        ready.forEach(({ session }) => {
-          if (session.dcCtrl && session.dcCtrl.readyState === 'open') {
-            session.dcCtrl.send(doneMsg);
+        // A lane that closed after its worker claimed the last chunk never hit
+        // a send check; exclude recipients whose actually-used lanes are no
+        // longer open (zero-byte sends use none).
+        for (const r of ready) {
+          if (r.failed) continue;
+          for (let i = 0; i < usedLanes; i++) {
+            const dc = r.lanes[i];
+            if (!dc || dc.readyState !== 'open') { failRecipient(r); break; }
           }
+        }
+        const doneMsg = JSON.stringify({ type: 'file-done', seq: tObj.seq, id: tObj.id });
+        ready.forEach((r) => {
+          if (r.failed) return;
+          const ctrl = r.session.dcCtrl;
+          if (!ctrl || ctrl.readyState !== 'open') { failRecipient(r); return; }
+          try { ctrl.send(doneMsg); } catch (_) { failRecipient(r); }
         });
 
-        tObj.done = true;
         tObj.file = null;
+        if (ready.some((r) => r.failed)) {
+          tObj.failed = true;
+          renderTransfers();
+          showToast(t('file.send.aborted', { name: tObj.name }), 'err');
+          return;
+        }
+        tObj.done = true;
         renderTransfers();
         showToast(t('file.send.done', { n: laneCount, name: tObj.name }), 'ok');
       }
@@ -3286,7 +3372,7 @@
             <div class="progress-bar"><div class="progress-fill" data-bar="${item.id}" style="width:${pct}%"></div></div>
             <div class="transfer-meta">
               <span data-bytes="${item.id}">${formatBytes(doneBytes)} / ${formatBytes(item.size)}</span>
-              <span data-speed="${item.id}">${item.done ? t('file.tx.done') : speed}</span>
+              <span data-speed="${item.id}">${item.failed ? t('file.tx.failed') : item.done ? t('file.tx.done') : speed}</span>
             </div>
           `;
           els.transferList.appendChild(div);
@@ -3306,7 +3392,7 @@
         if (bar) bar.style.width = pct + '%';
         if (pctEl) pctEl.textContent = pct + '%';
         if (bytesEl) bytesEl.textContent = `${formatBytes(doneBytes)} / ${formatBytes(tObj.size)}`;
-        if (speedEl) speedEl.textContent = speed;
+        if (speedEl) speedEl.textContent = tObj.failed ? t('file.tx.failed') : speed;
       }
 
       function escapeHtml(str) {
