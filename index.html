@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#EDEAE0">
   <title>v.donz.si — 纯静态超高清 WebRTC 多人视频与并发文件传输</title>
+  <script src="i18n.js"></script>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23110F0C'/%3E%3Cg fill='none' stroke='%239C3A24' stroke-width='2'%3E%3Ccircle cx='32' cy='32' r='21' opacity='.35'/%3E%3Ccircle cx='32' cy='32' r='13' opacity='.65'/%3E%3Ccircle cx='32' cy='32' r='5' opacity='.9'/%3E%3C/g%3E%3Ccircle cx='32' cy='32' r='2.5' fill='%23D2764F'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -159,17 +160,6 @@
       line-height: 1;
     }
 
-    .brand-tag {
-      font-family: var(--font-mono);
-      font-size: 10px;
-      font-weight: 500;
-      letter-spacing: 0.16em;
-      text-transform: uppercase;
-      padding: 3px 7px;
-      border: 1px solid var(--rule-2);
-      color: var(--muted);
-      background: var(--panel-2);
-    }
 
     .topbar-right {
       display: flex;
@@ -307,14 +297,6 @@
       border-bottom: 1px solid var(--rule);
     }
 
-    .hero-kicker {
-      font-family: var(--font-mono);
-      font-size: 11px;
-      letter-spacing: 0.2em;
-      text-transform: uppercase;
-      color: var(--rubric);
-      margin-bottom: 10px;
-    }
 
     .hero h1 {
       font-family: var(--font-serif);
@@ -406,23 +388,7 @@
       background: var(--panel-3);
     }
 
-    .mode-icon {
-      font-family: var(--font-mono);
-      font-size: 11px;
-      letter-spacing: 0.18em;
-      text-transform: uppercase;
-      color: var(--rubric);
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
 
-    .mode-icon::after {
-      content: "";
-      flex: 1;
-      height: 1px;
-      background: var(--rule);
-    }
 
     .mode-card h3 {
       font-family: var(--font-serif);
@@ -1061,7 +1027,7 @@
 <body data-mode="day">
   <!-- Top Bar -->
   <header class="topbar" id="topbar">
-    <div class="brand" id="brandHomeBtn" title="返回首页">
+    <div class="brand" id="brandHomeBtn" data-i18n-title="brand.title">
       <svg class="brand-sigil" viewBox="0 0 64 64" aria-hidden="true">
         <rect width="64" height="64" fill="#110F0C"/>
         <g fill="none" stroke="#9C3A24" stroke-width="2.2">
@@ -1072,65 +1038,64 @@
         <circle cx="32" cy="32" r="2.6" fill="#D2764F"/>
       </svg>
       <span class="brand-name">v.donz.si</span>
-      <span class="brand-tag">STATIC · NO-TURN</span>
     </div>
     <div class="topbar-right">
       <span class="pill" id="globalStatusPill">
         <span class="dot"></span>
         <span id="globalStatusText">就绪</span>
       </span>
-      <button class="btn btn-sm" id="signalConfigBtn" title="信令节点配置">信令节点</button>
-      <button class="btn btn-sm" id="themeToggleBtn" title="切换昼/夜纸面模式">夜</button>
-      <button class="btn btn-sm hidden" id="leaveRoomBtn">退出房间</button>
+      <button class="btn btn-sm" id="signalConfigBtn" data-i18n-title="signal.config.title_attr" data-i18n="signal.config.btn">信令节点</button>
+      <button class="btn btn-sm" id="themeToggleBtn" data-i18n-title="theme.toggle.title" data-i18n="theme.night">夜</button>
+      <select class="select" id="languageSelect" data-i18n-title="lang.label" data-i18n-aria-label="lang.aria" aria-label="选择语言" style="width: auto;">
+        <option value="zh-CN" selected>简体中文</option>
+        <option value="en">English</option>
+      </select>
+      <button class="btn btn-sm hidden" id="leaveRoomBtn" data-i18n="leave.room">退出房间</button>
     </div>
   </header>
 
   <!-- Landing View -->
   <main class="landing-wrap" id="landingView">
     <div class="hero">
-      <div class="hero-kicker">ANTIPHON EDITION · ZERO-BACKEND WEBRTC STUDIO</div>
-      <h1>纯静态超高清多人视频与并发文件快传</h1>
-      <p>零后端、零中继服务器。借用公共 WebTorrent WebSocket Tracker 与 MQTT / Nostr 公共节点并行信令握手，建立端到端全互联超高清视频房与独立 4 路并发二进制文件传输通道。</p>
+      <h1 data-i18n="hero.h1">视频房和文件直传</h1>
+      <p data-i18n="hero.p">无后端、无中继；房间密钥保存在链接里，打开即用。</p>
     </div>
 
     <div class="room-box">
       <div class="room-box-label">
-        <span>10 词助记密钥（约 80-bit 熵 · 存 URL Hash · 空格或连字符均可）</span>
-        <button class="btn btn-sm" id="regenRoomBtn">重新生成 10 词助记密钥</button>
+        <span data-i18n="room.label">房间密钥</span>
+        <button class="btn btn-sm" id="regenRoomBtn" data-i18n="room.regen">重新生成密钥</button>
       </div>
       <div class="room-input-row">
-        <input type="text" class="input" id="roomInput" placeholder="输入或生成 10 个随机单词助记密钥（如 amber-cedar-linen-...）" spellcheck="false" autocomplete="off">
-        <select class="select" id="signalSelect" style="max-width: 230px;" title="选择信令方式">
-          <option value="auto" selected>信令：自动并行（Tracker + MQTT + Nostr）</option>
-          <option value="tracker">信令：多 Tracker</option>
-          <option value="mqtt">信令：MQTT over WSS</option>
-          <option value="nostr">信令：Nostr 中继</option>
-          <option value="manual">信令：手动码（离线 QR）</option>
+        <input type="text" class="input" id="roomInput" data-i18n-placeholder="room.input.placeholder" placeholder="输入或生成 10 个随机单词助记密钥（如 amber-cedar-linen-...）" spellcheck="false" autocomplete="off">
+        <select class="select" id="signalSelect" style="max-width: 230px;" data-i18n-title="signal.select.title" title="选择信令方式">
+          <option value="auto" selected data-i18n="signal.auto">信令：自动并行（Tracker + MQTT + Nostr）</option>
+          <option value="tracker" data-i18n="signal.tracker">信令：多 Tracker</option>
+          <option value="mqtt" data-i18n="signal.mqtt">信令：MQTT over WSS</option>
+          <option value="nostr" data-i18n="signal.nostr">信令：Nostr 中继</option>
+          <option value="manual" data-i18n="signal.manual">信令：手动码（离线 QR）</option>
         </select>
-        <button class="btn btn-sm" id="copyRoomBtn">复制密钥</button>
+        <button class="btn btn-sm" id="copyRoomBtn" data-i18n="room.copy">复制密钥</button>
       </div>
     </div>
 
     <div class="mode-grid">
       <div class="mode-card">
-        <div class="mode-icon">01 · MESH STUDIO</div>
-        <h3>多人视频房 / 推流 (Room)</h3>
-        <p>支持多人全互联（Mesh）超清视频同屏，采集摄像头或 4K/60fps 屏幕，最高 50 Mbps 码率与 510 kbps 立体声，同时多路并发传文件。</p>
-        <button class="btn btn-primary" id="startPushBtn">进入多人视频 / 推流端</button>
+        <h3 data-i18n="card1.h3">多人视频房 / 推流 (Room)</h3>
+        <p data-i18n="card1.p">多人同屏视频，摄像头或屏幕采集，可同时传文件。</p>
+        <button class="btn btn-primary" id="startPushBtn" data-i18n="card1.btn">进入视频房</button>
       </div>
 
       <div class="mode-card">
-        <div class="mode-icon">02 · OBS RECEIVER</div>
-        <h3>拉流观看 / OBS 接入 (View)</h3>
-        <p>接收远端超高清画面并查看实时码率、延迟与 ICE 通道诊断；一键复制纯净链接直接贴入 OBS 浏览器源。</p>
-        <button class="btn btn-blue" id="startViewBtn">进入拉流观看端</button>
+        <h3 data-i18n="card2.h3">拉流观看 / OBS 接入 (View)</h3>
+        <p data-i18n="card2.p">接收远端画面，可复制纯净链接贴入 OBS。</p>
+        <button class="btn btn-blue" id="startViewBtn" data-i18n="card2.btn">进入观看端</button>
       </div>
 
       <div class="mode-card">
-        <div class="mode-icon">03 · PARALLEL DROP</div>
-        <h3>纯 P2P 文件快传 (File Drop)</h3>
-        <p>无需摄像头与麦克风权限，直接建立独立二进制 DataChannel，支持 64KB 分片背压流控与多文件高速直传。</p>
-        <button class="btn" id="startFileBtn">进入纯文件快传</button>
+        <h3 data-i18n="card3.h3">纯 P2P 文件快传 (File Drop)</h3>
+        <p data-i18n="card3.p">无需摄像头，独立数据通道，多文件并发直传。</p>
+        <button class="btn" id="startFileBtn" data-i18n="card3.btn">进入文件快传</button>
       </div>
     </div>
 
@@ -1145,27 +1110,27 @@
 
         <div class="stage-placeholder" id="stagePlaceholder">
           <div style="font-size: 28px; opacity: 0.7;" id="placeholderIcon">◉</div>
-          <div style="font-size: 15px; font-weight: 600; color: var(--text-primary);" id="placeholderTitle">等待媒体源或远端流…</div>
-          <div style="font-size: 12px; max-width: 380px;" id="placeholderSub">选择摄像头/屏幕共享开始推流，或等待远端通过同一房间密钥接入。</div>
+          <div style="font-size: 15px; font-weight: 600; color: var(--text-primary);" id="placeholderTitle" data-i18n="ph.default.title">等待媒体源或远端流…</div>
+          <div style="font-size: 12px; max-width: 380px;" id="placeholderSub" data-i18n="ph.default.sub">开启摄像头 / 屏幕共享，或等待远端接入。</div>
         </div>
 
         <div class="stage-hud">
           <div class="hud-chip" id="hudRoleChip">MODE</div>
           <div style="display: flex; gap: 6px; flex-wrap: wrap;">
             <div class="hud-chip" id="hudStreamChip">-- × -- @ -- fps · -- Mbps</div>
-            <button class="hud-chip hidden" id="exitCleanBtn" style="cursor: pointer;">退出纯净模式</button>
+            <button class="hud-chip hidden" id="exitCleanBtn" style="cursor: pointer;" data-i18n="exit.clean">退出纯净模式</button>
           </div>
         </div>
 
         <!-- Explicit P2P Failure Overlay -->
         <div class="p2p-error-overlay hidden" id="p2pErrorOverlay">
           <div class="p2p-error-box">
-            <h3>P2P 直连失败（NAT 打洞超时）</h3>
-            <p>信令已成功发现对方，但双方网络未能建立直接 UDP/ICE 通道（可能处于严格对称型 NAT 或企业防火墙后）。本工具为纯静态零中继架构，不使用 TURN 服务器。</p>
+            <h3 data-i18n="p2p.err.title">P2P 直连失败（NAT 打洞超时）</h3>
+            <p data-i18n="p2p.err.body">双方都在严格的 NAT / 防火墙后，未建立直连通道；本站为纯 P2P，不使用 TURN 中继。</p>
             <div class="diag-code" id="p2pErrorDiag">ICE State: failed</div>
             <div class="controls-row" style="justify-content: center;">
-              <button class="btn btn-primary btn-sm" id="retryP2pBtn">重新尝试打洞</button>
-              <button class="btn btn-sm" id="dismissErrorBtn">关闭提示</button>
+              <button class="btn btn-primary btn-sm" id="retryP2pBtn" data-i18n="p2p.retry">重新尝试打洞</button>
+              <button class="btn btn-sm" id="dismissErrorBtn" data-i18n="p2p.dismiss">关闭提示</button>
             </div>
           </div>
         </div>
@@ -1174,66 +1139,66 @@
       <!-- Media Controls Card -->
       <div class="card" id="controlsCard">
         <div class="card-title">
-          <span id="controlsCardTitle">媒体采集与高码率参数</span>
+          <span id="controlsCardTitle" data-i18n="controls.push">采集与参数</span>
           <span style="font-family: var(--mono); font-weight: 500; color: var(--text-muted);" id="peerCountLabel">已连接节点: 0</span>
         </div>
 
         <!-- Push Controls -->
         <div id="pushControlsWrap">
           <div class="controls-row">
-            <button class="btn btn-primary" id="btnStartCam">开启摄像头</button>
-            <button class="btn btn-blue" id="btnStartScreen">共享屏幕 / 窗口</button>
-            <button class="btn" id="btnToggleMute" disabled>静音麦克风</button>
-            <button class="btn" id="btnToggleCam" disabled>暂停画面</button>
-            <button class="btn btn-danger" id="btnStopMedia" disabled>停止采集</button>
+            <button class="btn btn-primary" id="btnStartCam" data-i18n="btn.cam">开启摄像头</button>
+            <button class="btn btn-blue" id="btnStartScreen" data-i18n="btn.screen">共享屏幕</button>
+            <button class="btn" id="btnToggleMute" disabled data-i18n="btn.mute">静音麦克风</button>
+            <button class="btn" id="btnToggleCam" disabled data-i18n="btn.cam.pause">暂停画面</button>
+            <button class="btn btn-danger" id="btnStopMedia" disabled data-i18n="btn.stop">停止采集</button>
           </div>
 
           <div class="settings-grid">
             <div class="field">
-              <label for="selResolution">采集分辨率</label>
+              <label for="selResolution" data-i18n="field.resolution">分辨率</label>
               <select class="select" id="selResolution">
-                <option value="3840x2160">4K UHD (3840×2160)</option>
-                <option value="2560x1440">2K QHD (2560×1440)</option>
-                <option value="1920x1080" selected>1080p FHD (1920×1080)</option>
-                <option value="1280x720">720p HD (1280×720)</option>
+                <option value="3840x2160" data-i18n="opt.res.3840">4K UHD (3840×2160)</option>
+                <option value="2560x1440" data-i18n="opt.res.2560">2K QHD (2560×1440)</option>
+                <option value="1920x1080" selected data-i18n="opt.res.1920">1080p FHD (1920×1080)</option>
+                <option value="1280x720" data-i18n="opt.res.1280">720p HD (1280×720)</option>
               </select>
             </div>
 
             <div class="field">
-              <label for="selFps">目标帧率</label>
+              <label for="selFps" data-i18n="field.fps">帧率</label>
               <select class="select" id="selFps">
-                <option value="60" selected>60 FPS（丝滑）</option>
-                <option value="30">30 FPS（稳健）</option>
-                <option value="120">120 FPS（高刷实验）</option>
+                <option value="60" selected data-i18n="opt.fps.60">60</option>
+                <option value="30" data-i18n="opt.fps.30">30</option>
+                <option value="120" data-i18n="opt.fps.120">120</option>
               </select>
             </div>
 
             <div class="field">
-              <label for="selBitrate">目标视频码率（支持实时热调整）</label>
+              <label for="selBitrate" data-i18n="field.bitrate">码率上限</label>
               <select class="select" id="selBitrate">
-                <option value="4000">4 Mbps（标准）</option>
-                <option value="10000">10 Mbps（高画质）</option>
-                <option value="20000" selected>20 Mbps（超清推流）</option>
-                <option value="35000">35 Mbps（极高码率）</option>
-                <option value="50000">50 Mbps（局域网/光纤极限）</option>
+                <option value="4000" data-i18n="opt.br.4">4 Mbps</option>
+                <option value="10000" data-i18n="opt.br.10">10 Mbps</option>
+                <option value="20000" selected data-i18n="opt.br.20">20 Mbps</option>
+                <option value="35000" data-i18n="opt.br.35">35 Mbps</option>
+                <option value="50000" data-i18n="opt.br.50">50 Mbps</option>
               </select>
             </div>
 
             <div class="field">
-              <label for="selCodec">视频编码偏好</label>
+              <label for="selCodec" data-i18n="field.codec">编码（下次协商）</label>
               <select class="select" id="selCodec">
-                <option value="AUTO" selected>自动协商</option>
-                <option value="AV1">AV1（高压缩率）</option>
-                <option value="VP9">VP9（4K/屏幕清晰）</option>
-                <option value="H264">H.264（硬解兼容性佳）</option>
+                <option value="AUTO" selected data-i18n="opt.codec.auto">自动</option>
+                <option value="AV1" data-i18n="opt.codec.av1">AV1</option>
+                <option value="VP9" data-i18n="opt.codec.vp9">VP9</option>
+                <option value="H264" data-i18n="opt.codec.h264">H.264</option>
               </select>
             </div>
 
             <div class="field">
-              <label for="selHint">画面优化模式 (contentHint)</label>
+              <label for="selHint" data-i18n="field.hint">画面优化</label>
               <select class="select" id="selHint">
-                <option value="motion" selected>motion（流畅优先 / 摄像头）</option>
-                <option value="detail">detail（锐度优先 / 文字屏幕）</option>
+                <option value="motion" selected data-i18n="opt.hint.motion">motion（流畅）</option>
+                <option value="detail" data-i18n="opt.hint.detail">detail（锐利）</option>
               </select>
             </div>
           </div>
@@ -1241,20 +1206,21 @@
           <div class="toggle-row">
             <label class="checkbox-label">
               <input type="checkbox" id="chkProAudio" checked>
-              Pro 音频模式（关闭降噪/回声消除/AGC + 510 kbps 立体声 Opus）
+              <span data-i18n="chk.proaudio">专业音频（无降噪 / 回声消除，510 kbps 立体声）</span>
             </label>
-            <span style="font-family: var(--mono); font-size: 11px; color: var(--text-muted);">SDP b=AS + RTCRtpSender 双重解锁</span>
+            <span style="font-family: var(--mono); font-size: 11px; color: var(--text-muted);" data-i18n="sdp.unlock">SDP b=AS + RTCRtpSender 双重解锁</span>
           </div>
+          <div style="font-family: var(--mono); font-size: 11px; color: var(--text-muted); margin-top: 8px; min-height: 15px;" id="captureStatus"></div>
         </div>
 
         <!-- View Controls -->
         <div id="viewControlsWrap" class="hidden">
           <div class="controls-row">
-            <button class="btn btn-primary" id="btnUnmuteView">取消静音 / 恢复播放</button>
-            <button class="btn" id="btnFullscreen">全屏播放</button>
-            <button class="btn" id="btnPip">画中画 (PiP)</button>
-            <button class="btn" id="btnEnterClean">预览 OBS 纯净模式</button>
-            <button class="btn" id="btnReconnectView">强制重连</button>
+            <button class="btn btn-primary" id="btnUnmuteView" data-i18n="btn.view.unmute">取消静音 / 恢复播放</button>
+            <button class="btn" id="btnFullscreen" data-i18n="btn.view.fullscreen">全屏播放</button>
+            <button class="btn" id="btnPip" data-i18n="btn.view.pip">画中画 (PiP)</button>
+            <button class="btn" id="btnEnterClean" data-i18n="btn.view.clean">预览 OBS 纯净模式</button>
+            <button class="btn" id="btnReconnectView" data-i18n="btn.view.reconnect">强制重连</button>
           </div>
         </div>
       </div>
@@ -1265,87 +1231,93 @@
       <!-- Share Links -->
       <div class="card">
         <div class="card-title">
-          <span>分享与 OBS 接入链接</span>
+          <span data-i18n="share.title">分享链接</span>
         </div>
-        <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 4px;">OBS 浏览器源纯净链接（无界面全屏）</div>
+        <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 4px;" data-i18n="share.obs">OBS 纯净链接</div>
         <div class="link-row">
           <input type="text" id="obsUrlInput" readonly>
-          <button class="btn btn-sm btn-primary" id="copyObsUrlBtn">复制</button>
+          <button class="btn btn-sm btn-primary" id="copyObsUrlBtn" data-i18n="share.copy">复制</button>
         </div>
 
-        <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 4px; margin-top: 8px;">普通观看 / 文件互传链接</div>
+        <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 4px; margin-top: 8px;" data-i18n="share.view">观看 / 文件链接</div>
         <div class="link-row">
           <input type="text" id="viewUrlInput" readonly>
-          <button class="btn btn-sm" id="copyViewUrlBtn">复制</button>
+          <button class="btn btn-sm" id="copyViewUrlBtn" data-i18n="share.copy">复制</button>
         </div>
       </div>
 
       <!-- Manual Signaling Panel (only in signal=manual rooms) -->
       <div class="card hidden" id="manualPanel">
         <div class="card-title">
-          <span>手动信令码</span>
-          <button class="btn btn-sm" id="manualResetBtn">重置</button>
+          <span data-i18n="manual.title">手动信令码</span>
+          <button class="btn btn-sm" id="manualResetBtn" data-i18n="manual.reset">重置</button>
         </div>
-        <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 10px;">
-          ① 点「生成邀请码」，把文本（或二维码）发给对方；② 对方点「应用邀请码」，应答码会自动生成，回传给你；③ 你点「应用应答码」完成直连。全程不连任何信令服务器（ICE 仍可能查询 STUN 探测公网地址）。
-        </div>
+        <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 10px;" data-i18n="manual.intro"></div>
 
-        <div style="font-size: 12px; font-weight: 600; margin-bottom: 4px;">邀请码（Offer → 对方）</div>
-        <textarea class="textarea" id="manualOfferCode" style="min-height: 84px; font-size: 11px;" spellcheck="false" placeholder="尚未生成"></textarea>
+        <div style="font-size: 12px; font-weight: 600; margin-bottom: 4px;" data-i18n="manual.offer.heading">邀请码（Offer → 对方）</div>
+        <textarea class="textarea" id="manualOfferCode" style="min-height: 84px; font-size: 11px;" spellcheck="false" data-i18n-placeholder="manual.offer.placeholder" placeholder="尚未生成"></textarea>
         <div style="font-size: 11px; color: var(--text-muted); margin-top: 3px;" id="manualOfferHint"></div>
-        <img id="manualOfferQr" class="hidden" alt="邀请码二维码" style="width: 100%; max-width: 320px; height: auto; margin-top: 6px; image-rendering: pixelated;">
+        <img id="manualOfferQr" class="hidden" data-i18n-alt="manual.offer.qr.alt" alt="邀请码二维码" style="width: 100%; max-width: 320px; height: auto; margin-top: 6px; image-rendering: pixelated;">
         <div class="controls-row" style="margin-top: 6px;">
-          <button class="btn btn-sm btn-primary" id="manualGenOfferBtn">生成邀请码</button>
-          <button class="btn btn-sm" id="manualCopyOfferBtn">复制邀请码</button>
-          <button class="btn btn-sm btn-blue" id="manualApplyOfferBtn">应用邀请码</button>
+          <button class="btn btn-sm btn-primary" id="manualGenOfferBtn" data-i18n="manual.gen">生成邀请码</button>
+          <button class="btn btn-sm" id="manualCopyOfferBtn" data-i18n="manual.gen.copy">复制邀请码</button>
+          <button class="btn btn-sm btn-blue" id="manualApplyOfferBtn" data-i18n="manual.gen.apply">应用邀请码</button>
         </div>
 
-        <div style="font-size: 12px; font-weight: 600; margin: 12px 0 4px;">应答码（Answer → 回传）</div>
-        <textarea class="textarea" id="manualAnswerCode" style="min-height: 84px; font-size: 11px;" spellcheck="false" placeholder="收到对方邀请码并应用后自动生成"></textarea>
+        <div style="font-size: 12px; font-weight: 600; margin: 12px 0 4px;" data-i18n="manual.answer.heading">应答码（Answer → 回传）</div>
+        <textarea class="textarea" id="manualAnswerCode" style="min-height: 84px; font-size: 11px;" spellcheck="false" data-i18n-placeholder="manual.answer.placeholder" placeholder="收到对方邀请码并应用后自动生成"></textarea>
         <div style="font-size: 11px; color: var(--text-muted); margin-top: 3px;" id="manualAnswerHint"></div>
-        <img id="manualAnswerQr" class="hidden" alt="应答码二维码" style="width: 100%; max-width: 320px; height: auto; margin-top: 6px; image-rendering: pixelated;">
+        <img id="manualAnswerQr" class="hidden" data-i18n-alt="manual.answer.qr.alt" alt="应答码二维码" style="width: 100%; max-width: 320px; height: auto; margin-top: 6px; image-rendering: pixelated;">
         <div class="controls-row" style="margin-top: 6px;">
-          <button class="btn btn-sm btn-blue" id="manualApplyAnswerBtn">应用应答码</button>
-          <button class="btn btn-sm" id="manualCopyAnswerBtn">复制应答码</button>
+          <button class="btn btn-sm btn-blue" id="manualApplyAnswerBtn" data-i18n="manual.answer.apply">应用应答码</button>
+          <button class="btn btn-sm" id="manualCopyAnswerBtn" data-i18n="manual.answer.copy">复制应答码</button>
         </div>
       </div>
 
       <!-- Real-time Telemetry -->
       <div class="card">
         <div class="card-title">
-          <span>WebRTC 实时遥测</span>
+          <span data-i18n="stat.title">实时遥测</span>
           <span style="font-family: var(--mono); font-size: 11px; color: var(--accent);" id="icePairType">ICE: --</span>
         </div>
         <div class="stats-grid">
           <div class="stat-tile">
-            <div class="stat-label">实时视频码率</div>
+            <div class="stat-label" data-i18n="stat.bitrate">视频码率</div>
             <div class="stat-val" id="statBitrate">0.00 Mbps</div>
           </div>
           <div class="stat-tile">
-            <div class="stat-label">分辨率 / 帧率</div>
+            <div class="stat-label" data-i18n="stat.res">分辨率 / 帧率</div>
             <div class="stat-val" id="statRes">--</div>
           </div>
           <div class="stat-tile">
-            <div class="stat-label">往返延迟 (RTT)</div>
+            <div class="stat-label" data-i18n="stat.rtt">往返延迟 (RTT)</div>
             <div class="stat-val" id="statRtt">-- ms</div>
           </div>
           <div class="stat-tile">
-            <div class="stat-label">丢包数 / 编码</div>
+            <div class="stat-label" data-i18n="stat.loss">丢包 / 编码</div>
             <div class="stat-val" id="statLoss">--</div>
           </div>
         </div>
       </div>
 
+      <!-- Receiver Monitor (push side only): self-reported device family + per-peer outbound metrics -->
+      <div class="card hidden" id="receiverMonitorCard">
+        <div class="card-title">
+          <span data-i18n="rcv.title">接收方</span>
+        </div>
+        <div class="tracker-list" id="receiverList"></div>
+      </div>
+
       <!-- P2P File Transfer -->
       <div class="card">
         <div class="card-title">
-          <span>P2P 极速文件传输</span>
-          <span style="font-family: var(--mono); font-size: 11px; color: var(--text-muted);" id="fileChannelStatus">未连接</span>
+          <span data-i18n="file.title">P2P 文件传输</span>
+          <span style="font-family: var(--mono); font-size: 11px; color: var(--text-muted);" id="fileChannelStatus" data-i18n="file.status.disconnected">未连接</span>
         </div>
 
         <div class="drop-zone" id="fileDropZone">
-          <div style="font-weight: 600; font-size: 13px;">点击选择或拖拽文件到这里</div>
-          <p>独立文件 PeerConnection · 4 路并发二进制通道 · 64KB 切片背压</p>
+          <div style="font-weight: 600; font-size: 13px;" data-i18n="file.drop.title">点击选择或拖入文件</div>
+          <p data-i18n="file.drop.sub">独立连接 · 4 路并发 · 直传对方</p>
           <input type="file" id="fileInput" multiple class="hidden">
         </div>
 
@@ -1355,7 +1327,7 @@
       <!-- Multi-Tracker Signaling Status -->
       <div class="card" id="trackerStatusCard">
         <div class="card-title">
-          <span>并行 Tracker 信令状态</span>
+          <span data-i18n="tracker.card.title">Tracker 信令状态</span>
           <span style="font-family: var(--mono); font-size: 11px; color: var(--text-muted);" id="trackerSummary">0/0</span>
         </div>
         <div class="tracker-list" id="trackerStatusList"></div>
@@ -1364,7 +1336,7 @@
       <!-- MQTT / Nostr Signaling Status -->
       <div class="card hidden" id="signalStatusCard">
         <div class="card-title">
-          <span id="signalStatusTitle">信令节点状态</span>
+          <span id="signalStatusTitle" data-i18n="signal.card.title">信令节点状态</span>
           <span style="font-family: var(--mono); font-size: 11px; color: var(--text-muted);" id="signalSummary">0/0</span>
         </div>
         <div style="font-size: 11px; color: var(--text-muted); margin: 4px 0 2px;">MQTT</div>
@@ -1381,52 +1353,55 @@
        home and any ordinary room; OBS clean hides the topbar, so no extra gate). -->
   <dialog id="signalConfigDialog" class="signal-config-dialog" aria-labelledby="signalConfigTitle">
     <div class="signal-config-head">
-      <h2 class="signal-config-title" id="signalConfigTitle">信令节点配置</h2>
-      <button class="btn btn-sm" id="signalConfigCloseBtn" type="button" title="关闭（Esc）">关闭</button>
+      <h2 class="signal-config-title" id="signalConfigTitle" data-i18n="nodes.title">信令节点配置</h2>
+      <button class="btn btn-sm" id="signalConfigCloseBtn" type="button" data-i18n-title="nodes.close.title" title="关闭（Esc）" data-i18n="nodes.close">关闭</button>
     </div>
-    <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 10px;">
-      每行一个节点地址，支持 <code>wss://</code>（公网）与 <code>ws://</code>（本地测试）。「保存」只写入本浏览器，不改当前连接；房间内用「应用已保存节点」按当前信令方式重新寻址（已建立的 P2P 会话保持连接）。
-    </div>
+    <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 10px;" data-i18n="nodes.intro"></div>
 
     <div class="signal-config-group">
-      <label class="signal-config-label" for="signalTrackerInput">Tracker（WebTorrent WSS，自动并行与多 Tracker 模式共用）</label>
+      <label class="signal-config-label" for="signalTrackerInput" data-i18n="nodes.group.tracker">Tracker（WebTorrent WSS，自动并行与多 Tracker 模式共用）</label>
       <textarea class="textarea" id="signalTrackerInput" spellcheck="false" style="min-height: 110px;" aria-describedby="signalTrackerFeedback"></textarea>
       <div class="signal-config-feedback" id="signalTrackerFeedback" role="status" aria-live="polite"></div>
       <div class="controls-row" style="margin-top: 6px; justify-content: flex-end;">
-        <button class="btn btn-sm" id="signalTrackerResetBtn" type="button">恢复默认</button>
-        <button class="btn btn-sm btn-primary" id="signalTrackerSaveBtn" type="button">保存 Tracker 列表</button>
+        <button class="btn btn-sm" id="signalTrackerResetBtn" type="button" data-i18n="nodes.restore">恢复默认</button>
+        <button class="btn btn-sm btn-primary" id="signalTrackerSaveBtn" type="button" data-i18n="nodes.save">保存</button>
       </div>
     </div>
 
     <div class="signal-config-group">
-      <label class="signal-config-label" for="signalMqttInput">MQTT over WSS（自动并行与 MQTT 模式共用）</label>
+      <label class="signal-config-label" for="signalMqttInput" data-i18n="nodes.group.mqtt">MQTT over WSS（自动并行与 MQTT 模式共用）</label>
       <textarea class="textarea" id="signalMqttInput" spellcheck="false" style="min-height: 84px;" aria-describedby="signalMqttFeedback"></textarea>
       <div class="signal-config-feedback" id="signalMqttFeedback" role="status" aria-live="polite"></div>
       <div class="controls-row" style="margin-top: 6px; justify-content: flex-end;">
-        <button class="btn btn-sm" id="signalMqttResetBtn" type="button">恢复默认</button>
-        <button class="btn btn-sm btn-primary" id="signalMqttSaveBtn" type="button">保存 MQTT 列表</button>
+        <button class="btn btn-sm" id="signalMqttResetBtn" type="button" data-i18n="nodes.restore">恢复默认</button>
+        <button class="btn btn-sm btn-primary" id="signalMqttSaveBtn" type="button" data-i18n="nodes.save">保存</button>
       </div>
     </div>
 
     <div class="signal-config-group">
-      <label class="signal-config-label" for="signalNostrInput">Nostr 中继（自动并行与 Nostr 模式共用）</label>
+      <label class="signal-config-label" for="signalNostrInput" data-i18n="nodes.group.nostr">Nostr 中继（自动并行与 Nostr 模式共用）</label>
       <textarea class="textarea" id="signalNostrInput" spellcheck="false" style="min-height: 84px;" aria-describedby="signalNostrFeedback"></textarea>
       <div class="signal-config-feedback" id="signalNostrFeedback" role="status" aria-live="polite"></div>
       <div class="controls-row" style="margin-top: 6px; justify-content: flex-end;">
-        <button class="btn btn-sm" id="signalNostrResetBtn" type="button">恢复默认</button>
-        <button class="btn btn-sm btn-primary" id="signalNostrSaveBtn" type="button">保存 Nostr 列表</button>
+        <button class="btn btn-sm" id="signalNostrResetBtn" type="button" data-i18n="nodes.restore">恢复默认</button>
+        <button class="btn btn-sm btn-primary" id="signalNostrSaveBtn" type="button" data-i18n="nodes.save">保存</button>
       </div>
     </div>
 
     <div class="signal-config-apply-row">
-      <span style="font-size: 12px; color: var(--text-muted);" id="signalApplyHint" role="status" aria-live="polite">房间内才会显示应用按钮。</span>
-      <button class="btn btn-sm btn-blue hidden" id="signalApplyBtn" type="button">应用已保存节点（重新寻址，保持已建立的 P2P）</button>
+      <span style="font-size: 12px; color: var(--text-muted);" id="signalApplyHint" role="status" aria-live="polite" data-i18n="nodes.apply.hint.home">进入房间后可在此应用已保存的节点列表。</span>
+      <button class="btn btn-sm btn-blue hidden" id="signalApplyBtn" type="button" data-i18n-title="nodes.apply.btn.title" data-i18n="nodes.apply">应用已保存节点</button>
     </div>
   </dialog>
 
   <script>
     (() => {
       'use strict';
+
+      // i18n (window.VDonzI18n from i18n.js, loaded sync in <head>).
+      const t = window.VDonzI18n.t;
+      const getLanguage = window.VDonzI18n.getLanguage;
+      const setLanguage = window.VDonzI18n.setLanguage;
 
       // ============================================================
       // 1. Constants & Config
@@ -1479,6 +1454,7 @@
       // ============================================================
       const state = {
         mode: 'home', // 'home' | 'push' | 'view' | 'file'
+        globalStatus: { key: 'status.ready', args: {}, tone: '' },
         cleanMode: false,
         roomId: '',
         infoHash: '',
@@ -1507,8 +1483,6 @@
         discoveryFired: false,
         discoveryHadProgress: false,
         offerBatchPromise: null, // Coalesces concurrent on-open offer generation
-        lastBytes: 0,
-        lastStatsTime: 0,
         transfers: new Map(), // transferId -> transferObj
         sendQueue: [],
         activeFileSends: 0,
@@ -1553,6 +1527,10 @@
         videoStage: $('videoStage'),
         videoGrid: $('videoGrid'),
         stagePlaceholder: $('stagePlaceholder'),
+        languageSelect: $('languageSelect'),
+        captureStatus: $('captureStatus'),
+        receiverMonitorCard: $('receiverMonitorCard'),
+        receiverList: $('receiverList'),
         placeholderIcon: $('placeholderIcon'),
         placeholderTitle: $('placeholderTitle'),
         placeholderSub: $('placeholderSub'),
@@ -1701,7 +1679,7 @@
         }, 2800);
       }
 
-      async function copyText(text, label = '已复制') {
+      async function copyText(text, label = t('copy.label')) {
         try {
           if (navigator.clipboard && navigator.clipboard.writeText) {
             await navigator.clipboard.writeText(text);
@@ -1719,7 +1697,7 @@
           document.execCommand('copy');
           showToast(label, 'ok');
         } catch (_) {
-          showToast('复制失败，请手动选中复制', 'err');
+          showToast(t('copy.failed'), 'err');
         }
         ta.remove();
       }
@@ -1731,22 +1709,62 @@
         return (bytes / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 2) + ' ' + units[i];
       }
 
-      function setGlobalStatus(text, tone = '') {
-        els.globalStatusText.textContent = text;
+      function renderGlobalStatus() {
+        const { key, args = {}, tone } = state.globalStatus;
+        const { nameKey, ...translatedArgs } = args;
+        if (nameKey) translatedArgs.name = t(nameKey);
+        els.globalStatusText.textContent = t(key, translatedArgs);
         els.globalStatusPill.className = 'pill' + (tone ? ' ' + tone : '');
       }
+
+      function setGlobalStatus(key, tone = '', args = {}) {
+        state.globalStatus = { key, args, tone };
+        renderGlobalStatus();
+      }
+
+      renderGlobalStatus();
+
+      // Re-label state-dependent controls after a locale switch; the payload
+      // values (URLs, key, codes) are locale-independent and stay untouched.
+
+      function renderI18nStatefulUI() {
+        if (state.isMuted) els.btnToggleMute.textContent = t('btn.unmute');
+        else if (state.localStream) els.btnToggleMute.textContent = t('btn.mute');
+        if (state.isCamOff) els.btnToggleCam.textContent = t('btn.cam.resume');
+        else if (state.localStream) els.btnToggleCam.textContent = t('btn.cam.pause');
+        updatePeerCount();
+        updateFileChannelBadge();
+        renderReceiverMonitors();
+        renderTrackerList();
+        renderSignalList('mqtt');
+        renderSignalList('nostr');
+        renderTransfers();
+        renderCaptureReadout();
+        renderModeTexts(state.mode);
+        if (state.mode !== 'home') syncPanelApplyRow();
+        setMediaButtonStates();
+      }
+
+      document.addEventListener('vdonzsi:langchange', renderGlobalStatus);
 
       // ============================================================
       // 5. High-Bitrate SDP Munging & Codec Preferences
       // ============================================================
-      function mungeSdpForHighBitrate(sdp, bitrateKbps, proAudio) {
+      // UI bitrate select = a live SENDER CAP over negotiated video encodings.
+      // Negotiation always carries the highest selectable ceiling so a later
+      // UI raise never needs renegotiation; Opus/pro-audio path untouched.
+      const SDP_VIDEO_CEILING_KBPS = 50000;
+      const captureSync = { seq: 0 };
+      function mungeSdpForHighBitrate(sdp, _unusedBitrateKbps, proAudio) {
+        // Legacy param kept for call shape compatibility; SDP ceilings are
+        // constant and the per-UI cap lives solely in RTCRtpSender.setParameters.
         if (!sdp) return sdp;
         const lines = sdp.split('\r\n');
         const out = [];
         let inVideo = false;
         let inAudio = false;
-        const bps = bitrateKbps * 1000;
-        const startKbps = Math.max(2000, Math.floor(bitrateKbps * 0.6));
+        const bps = SDP_VIDEO_CEILING_KBPS * 1000;
+        const startKbps = Math.max(2000, Math.floor(SDP_VIDEO_CEILING_KBPS * 0.6));
 
         for (let i = 0; i < lines.length; i++) {
           let line = lines[i];
@@ -1778,7 +1796,7 @@
           // Inject high bitrate right after c=IN line in video section
           if (inVideo && line.startsWith('c=IN')) {
             out.push(line);
-            out.push('b=AS:' + bitrateKbps);
+            out.push('b=AS:' + SDP_VIDEO_CEILING_KBPS);
             out.push('b=TIAS:' + bps);
             continue;
           }
@@ -1786,7 +1804,7 @@
           // Append x-google bitrate hints on video fmtp lines
           if (inVideo && line.startsWith('a=fmtp:')) {
             if (!line.includes('x-google-max-bitrate')) {
-              line += `;x-google-max-bitrate=${bitrateKbps};x-google-start-bitrate=${startKbps};x-google-min-bitrate=1500`;
+              line += `;x-google-max-bitrate=${SDP_VIDEO_CEILING_KBPS};x-google-start-bitrate=${startKbps};x-google-min-bitrate=1500`;
             }
             out.push(line);
             continue;
@@ -1831,37 +1849,155 @@
         });
       }
 
-      async function applyLiveSenderBitrate(pc) {
-        const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
-        const maxFps = parseInt(els.selFps.value, 10) || 60;
-        const hint = els.selHint.value;
+      // Content hint is a track property: apply it to the local stream at
+      // capture time so later-attaching peers see the chosen hint too.
+      function applyLocalStreamHint() {
+        if (state.localStream) {
+          state.localStream.getVideoTracks().forEach(applyTrackContentHint);
+        }
+      }
 
+      function applyTrackContentHint(track) {
+        if (!track || track.kind !== 'video' || !('contentHint' in track)) return;
+        try { track.contentHint = els.selHint.value; } catch (_) {}
+      }
+
+      // Video cap from the UI select; audio keeps the fixed Opus pro-audio
+      // ceiling. Sender-level only: SDP carries the fixed 50 Mbps ceiling.
+      function selectedVideoBitrateKbps() {
+        const value = parseInt(els.selBitrate.value, 10);
+        return Number.isFinite(value) && value > 0 ? value : 20000;
+      }
+
+      // Serialize getParameters → setParameters per sender. WebRTC parameters
+      // carry a transaction ID, so concurrent writes from UI, ICE, and track
+      // replacement must each fetch a fresh snapshot after the prior write.
+      const senderParameterWrites = new WeakMap();
+
+      function enqueueSenderParameterWrite(sender, kind) {
+        const previous = senderParameterWrites.get(sender) || Promise.resolve();
+        const write = previous.catch(() => {}).then(async () => {
+          if (!sender.track || sender.track.kind !== kind) return 'skipped';
+          const params = sender.getParameters();
+          const encodings = Array.isArray(params.encodings) ? params.encodings : [];
+          if (!encodings.length) return 'skipped'; // Negotiation has not created sender encodings yet
+
+          if (kind === 'video') {
+            const bitrate = selectedVideoBitrateKbps() * 1000;
+            const fps = parseInt(els.selFps.value, 10) || 60;
+            encodings.forEach((enc) => {
+              enc.maxBitrate = bitrate;
+              enc.maxFramerate = fps;
+              enc.scaleResolutionDownBy = 1;
+            });
+            params.degradationPreference = 'maintain-resolution';
+          } else {
+            encodings.forEach((enc) => { enc.maxBitrate = 510000; });
+          }
+
+          await sender.setParameters(params);
+          return 'written';
+        }).catch((err) => {
+          console.warn('Failed to apply RTP sender settings:', err);
+          return 'failed';
+        });
+        senderParameterWrites.set(sender, write);
+        return write;
+      }
+
+      async function writePeerSenderSettings(pc, { video = true, audio = true } = {}) {
+        if (!pc || pc.connectionState === 'closed') {
+          return { writes: 0, failed: 0, audioWrites: 0, audioFailed: 0 };
+        }
+        const videoWrites = [];
+        const audioWrites = [];
         for (const sender of pc.getSenders()) {
           if (!sender.track) continue;
-          if (sender.track.kind === 'video') {
-            try {
-              if ('contentHint' in sender.track) sender.track.contentHint = hint;
-            } catch (_) {}
-            try {
-              const params = sender.getParameters();
-              if (!params.encodings || !params.encodings.length) {
-                params.encodings = [{}];
-              }
-              params.encodings[0].maxBitrate = bitrateKbps * 1000;
-              params.encodings[0].maxFramerate = maxFps;
-              params.encodings[0].scaleResolutionDownBy = 1;
-              params.degradationPreference = 'maintain-resolution';
-              await sender.setParameters(params);
-            } catch (_) {}
-          } else if (sender.track.kind === 'audio' && els.chkProAudio.checked) {
-            try {
-              const params = sender.getParameters();
-              if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-              params.encodings[0].maxBitrate = 510000;
-              await sender.setParameters(params);
-            } catch (_) {}
+          if (video && sender.track.kind === 'video') {
+            applyTrackContentHint(sender.track);
+            videoWrites.push(enqueueSenderParameterWrite(sender, 'video'));
+          } else if (audio && sender.track.kind === 'audio' && els.chkProAudio.checked) {
+            audioWrites.push(enqueueSenderParameterWrite(sender, 'audio'));
           }
         }
+        const [videoResults, audioResults] = await Promise.all([
+          Promise.all(videoWrites), Promise.all(audioWrites)
+        ]);
+        return {
+          writes: videoResults.filter((result) => result === 'written').length,
+          failed: videoResults.filter((result) => result === 'failed').length,
+          audioWrites: audioResults.filter((result) => result === 'written').length,
+          audioFailed: audioResults.filter((result) => result === 'failed').length
+        };
+      }
+
+      async function applyLiveSenderBitrate(pc, { video = true, audio = true } = {}) {
+        const pcs = pc ? [pc] : Array.from(state.peers.values(), (session) => session.pc);
+        const results = await Promise.all(pcs.map((peerPc) => writePeerSenderSettings(peerPc, { video, audio })));
+        return results.reduce((total, result) => ({
+          writes: total.writes + result.writes,
+          failed: total.failed + result.failed,
+          audioWrites: total.audioWrites + result.audioWrites,
+          audioFailed: total.audioFailed + result.audioFailed
+        }), { writes: 0, failed: 0, audioWrites: 0, audioFailed: 0 });
+      }
+
+      // The explicit bitrate action uses the same serialized writer as
+      // negotiation, capture replacement, and the FPS control.
+      async function applySelectedBitrateNow() {
+        const { writes, failed } = await applyLiveSenderBitrate();
+        return { writes, failed };
+      }
+
+      // Apply contentHint to every local video track right now (track-level,
+      // independent of senders — peers may attach the track later).
+      function applyContentHintToAllLocalTracks() {
+        applyLocalStreamHint();
+      }
+
+      function localVideoTrack() {
+        return state.localStream ? state.localStream.getVideoTracks()[0] || null : null;
+      }
+
+      function captureStatusText() {
+        const track = localVideoTrack();
+        if (!track) return '';
+        if (!track.getSettings) return '';
+        const s = track.getSettings();
+        return t('capture.readout', {
+          target: els.selResolution.value.replace('x', '×') + ' @ ' + els.selFps.value,
+          actual: (s.width && s.height ? s.width + '×' + s.height : '—') + ' @ ' + (s.frameRate ? Math.round(s.frameRate) : '—')
+        });
+      }
+
+      function renderCaptureReadout() {
+        els.captureStatus.textContent = captureStatusText();
+      }
+
+      // Latest-wins live resolution/fps: applyConstraints on the ACTIVE local
+      // video track. Rejected constraints are honestly labeled, never claimed
+      // as applied; the select keeps the user's target for the next capture.
+      async function applyCaptureConstraints() {
+        const seq = ++captureSync.seq;
+        const track = localVideoTrack();
+        if (!track) return;
+        const [w, h] = els.selResolution.value.split('x').map(Number);
+        const fps = parseInt(els.selFps.value, 10) || 60;
+        try {
+          await track.applyConstraints({ width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: fps } });
+        } catch (err) {
+          if (seq !== captureSync.seq) return; // A newer choice superseded this one
+          const s = track.getSettings ? track.getSettings() : {};
+          showToast(t('capture.rejected', { w, h, cur: (s.width && s.height) ? s.width + '×' + s.height : '—' }), 'warn');
+        }
+        if (seq === captureSync.seq) renderCaptureReadout();
+      }
+
+      function setMediaButtonStates() {
+        const hasStream = !!state.localStream;
+        els.btnToggleMute.disabled = !hasStream;
+        els.btnToggleCam.disabled = !hasStream;
+        els.btnStopMedia.disabled = !hasStream;
       }
 
       // ============================================================
@@ -1963,8 +2099,8 @@
             <div class="tile-bar">
               <span class="tile-label">${escapeHtml(label)}</span>
               <div class="tile-actions">
-                <button class="tile-btn" data-pin="${escapeHtml(tileId)}">聚焦</button>
-                ${isLocal ? '' : `<button class="tile-btn" data-mute="${escapeHtml(tileId)}">静音</button>`}
+                <button class="tile-btn" data-pin="${escapeHtml(tileId)}">${escapeHtml(t('tile.pin'))}</button>
+                ${isLocal ? '' : `<button class="tile-btn" data-mute="${escapeHtml(tileId)}">${escapeHtml(t('tile.mute'))}</button>`}
               </div>
             </div>
           `;
@@ -1982,7 +2118,7 @@
           if (!isLocal) {
             video.muted = true;
             video.play().catch(() => {});
-            showToast('浏览器拦截了有声自动播放，请点击“取消静音”', 'warn');
+            showToast(t('autoplay.blocked'), 'warn');
           }
         });
         updateGridLayout();
@@ -2006,18 +2142,18 @@
           tile.classList.remove('pinned');
           els.videoGrid.classList.remove('has-pinned');
           const btn = tile.querySelector('[data-pin]');
-          if (btn) btn.textContent = '聚焦';
+          if (btn) btn.textContent = t('tile.pin');
         } else {
           els.videoGrid.querySelectorAll('.video-tile.pinned').forEach((el) => {
             el.classList.remove('pinned');
             const b = el.querySelector('[data-pin]');
-            if (b) b.textContent = '聚焦';
+            if (b) b.textContent = t('tile.pin');
           });
           state.pinnedTileId = tileId;
           tile.classList.add('pinned');
           els.videoGrid.classList.add('has-pinned');
           const btn = tile.querySelector('[data-pin]');
-          if (btn) btn.textContent = '恢复网格';
+          if (btn) btn.textContent = t('tile.unpin');
         }
       }
 
@@ -2046,7 +2182,11 @@
           fileChannels: new Map(), // laneIdx (0..3) -> RTCDataChannel
           incomingFiles: new Map(), // fileSeq -> TransferObj
           connected: false,
-          watchdog: null
+          watchdog: null,
+          device: null, // Self-reported coarse receiver device: { os, browser, app }
+          deviceSent: false, // env 'device-info' sent on this ctrl channel
+          monitor: null, // Latest per-peer outbound video metrics row
+          statsSample: null // Per-session stats baseline; never compare receivers
         };
 
         state.peers.set(remotePeerId, session);
@@ -2058,7 +2198,7 @@
         const deferWatchdog = state.signalMethod === 'manual' && !session.connected; // Envelope sessions use the normal 15s watchdog
         session.watchdog = deferWatchdog ? null : setTimeout(() => {
           if (!session.connected && pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') {
-            triggerP2pFailure(session, 'ICE 打洞超时 (15s)');
+            triggerP2pFailure(session, t('p2p.timeout'));
           }
         }, P2P_CONNECT_TIMEOUT_MS);
 
@@ -2069,14 +2209,18 @@
             session.connected = true;
             clearTimeout(session.watchdog);
             els.p2pErrorOverlay.classList.add('hidden');
-            setGlobalStatus('P2P 已直连', 'live');
+            setGlobalStatus('status.p2p.connected', 'live');
             applyLiveSenderBitrate(pc);
             updateFileChannelBadge();
+            renderReceiverMonitors();
           } else if (st === 'failed') {
             clearTimeout(session.watchdog);
-            triggerP2pFailure(session, 'ICE 状态变为 failed');
+            triggerP2pFailure(session, t('p2p.fail.state'));
           } else if (st === 'disconnected') {
-            setGlobalStatus('连接波动，尝试恢复…', 'warn');
+            setGlobalStatus('status.p2p.recovering', 'warn');
+            session.monitor = null;
+            session.statsSample = null;
+            renderReceiverMonitors();
           } else if (st === 'closed') {
             cleanupPeer(remotePeerId, session);
           }
@@ -2098,14 +2242,14 @@
           if (ev.track.muted) {
             const showWhenLive = () => {
               if (!isCurrentPeerSession(session)) return;
-              upsertVideoTile('peer_' + remotePeerId, session.remoteStream, '远端 · ' + shortPeer, false);
+              upsertVideoTile('peer_' + remotePeerId, session.remoteStream, t('tile.remote', { id: shortPeer }), false);
             };
             ev.track.addEventListener('unmute', showWhenLive, { once: true });
             ev.track.addEventListener('ended', () => {
               ev.track.removeEventListener('unmute', showWhenLive);
             }, { once: true });
           } else {
-            upsertVideoTile('peer_' + remotePeerId, session.remoteStream, '远端 · ' + shortPeer, false);
+            upsertVideoTile('peer_' + remotePeerId, session.remoteStream, t('tile.remote', { id: shortPeer }), false);
           }
           ev.track.onended = () => {
             if (!isCurrentPeerSession(session)) return;
@@ -2147,16 +2291,16 @@
         const otherConnected = Array.from(state.peers.values()).some((s) => s !== session && s.connected);
         const shortPeer = session.remotePeerId.slice(-5);
         if (otherConnected) {
-          showToast(`节点 ${shortPeer} P2P 打洞失败 (${reason})，其余成员保持在线`, 'err');
+          showToast(t('peer.p2p.fail.toast', { id: shortPeer, reason }), 'err');
           cleanupPeer(session.remotePeerId, session);
           return;
         }
-        setGlobalStatus('P2P 直连失败', 'error');
+        setGlobalStatus('status.p2p.failed', 'error');
         const types = Array.from(session.pc._gatheredTypes || []).join(', ') || 'none';
         els.p2pErrorDiag.textContent =
-          `节点: ${shortPeer} | 原因: ${reason}\n` +
+          t('diag.node', { id: shortPeer, reason }) + '\n' +
           `ICE State: ${session.pc.iceConnectionState} | Signaling: ${session.pc.signalingState}\n` +
-          `本地采集候选类型: [${types}] (无 TURN 中继)`;
+          t('diag.local', { types });
         els.p2pErrorOverlay.classList.remove('hidden');
       }
 
@@ -2173,12 +2317,14 @@
         removeVideoTile('peer_' + remotePeerId);
         updatePeerCount();
         updateFileChannelBadge();
+        renderReceiverMonitors(); // Row disappears with the session
       }
 
       function attachStreamToPc(pc, stream) {
         const existingTracks = new Set(pc.getSenders().map((s) => s.track).filter(Boolean));
         stream.getTracks().forEach((track) => {
           if (!existingTracks.has(track)) {
+            if (track.kind === 'video') applyTrackContentHint(track);
             pc.addTrack(track, stream);
           }
         });
@@ -2190,8 +2336,7 @@
         if (!session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
         try {
           const offer = await session.pc.createOffer();
-          const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
-          offer.sdp = mungeSdpForHighBitrate(offer.sdp, bitrateKbps, els.chkProAudio.checked);
+          offer.sdp = mungeSdpForHighBitrate(offer.sdp, 0, els.chkProAudio.checked);
           await session.pc.setLocalDescription(offer);
           session.dcCtrl.send(JSON.stringify({
             type: 'renegotiate-offer',
@@ -2207,6 +2352,7 @@
         dc.onopen = () => {
           if (!isCurrentPeerSession(session)) return;
           updateFileChannelBadge();
+          sendDeviceInfo(session);
           // If we already have a local stream and tracks weren't in initial SDP, renegotiate.
           // Sessions with pre-negotiated sendrecv slots (envelope/manual offers,
           // any method) already replaced tracks — adding tracks here would
@@ -2229,8 +2375,7 @@
             try {
               await session.pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
               const answer = await session.pc.createAnswer();
-              const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
-              answer.sdp = mungeSdpForHighBitrate(answer.sdp, bitrateKbps, els.chkProAudio.checked);
+              answer.sdp = mungeSdpForHighBitrate(answer.sdp, 0, els.chkProAudio.checked);
               await session.pc.setLocalDescription(answer);
               dc.send(JSON.stringify({
                 type: 'renegotiate-answer',
@@ -2262,6 +2407,9 @@
                 await session.filePc.addIceCandidate(msg.candidate);
               }
             } catch (_) {}
+          } else if (msg.type === 'device-info') {
+            session.device = sanitizeDeviceInfo(msg.device);
+            renderReceiverMonitors();
           } else if (msg.type === 'file-meta') {
             const tObj = {
               id: msg.id,
@@ -2288,6 +2436,104 @@
             }
           }
         };
+      }
+
+      // ===== Receiver monitor (push side) =====
+      // Coarse, self-reported device family over the established encrypted ctrl
+      // channel. Fixed token sets only — no raw UA, no device IDs, no IPs.
+      const DEVICE_OS = ['windows', 'macos', 'linux', 'android', 'ios', 'other'];
+      const DEVICE_BROWSER = ['chrome', 'edge', 'firefox', 'safari', 'obs', 'electron', 'other'];
+      const DEVICE_APP = ['browser', 'obs'];
+
+      function localDeviceInfo() {
+        const ua = navigator.userAgent || '';
+        const os = /Windows/i.test(ua) ? 'windows'
+          : /Android/i.test(ua) ? 'android'
+          : /(iPhone|iPad)/i.test(ua) ? 'ios'
+          : /Mac OS X/i.test(ua) ? 'macos'
+          : /Linux/i.test(ua) ? 'linux' : 'other';
+        // OBS browser source is Chromium but reports "OBS" in the UA.
+        const browser = /\bOBS\b/i.test(ua) ? 'obs'
+          : /Edg\//.test(ua) ? 'edge'
+          : /OPR\//.test(ua) ? 'chrome'
+          : /Firefox\//.test(ua) ? 'firefox'
+          : /Chrome\//.test(ua) ? 'chrome'
+          : /Safari\//.test(ua) ? 'safari' : 'other';
+        const app = /\bOBS\b/i.test(ua) ? 'obs' : 'browser';
+        return {
+          os: DEVICE_OS.includes(os) ? os : 'other',
+          browser: DEVICE_BROWSER.includes(browser) ? browser : 'other',
+          app: DEVICE_APP.includes(app) ? app : 'browser'
+        };
+      }
+
+      function sanitizeDeviceInfo(raw) {
+        if (!raw || typeof raw !== 'object') return null;
+        const pick = (v, set) => (typeof v === 'string' && set.includes(v) ? v : null);
+        const device = {
+          os: pick(raw.os, DEVICE_OS),
+          browser: pick(raw.browser, DEVICE_BROWSER),
+          app: pick(raw.app, DEVICE_APP)
+        };
+        return (device.os || device.browser || device.app) ? device : null;
+      }
+
+      function sendDeviceInfo(session) {
+        if (!session.dcCtrl || session.dcCtrl.readyState !== 'open' || session.deviceSent) return;
+        session.deviceSent = true;
+        try {
+          session.dcCtrl.send(JSON.stringify({ type: 'device-info', device: localDeviceInfo() }));
+        } catch (_) { session.deviceSent = false; }
+      }
+
+      // Only connected media peers retain monitor rows or outbound samples.
+      function isPeerTransportConnected(session) {
+        if (!session || !session.connected || !session.pc) return false;
+        return session.pc.iceConnectionState === 'connected' || session.pc.iceConnectionState === 'completed';
+      }
+
+      function clearPeerMonitorStats() {
+        state.peers.forEach((session) => {
+          session.monitor = null;
+          session.statsSample = null;
+        });
+        if (state.mode === 'push') renderReceiverMonitors();
+      }
+
+      function renderReceiverMonitors() {
+        const wrap = els.receiverList;
+        if (!wrap) return;
+        wrap.innerHTML = '';
+        if (state.mode !== 'push') return;
+        Array.from(state.peers.values()).filter(isPeerTransportConnected).forEach((session) => {
+          const div = document.createElement('div');
+          div.className = 'tracker-item rcv-item';
+          const dev = session.device;
+          const osLabel = dev ? t(
+            dev.os === 'windows' ? 'device.os.windows' : dev.os === 'macos' ? 'device.os.macos'
+            : dev.os === 'linux' ? 'device.os.linux' : dev.os === 'android' ? 'device.os.android'
+            : dev.os === 'ios' ? 'device.os.ios' : 'device.os.other') : '';
+          const brLabel = dev ? t(
+            dev.browser === 'chrome' ? 'device.browser.chrome' : dev.browser === 'edge' ? 'device.browser.edge'
+            : dev.browser === 'firefox' ? 'device.browser.firefox' : dev.browser === 'safari' ? 'device.browser.safari'
+            : dev.browser === 'obs' ? 'device.browser.obs' : dev.browser === 'electron' ? 'device.browser.electron'
+            : 'device.browser.other') : '';
+          const devLabel = dev
+            ? `${t('rcv.title')} · ${osLabel} · ${brLabel}`
+            : t('rcv.unknown');
+          const m = session.monitor;
+          const parts = [];
+          if (m && m.res) parts.push(t('rcv.metrics.partial', { res: m.res, fps: m.fps ?? '--' }));
+          else parts.push(t('rcv.wait'));
+          parts.push(m && m.mbps != null ? `${m.mbps.toFixed(1)} Mbps` : '-- Mbps');
+          parts.push(`RTT ${m && m.rtt != null ? m.rtt : '--'} ms`);
+          if (m && m.codec) parts.push(t('rcv.codec', { codec: m.codec }));
+          div.innerHTML = `
+            <span class="tracker-url">${escapeHtml(devLabel)}</span>
+            <span class="badge ok">${escapeHtml(parts.join(' · '))}</span>
+          `;
+          wrap.appendChild(div);
+        });
       }
 
       // ============================================================
@@ -2399,7 +2645,7 @@
         session.incomingFiles.delete(tObj.seq);
         renderTransfers();
         triggerDownload(tObj.blobUrl, tObj.name);
-        showToast(`已接收文件: ${tObj.name}`, 'ok');
+        showToast(t('file.saved.toast', { name: tObj.name }), 'ok');
       }
 
       function triggerDownload(url, filename) {
@@ -2428,7 +2674,7 @@
       function enqueueFilesForSend(fileList) {
         const ready = getReadyFileSessions();
         if (!ready.length) {
-          showToast('并发文件通道尚未就绪，请等待 P2P 连接完成', 'err');
+          showToast(t('file.not.ready'), 'err');
           return;
         }
         Array.from(fileList).forEach((file) => {
@@ -2488,7 +2734,7 @@
       async function sendSingleFileParallel(tObj) {
         const ready = getReadyFileSessions();
         if (!ready.length) {
-          showToast(`发送中断（无可用并发通道）: ${tObj.name}`, 'err');
+          showToast(t('file.send.aborted', { name: tObj.name }), 'err');
           return;
         }
 
@@ -2555,51 +2801,51 @@
         tObj.done = true;
         tObj.file = null;
         renderTransfers();
-        showToast(`文件并发发送完成 (${laneCount}路): ${tObj.name}`, 'ok');
+        showToast(t('file.send.done', { n: laneCount, name: tObj.name }), 'ok');
       }
 
       function renderTransfers() {
         els.transferList.innerHTML = '';
         const items = Array.from(state.transfers.values()).reverse();
-        items.forEach((t) => {
+        items.forEach((item) => {
           const div = document.createElement('div');
           div.className = 'transfer-item';
-          div.id = 'tx_' + t.id;
+          div.id = 'tx_' + item.id;
 
-          const doneBytes = t.dir === 'send' ? t.sent : t.received;
-          const pct = t.size > 0 ? Math.min(100, Math.round((doneBytes / t.size) * 100)) : 100;
-          const elapsed = Math.max(0.05, (performance.now() - t.startedAt) / 1000);
+          const doneBytes = item.dir === 'send' ? item.sent : item.received;
+          const pct = item.size > 0 ? Math.min(100, Math.round((doneBytes / item.size) * 100)) : 100;
+          const elapsed = Math.max(0.05, (performance.now() - item.startedAt) / 1000);
           const speed = formatBytes(doneBytes / elapsed) + '/s';
-          const dirTag = t.dir === 'send' ? '↑ 发送' : '↓ 接收';
+          const dirTag = item.dir === 'send' ? t('file.tx.send') : t('file.tx.recv');
 
           div.innerHTML = `
             <div class="transfer-top">
-              <span class="transfer-name" title="${escapeHtml(t.name)}">${dirTag} · ${escapeHtml(t.name)}</span>
-              ${t.done && t.blobUrl ? `<button class="btn btn-sm" data-dl="${t.id}">保存</button>` : `<span style="font-family:var(--mono);font-size:11px;color:var(--accent);" data-pct="${t.id}">${pct}%</span>`}
+              <span class="transfer-name" title="${escapeHtml(item.name)}">${dirTag} · ${escapeHtml(item.name)}</span>
+              ${item.done && item.blobUrl ? `<button class="btn btn-sm" data-dl="${item.id}">${escapeHtml(t('file.tx.save'))}</button>` : `<span style="font-family:var(--mono);font-size:11px;color:var(--accent);" data-pct="${item.id}">${pct}%</span>`}
             </div>
-            <div class="progress-bar"><div class="progress-fill" data-bar="${t.id}" style="width:${pct}%"></div></div>
+            <div class="progress-bar"><div class="progress-fill" data-bar="${item.id}" style="width:${pct}%"></div></div>
             <div class="transfer-meta">
-              <span data-bytes="${t.id}">${formatBytes(doneBytes)} / ${formatBytes(t.size)}</span>
-              <span data-speed="${t.id}">${t.done ? '完成' : speed}</span>
+              <span data-bytes="${item.id}">${formatBytes(doneBytes)} / ${formatBytes(item.size)}</span>
+              <span data-speed="${item.id}">${item.done ? t('file.tx.done') : speed}</span>
             </div>
           `;
           els.transferList.appendChild(div);
         });
       }
 
-      function renderTransferProgress(t) {
-        const doneBytes = t.dir === 'send' ? t.sent : t.received;
-        const pct = t.size > 0 ? Math.min(100, Math.round((doneBytes / t.size) * 100)) : 100;
-        const elapsed = Math.max(0.05, (performance.now() - t.startedAt) / 1000);
+      function renderTransferProgress(tObj) {
+        const doneBytes = tObj.dir === 'send' ? tObj.sent : tObj.received;
+        const pct = tObj.size > 0 ? Math.min(100, Math.round((doneBytes / tObj.size) * 100)) : 100;
+        const elapsed = Math.max(0.05, (performance.now() - tObj.startedAt) / 1000);
         const speed = formatBytes(doneBytes / elapsed) + '/s';
 
-        const bar = els.transferList.querySelector(`[data-bar="${t.id}"]`);
-        const pctEl = els.transferList.querySelector(`[data-pct="${t.id}"]`);
-        const bytesEl = els.transferList.querySelector(`[data-bytes="${t.id}"]`);
-        const speedEl = els.transferList.querySelector(`[data-speed="${t.id}"]`);
+        const bar = els.transferList.querySelector(`[data-bar="${tObj.id}"]`);
+        const pctEl = els.transferList.querySelector(`[data-pct="${tObj.id}"]`);
+        const bytesEl = els.transferList.querySelector(`[data-bytes="${tObj.id}"]`);
+        const speedEl = els.transferList.querySelector(`[data-speed="${tObj.id}"]`);
         if (bar) bar.style.width = pct + '%';
         if (pctEl) pctEl.textContent = pct + '%';
-        if (bytesEl) bytesEl.textContent = `${formatBytes(doneBytes)} / ${formatBytes(t.size)}`;
+        if (bytesEl) bytesEl.textContent = `${formatBytes(doneBytes)} / ${formatBytes(tObj.size)}`;
         if (speedEl) speedEl.textContent = speed;
       }
 
@@ -2628,7 +2874,6 @@
 
       async function createOfferBatch(count = 2, runId = state.runId) {
         const offers = [];
-        const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
 
         for (let i = 0; i < count; i++) {
           const offerId = randomString(20);
@@ -2644,7 +2889,7 @@
               offerToReceiveAudio: true,
               offerToReceiveVideo: true
             });
-            offer.sdp = mungeSdpForHighBitrate(offer.sdp, bitrateKbps, els.chkProAudio.checked);
+            offer.sdp = mungeSdpForHighBitrate(offer.sdp, 0, els.chkProAudio.checked);
             await pc.setLocalDescription(offer);
             await waitForIceGathering(pc);
             if (!isCurrentRun(runId)) {
@@ -2729,20 +2974,19 @@
             if (total) { groups.push(`${label} ${ok}/${total}`); okTotal += ok; listedTotal += total; }
           });
           if (okTotal === 0) {
-            setGlobalStatus(`寻址超时：所有信令通道均离线（${groups.join(' · ')}），正在重连…`, 'error');
+            setGlobalStatus('status.auto.all.offline', 'error', { groups: groups.join(' · ') });
           } else {
-            setGlobalStatus(`寻址超时：未发现同房间对端，继续并行寻址（${groups.join(' · ')}）…`, 'warn');
+            setGlobalStatus('status.auto.waiting', 'warn', { groups: groups.join(' · ') });
           }
           return;
         }
-        const methodLabel = state.signalMethod === 'mqtt' ? 'MQTT'
-          : state.signalMethod === 'nostr' ? 'Nostr'
-          : 'Tracker';
+        const methodKey = state.signalMethod === 'mqtt' ? 'method.mqtt'
+          : state.signalMethod === 'nostr' ? 'method.nostr' : 'method.tracker';
         const { ok } = state.signalMethod === 'tracker' ? countTrackerStatus() : countEncryptedStatus(state.signalMethod);
         if (ok === 0) {
-          setGlobalStatus(`寻址超时：无在线 ${methodLabel}，正在重连…`, 'error');
+          setGlobalStatus('status.method.offline', 'error', { nameKey: methodKey });
         } else {
-          setGlobalStatus(`寻址超时：未发现同房间对端，继续通过 ${methodLabel} 寻址…`, 'warn');
+          setGlobalStatus('status.method.waiting', 'warn', { nameKey: methodKey });
         }
       }
 
@@ -2772,7 +3016,7 @@
         state.discoveryTimer = null;
         if (state.discoveryFired) {
           state.discoveryFired = false;
-          if (!hasConnectedPeer()) setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
+          if (!hasConnectedPeer()) setGlobalStatus('status.signaling.progress', 'warn');
         }
       }
 
@@ -2798,7 +3042,7 @@
           console.warn('auto encrypted signaling start failed:', err);
           if (isCurrentRun(runId)) {
             AUTO_ENCRYPTED_METHODS.forEach((m) => {
-              markGroupUnavailable(m, '模块未加载');
+              markGroupUnavailable(m, t('group.unavailable.module'));
               renderSignalList(m);
             });
           }
@@ -3026,8 +3270,7 @@
         const session = bindPeerSession(remoteId, pc, null, 'inbound', false);
 
         try {
-          const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
-          const remoteSdp = mungeSdpForHighBitrate(msg.offer.sdp, bitrateKbps, els.chkProAudio.checked);
+          const remoteSdp = mungeSdpForHighBitrate(msg.offer.sdp, 0, els.chkProAudio.checked);
           await pc.setRemoteDescription({ type: 'offer', sdp: remoteSdp });
           if (!isCurrentPeerSession(session)) return;
 
@@ -3037,7 +3280,7 @@
 
           const answer = await pc.createAnswer();
           if (!isCurrentPeerSession(session)) return;
-          answer.sdp = mungeSdpForHighBitrate(answer.sdp, bitrateKbps, els.chkProAudio.checked);
+          answer.sdp = mungeSdpForHighBitrate(answer.sdp, 0, els.chkProAudio.checked);
           await pc.setLocalDescription(answer);
           if (!isCurrentPeerSession(session)) return;
           await waitForIceGathering(pc);
@@ -3069,7 +3312,7 @@
               sdp: pc.localDescription.sdp
             }
           }));
-          if (!session.connected && !hasConnectedPeer()) setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
+          if (!session.connected && !hasConnectedPeer()) setGlobalStatus('status.signaling.progress', 'warn');
         } catch (err) {
           if (isCurrentPeerSession(session)) {
             console.warn('handleIncomingOffer error:', err);
@@ -3102,8 +3345,7 @@
         const session = bindPeerSession(remoteId, pc, dcCtrl, 'outbound', false);
 
         try {
-          const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
-          const answerSdp = mungeSdpForHighBitrate(msg.answer.sdp, bitrateKbps, els.chkProAudio.checked);
+          const answerSdp = mungeSdpForHighBitrate(msg.answer.sdp, 0, els.chkProAudio.checked);
           await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
           if (!isCurrentPeerSession(session)) return;
           if (!session.connected && !isCurrentRun(answerRunId)) {
@@ -3112,7 +3354,7 @@
             cleanupPeer(remoteId, session);
             return;
           }
-          if (!session.connected && !hasConnectedPeer()) setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
+          if (!session.connected && !hasConnectedPeer()) setGlobalStatus('status.signaling.progress', 'warn');
         } catch (err) {
           if (isCurrentPeerSession(session)) {
             console.warn('handleIncomingAnswer error:', err);
@@ -3159,7 +3401,7 @@
           const entry = state.sockets.get(url);
           const st = entry && entry.runId === state.runId ? entry.status : 'wait';
           if (st === 'ok') okCount++;
-          const label = st === 'ok' ? '已连接' : st === 'err' ? '离线' : st === 'retry' ? '重连中' : '连接中';
+          const label = t(st === 'ok' ? 'status.ok' : st === 'err' ? 'status.err' : st === 'retry' ? 'status.retry' : 'status.wait');
           const shortUrl = url.replace(/^wss?:\/\//, '');
           const div = document.createElement('div');
           div.className = 'tracker-item';
@@ -3198,27 +3440,55 @@
       function replaceTracksOnNegotiatedPc(pc, stream) {
         let videoDone = false;
         let audioDone = false;
+        const replacements = [];
         pc.getTransceivers().forEach((tr) => {
           const kind = (tr.receiver && tr.receiver.track && tr.receiver.track.kind) ||
             (tr.sender && tr.sender.track && tr.sender.track.kind);
           if (kind === 'video' && !videoDone) {
             videoDone = true;
             const track = stream.getVideoTracks()[0];
-            try { tr.sender.replaceTrack(track || null).catch(() => {}); } catch (_) {}
+            applyTrackContentHint(track);
+            try {
+              replacements.push({ kind: 'video', promise: Promise.resolve(tr.sender.replaceTrack(track || null)) });
+            } catch (err) {
+              replacements.push({ kind: 'video', promise: Promise.reject(err) });
+            }
           } else if (kind === 'audio' && !audioDone) {
             audioDone = true;
             const track = stream.getAudioTracks()[0];
-            try { tr.sender.replaceTrack(track || null).catch(() => {}); } catch (_) {}
+            try {
+              replacements.push({ kind: 'audio', promise: Promise.resolve(tr.sender.replaceTrack(track || null)) });
+            } catch (err) {
+              replacements.push({ kind: 'audio', promise: Promise.reject(err) });
+            }
           }
         });
         applyCodecPreference(pc);
-        applyLiveSenderBitrate(pc);
+        // A pre-negotiated sender may have no track until replaceTrack settles.
+        // Apply caps only after replacement, covering initial, late, and
+        // camera ↔ screen swaps without racing sender.track or setParameters.
+        return Promise.allSettled(replacements.map((replacement) => replacement.promise)).then((results) => {
+          let videoAttached = false;
+          let audioAttached = false;
+          results.forEach((result, index) => {
+            if (result.status === 'fulfilled') {
+              if (replacements[index].kind === 'video') videoAttached = true;
+              if (replacements[index].kind === 'audio') audioAttached = true;
+            } else {
+              console.warn('Failed to replace peer track:', result.reason);
+            }
+          });
+          if (videoAttached || audioAttached) {
+            return applyLiveSenderBitrate(pc, { video: videoAttached, audio: audioAttached });
+          }
+          return null;
+        });
       }
 
       async function startMedia(sourceType) {
         const startedRunId = state.runId;
         const prevStream = state.localStream;
-        if (prevStream) prevStream.getTracks().forEach((t) => { t.onended = null; });
+        if (prevStream) prevStream.getTracks().forEach((track) => { track.onended = null; });
         const [w, h] = els.selResolution.value.split('x').map(Number);
         const fps = parseInt(els.selFps.value, 10) || 60;
 
@@ -3241,24 +3511,26 @@
           // Capture resolved after the user left the room / room switched:
           // stop the new stream immediately, never render it into a new room.
           if (startedRunId !== state.runId || state.mode === 'home') {
-            stream.getTracks().forEach((t) => t.stop());
+            stream.getTracks().forEach((track) => track.stop());
             return;
           }
 
           if (prevStream) stopLocalMedia();
+          else clearPeerMonitorStats();
           state.localStream = stream;
           state.isMuted = false;
           state.isCamOff = false;
 
-          upsertVideoTile('local', stream, sourceType === 'screen' ? '本机 · 屏幕共享' : '本机 · 摄像头', true);
-          els.btnToggleMute.disabled = false;
-          els.btnToggleCam.disabled = false;
-          els.btnStopMedia.disabled = false;
-          els.btnToggleMute.textContent = '静音麦克风';
-          els.btnToggleCam.textContent = '暂停画面';
+          upsertVideoTile('local', stream, sourceType === 'screen' ? t('tile.local.screen') : t('tile.local.camera'), true);
+          applyLocalStreamHint();
+          renderCaptureReadout();
+          setMediaButtonStates();
+          els.btnToggleMute.textContent = t('btn.mute');
+          els.btnToggleCam.textContent = t('btn.cam.pause');
 
-          stream.getVideoTracks().forEach((t) => {
-            t.onended = () => stopLocalMedia();
+          stream.getVideoTracks().forEach((track) => {
+            track.onended = () => stopLocalMedia();
+            track.addEventListener('configurationchange', renderCaptureReadout);
           });
 
           // Attach to connected peers by per-session negotiation shape, never
@@ -3284,18 +3556,20 @@
             announcePayloads(runId, newestOfferPayloads(2));
           }
 
-          showToast(sourceType === 'screen' ? '屏幕共享已开启' : '摄像头已开启', 'ok');
+          showToast(sourceType === 'screen' ? t('capture.started.screen') : t('capture.started.cam'), 'ok');
         } catch (err) {
-          showToast('采集失败：' + (err.message || '权限被拒绝或设备不可用'), 'err');
+          showToast(t('capture.failed', { msg: err.message || t('capture.failed.default') }), 'err');
         }
       }
 
       function stopLocalMedia() {
         if (state.localStream) {
-          state.localStream.getTracks().forEach((t) => t.stop());
+          state.localStream.getTracks().forEach((track) => track.stop());
           state.localStream = null;
         }
+        clearPeerMonitorStats();
         removeVideoTile('local');
+        els.captureStatus.textContent = '';
         els.btnToggleMute.disabled = true;
         els.btnToggleCam.disabled = true;
         els.btnStopMedia.disabled = true;
@@ -3304,89 +3578,189 @@
       // ============================================================
       // 10. Real-time WebRTC Stats Polling
       // ============================================================
+      function parsePeerStats(report, isPush, captureTrack) {
+        let videoBytes = 0;
+        let width = 0, height = 0, fps = 0;
+        let packetsLost = 0;
+        let codecName = '';
+        let rttMs = null;
+        let pairDesc = '';
+        let selectedPair = null;
+        let fallbackPair = null;
+        const codecs = new Map();
+        const candidates = new Map();
+        const mediaSources = new Map();
+
+        report.forEach((r) => {
+          if (r.type === 'codec') codecs.set(r.id, r.mimeType || '');
+          if (r.type === 'local-candidate' || r.type === 'remote-candidate') candidates.set(r.id, r);
+          if (r.type === 'media-source') mediaSources.set(r.id, r);
+          if (r.type === 'candidate-pair') {
+            if (r.selected === true) selectedPair = r;
+            else if (!fallbackPair && (r.state === 'succeeded' || r.nominated)) fallbackPair = r;
+          }
+        });
+
+        report.forEach((r) => {
+          const videoStats = isPush
+            ? r.type === 'outbound-rtp' && r.kind === 'video'
+            : r.type === 'inbound-rtp' && r.kind === 'video';
+          if (!videoStats) return;
+          if (isPush && captureTrack) {
+            const source = r.trackIdentifier || (r.mediaSourceId && mediaSources.get(r.mediaSourceId)?.trackIdentifier);
+            if (source && source !== captureTrack.id) return;
+          }
+          videoBytes = isPush ? (r.bytesSent || 0) : (r.bytesReceived || 0);
+          width = r.frameWidth || 0;
+          height = r.frameHeight || 0;
+          fps = Math.round(r.framesPerSecond || 0);
+          if (!isPush) packetsLost = r.packetsLost || 0;
+          if (r.codecId && codecs.has(r.codecId)) codecName = codecs.get(r.codecId).replace('video/', '');
+        });
+
+        const pair = selectedPair && typeof selectedPair.currentRoundTripTime === 'number'
+          ? selectedPair : (fallbackPair || selectedPair);
+        if (pair) {
+          if (typeof pair.currentRoundTripTime === 'number') {
+            rttMs = Math.round(pair.currentRoundTripTime * 1000);
+          }
+          const loc = candidates.get(pair.localCandidateId);
+          const rem = candidates.get(pair.remoteCandidateId);
+          if (loc && rem) pairDesc = `${loc.candidateType}↔${rem.candidateType}`;
+        }
+        return { videoBytes, width, height, fps, packetsLost, codecName, rttMs, pairDesc };
+      }
+
+      function samplePeerBitrate(session, bytes, mode, captureTrack, now) {
+        const previous = session.statsSample;
+        const elapsedSeconds = previous ? (now - previous.time) / 1000 : 0;
+        let mbps = null;
+        if (previous && previous.mode === mode && previous.track === captureTrack &&
+          elapsedSeconds > 0.2 && bytes >= previous.bytes) {
+          mbps = ((bytes - previous.bytes) * 8) / (elapsedSeconds * 1_000_000);
+        }
+        session.statsSample = { mode, track: captureTrack, bytes, time: now };
+        return mbps;
+      }
+
+      function resetStatsReadout() {
+        els.statBitrate.textContent = '0.00 Mbps';
+        els.statRes.textContent = '--';
+        els.statRtt.textContent = '-- ms';
+        els.statLoss.textContent = '--';
+        els.icePairType.textContent = 'ICE: --';
+        els.hudStreamChip.textContent = t('hud.stream.wait');
+      }
+
       function startStatsLoop() {
         stopStatsLoop();
-        state.lastBytes = 0;
-        state.lastStatsTime = performance.now();
-
+        let tickRunning = false;
         state.statsTimer = setInterval(async () => {
-          const firstSession = Array.from(state.peers.values()).find((s) => s.connected);
-          if (!firstSession) {
-            els.statBitrate.textContent = '0.00 Mbps';
-            els.statRes.textContent = '--';
-            els.statRtt.textContent = '-- ms';
-            els.statLoss.textContent = '--';
-            els.icePairType.textContent = 'ICE: --';
-            els.hudStreamChip.textContent = '等待 P2P 直连…';
-            return;
-          }
-
+          if (tickRunning) return;
+          tickRunning = true;
+          const runId = state.runId;
+          const roomId = state.roomId;
+          const mode = state.mode;
+          const capture = state.localStream;
+          const isPush = mode === 'push';
+          const connectedSessions = Array.from(state.peers.values()).filter(isPeerTransportConnected);
+          const connectedSet = new Set(connectedSessions);
           try {
-            const report = await firstSession.pc.getStats();
-            const isPush = state.mode === 'push';
-            let videoBytes = 0;
-            let width = 0, height = 0, fps = 0;
-            let rttMs = null;
-            let packetsLost = 0;
-            let codecName = '';
-            let pairDesc = '';
-            const codecs = new Map();
-            const candidates = new Map();
-
-            report.forEach((r) => {
-              if (r.type === 'codec') codecs.set(r.id, r.mimeType || '');
-              if (r.type === 'local-candidate' || r.type === 'remote-candidate') candidates.set(r.id, r);
-            });
-
-            report.forEach((r) => {
-              if (isPush && r.type === 'outbound-rtp' && r.kind === 'video') {
-                videoBytes = r.bytesSent || 0;
-                width = r.frameWidth || 0;
-                height = r.frameHeight || 0;
-                fps = Math.round(r.framesPerSecond || 0);
-                if (r.codecId && codecs.has(r.codecId)) {
-                  codecName = codecs.get(r.codecId).replace('video/', '');
+            if (isPush) {
+              state.peers.forEach((session) => {
+                if (!connectedSet.has(session)) {
+                  session.monitor = null;
+                  session.statsSample = null;
                 }
-              } else if (!isPush && r.type === 'inbound-rtp' && r.kind === 'video') {
-                videoBytes = r.bytesReceived || 0;
-                width = r.frameWidth || 0;
-                height = r.frameHeight || 0;
-                fps = Math.round(r.framesPerSecond || 0);
-                packetsLost = r.packetsLost || 0;
-                if (r.codecId && codecs.has(r.codecId)) {
-                  codecName = codecs.get(r.codecId).replace('video/', '');
-                }
-              } else if (r.type === 'candidate-pair' && (r.state === 'succeeded' || r.nominated)) {
-                if (typeof r.currentRoundTripTime === 'number') {
-                  rttMs = Math.round(r.currentRoundTripTime * 1000);
-                }
-                const loc = candidates.get(r.localCandidateId);
-                const rem = candidates.get(r.remoteCandidateId);
-                if (loc && rem) {
-                  pairDesc = `${loc.candidateType}↔${rem.candidateType}`;
-                }
-              }
-            });
-
-            const now = performance.now();
-            const dt = (now - state.lastStatsTime) / 1000;
-            let mbps = 0;
-            if (dt > 0.2 && state.lastBytes > 0 && videoBytes >= state.lastBytes) {
-              mbps = ((videoBytes - state.lastBytes) * 8) / (dt * 1_000_000);
+              });
             }
-            state.lastBytes = videoBytes;
-            state.lastStatsTime = now;
+            const firstSession = connectedSessions[0] || null;
+            const captureTrack = isPush && capture ? capture.getVideoTracks()[0] || null : null;
+            if (!firstSession || (isPush && (!captureTrack || captureTrack.readyState !== 'live'))) {
+              if (isPush) {
+                connectedSessions.forEach((session) => {
+                  session.monitor = null;
+                  session.statsSample = null;
+                });
+                renderReceiverMonitors();
+              }
+              resetStatsReadout();
+              return;
+            }
 
-            els.statBitrate.textContent = mbps.toFixed(2) + ' Mbps';
-            els.statRes.textContent = width && height ? `${width}×${height} @${fps}` : '--';
-            els.statRtt.textContent = rttMs !== null ? `${rttMs} ms` : '-- ms';
-            els.statLoss.textContent = `${packetsLost} / ${codecName || '--'}`;
-            els.icePairType.textContent = 'ICE: ' + (pairDesc || 'P2P');
-            els.hudStreamChip.textContent =
-              width && height
-                ? `${width}×${height} @ ${fps}fps · ${mbps.toFixed(1)} Mbps · ${rttMs ?? '--'}ms`
-                : `P2P 已连接 · ${rttMs ?? '--'}ms`;
-          } catch (_) {}
+            if (isPush) {
+              connectedSessions.forEach((session) => {
+                const attached = session.pc.getSenders().some((sender) => sender.track === captureTrack);
+                if (!attached) {
+                  session.monitor = null;
+                  session.statsSample = null;
+                }
+              });
+            }
+            const sessionsToPoll = isPush ? connectedSessions : [firstSession];
+            const reports = await Promise.all(sessionsToPoll.map(async (session) => {
+              try {
+                return { session, report: await session.pc.getStats() };
+              } catch (error) {
+                return { session, error };
+              }
+            }));
+
+            if (state.runId !== runId || state.roomId !== roomId || state.mode !== mode ||
+              (isPush && state.localStream !== capture)) return;
+
+            let firstUpdated = false;
+            for (const result of reports) {
+              const { session, report, error } = result;
+              if (state.peers.get(session.remotePeerId) !== session || !isPeerTransportConnected(session) || error) continue;
+              if (isPush && (state.localStream !== capture || !captureTrack || captureTrack.readyState !== 'live' ||
+                !session.pc.getSenders().some((sender) => sender.track === captureTrack))) {
+                session.monitor = null;
+                session.statsSample = null;
+                continue;
+              }
+
+              const metrics = parsePeerStats(report, isPush, captureTrack);
+              const now = performance.now();
+              const mbps = samplePeerBitrate(session, metrics.videoBytes, mode, captureTrack, now);
+              if (isPush) {
+                session.monitor = {
+                  res: metrics.width && metrics.height ? `${metrics.width}×${metrics.height}` : null,
+                  fps: metrics.fps || null,
+                  mbps: mbps == null ? null : Number(mbps.toFixed(1)),
+                  rtt: metrics.rttMs,
+                  codec: metrics.codecName || null
+                };
+              }
+              if (session === firstSession) {
+                firstUpdated = true;
+                const displayMbps = mbps ?? 0;
+                els.statBitrate.textContent = displayMbps.toFixed(2) + ' Mbps';
+                els.statRes.textContent = metrics.width && metrics.height ? `${metrics.width}×${metrics.height} @${metrics.fps}` : '--';
+                els.statRtt.textContent = metrics.rttMs !== null ? `${metrics.rttMs} ms` : '-- ms';
+                els.statLoss.textContent = `${metrics.packetsLost} / ${metrics.codecName || '--'}`;
+                els.icePairType.textContent = 'ICE: ' + (metrics.pairDesc || 'P2P');
+                els.hudStreamChip.textContent = metrics.width && metrics.height
+                  ? t('hud.stream', { res: metrics.width + '×' + metrics.height, fps: metrics.fps, mbps: displayMbps.toFixed(1), ms: metrics.rttMs ?? '--' })
+                  : t('hud.stream.rtt', { ms: metrics.rttMs ?? '--' });
+              }
+            }
+
+            if (isPush) {
+              state.peers.forEach((session) => {
+                const attached = connectedSet.has(session) && captureTrack && captureTrack.readyState === 'live' &&
+                  session.pc.getSenders().some((sender) => sender.track === captureTrack);
+                if (!attached) {
+                  session.monitor = null;
+                  session.statsSample = null;
+                }
+              });
+              renderReceiverMonitors();
+            }
+            if (!firstUpdated) resetStatsReadout();
+          } finally {
+            tickRunning = false;
+          }
         }, 1000);
       }
 
@@ -3396,13 +3770,15 @@
       }
 
       function updatePeerCount() {
-        els.peerCountLabel.textContent = '已连接节点: ' + state.peers.size;
+        els.peerCountLabel.textContent = t('peers.count', { n: state.peers.size });
       }
 
       function updateFileChannelBadge() {
         const ready = getReadyFileSessions();
         const totalLanes = ready.reduce((sum, r) => sum + r.lanes.length, 0);
-        els.fileChannelStatus.textContent = totalLanes > 0 ? `独立连接 · ${totalLanes} 路并发就绪` : '等待并发通道';
+        els.fileChannelStatus.textContent = totalLanes > 0
+          ? t('file.status.ready', { n: totalLanes })
+          : t('file.status.waiting');
         els.fileChannelStatus.style.color = totalLanes > 0 ? 'var(--accent)' : 'var(--text-muted)';
       }
 
@@ -3583,7 +3959,7 @@
         if (!map) return;
         const listEl = method === 'mqtt' ? els.mqttStatusList : els.nostrStatusList;
         if (!listEl) return;
-        els.signalStatusTitle.textContent = 'MQTT / Nostr 信令节点状态';
+        els.signalStatusTitle.textContent = t('signal.card.title.full');
         listEl.innerHTML = '';
         let ok = 0;
         // Active-run snapshot only: no live storage read during status redraws.
@@ -3592,9 +3968,9 @@
           const entry = map.get(url);
           const st = entry && entry.runId === state.runId ? entry.status : 'wait';
           if (st === 'ok') ok++;
-          const labelTxt = st === 'ok' ? '已连接'
-            : st === 'err' ? (entry && entry.unavailable ? entry.unavailable : '离线')
-            : st === 'retry' ? '重连中' : '连接中';
+          const labelTxt = st === 'ok' ? t('status.ok')
+            : st === 'err' ? (entry && entry.unavailable ? entry.unavailable : t('status.err'))
+            : st === 'retry' ? t('status.retry') : t('status.wait');
           const div = document.createElement('div');
           div.className = 'tracker-item';
           div.innerHTML = `
@@ -3852,7 +4228,7 @@
             if (kind !== 'video' && kind !== 'audio') return;
             try { tr.direction = 'sendrecv'; } catch (_) {}
             if (!stream) return;
-            const track = stream.getTracks().find((t) => t.kind === kind);
+            const track = stream.getTracks().find((cand) => cand.kind === kind);
             if (track) {
               try { tr.sender.replaceTrack(track).catch(() => {}); } catch (_) {}
             }
@@ -3907,8 +4283,7 @@
         (async () => {
           try {
             const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
-            const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
-            offer.sdp = mungeSdpForHighBitrate(offer.sdp, bitrateKbps, els.chkProAudio.checked);
+            offer.sdp = mungeSdpForHighBitrate(offer.sdp, 0, els.chkProAudio.checked);
             await pc.setLocalDescription(offer);
             await waitForIceGathering(pc);
             if (!isCurrentRun(run.runId) || state.signalRoom !== run.room || roomTokenForRun(run.runId) !== state.roomId) {
@@ -4012,7 +4387,7 @@
         if (!list.length) {
           // Module is the sole default source; mark this group only, never kill
           // the other families in auto.
-          markGroupUnavailable(method, '未提供默认节点');
+          markGroupUnavailable(method, t('group.unavailable.empty'));
           renderSignalList(method);
           return;
         }
@@ -4025,8 +4400,8 @@
         const map = state.signalEntries.get(method);
         if (!map) return;
         const { list } = signalEndpointList(method, method === 'mqtt' ? STORAGE_KEY_MQTT : STORAGE_KEY_NOSTR);
-        const label = reason || '不可用';
-        const target = list.length ? list : ['本地'];
+        const label = reason || t('group.unavailable.default');
+        const target = list.length ? list : ['local'];
         target.forEach((url) => {
           const entry = map.get(url) || { runId: state.runId };
           entry.runId = state.runId;
@@ -4048,15 +4423,14 @@
         const pc = createPeerConnection(remoteId);
         const session = bindPeerSession(remoteId, pc, null, 'inbound', true);
         try {
-          const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
-          const remoteSdp = mungeSdpForHighBitrate(env.offer.sdp, bitrateKbps, els.chkProAudio.checked);
+          const remoteSdp = mungeSdpForHighBitrate(env.offer.sdp, 0, els.chkProAudio.checked);
           await pc.setRemoteDescription({ type: 'offer', sdp: remoteSdp });
           if (!isCurrentPeerSession(session)) return;
           // Tune the transceivers the offer created (do NOT add new ones before
           // SRD — that would create unassociated m-lines), then replace tracks.
           primeAnswererTransceivers(pc, state.localStream);
           const answer = await pc.createAnswer();
-          answer.sdp = mungeSdpForHighBitrate(answer.sdp, bitrateKbps, els.chkProAudio.checked);
+          answer.sdp = mungeSdpForHighBitrate(answer.sdp, 0, els.chkProAudio.checked);
           await pc.setLocalDescription(answer);
           if (!isCurrentPeerSession(session)) return;
           await waitForIceGathering(pc);
@@ -4085,7 +4459,7 @@
               cleanupPeer(remoteId, session);
               return;
             }
-            if (!hasConnectedPeer()) setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
+            if (!hasConnectedPeer()) setGlobalStatus('status.signaling.progress', 'warn');
           }
         } catch (err) {
           console.warn('acceptSignaledOffer error:', err);
@@ -4120,11 +4494,10 @@
         const session = bindPeerSession(remoteId, pc, dcCtrl, 'outbound', true);
         (async () => {
           try {
-            const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
-            const answerSdp = mungeSdpForHighBitrate(env.answer.sdp, bitrateKbps, els.chkProAudio.checked);
+            const answerSdp = mungeSdpForHighBitrate(env.answer.sdp, 0, els.chkProAudio.checked);
             await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
             if (!isCurrentPeerSession(session)) return;
-            if (!session.connected && !hasConnectedPeer()) setGlobalStatus('信令握手完成，正在 P2P 打洞…', 'warn');
+            if (!session.connected && !hasConnectedPeer()) setGlobalStatus('status.signaling.progress', 'warn');
           } catch (err) {
             console.warn('applySignaledAnswer error:', err);
             if (isCurrentPeerSession(session)) cleanupPeer(remoteId, session);
@@ -4185,6 +4558,7 @@
           const fingerprint = await roomFingerprint(opRoomId);
           if (!stillOwns()) return; // Lost ownership during this await
           const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
+          offer.sdp = mungeSdpForHighBitrate(offer.sdp, 0, els.chkProAudio.checked);
           await pc.setLocalDescription(offer);
           const gatheredAll = await waitForIceGatheringManual(pc);
           if (!stillOwns()) return; // Lost ownership: do NOT close; it may be bound
@@ -4199,16 +4573,16 @@
           els.manualOfferCode.value = code;
           const fits = await manualCodeQr(els.manualOfferQr, code, stillOwns);
           if (!stillOwns()) return;
-          const partial = gatheredAll ? '' : '（候选收集未完全完成，已用部分候选；若连接失败请重试生成）';
+          const partial = gatheredAll ? '' : t('manual.partial.ice');
           manualShowHint(els.manualOfferHint,
-            (fits ? '二维码已生成（适合扫码）' : 'SDP 较大，二维码装不下，请用文本复制传递（不保证 300–500 字符内或对称 NAT 可连，无 TURN 中继）') + partial);
+            (fits ? t('manual.offer.qr.ok') : t('manual.offer.qr.big')) + partial);
           // Already-connected peers keep their 'P2P 已直连' status; the invite
           // state only describes the pending exchange for the next peer.
-          if (!hasConnectedPeer()) setGlobalStatus('手动信令：邀请码已生成，等待对方应答…', 'warn');
+          if (!hasConnectedPeer()) setGlobalStatus('manual.offer.generated', 'warn');
         } catch (err) {
           if (stillOwns()) {
             console.warn('manualGenerateOfferCode error:', err);
-            showToast('生成邀请码失败：' + (err.message || err), 'err');
+            showToast(t('manual.error.gen', { msg: err.message || err }), 'err');
             // Failed but still-owned invite: release through the lifecycle owner
             // (clears the slot and UI together).
             manualDiscardInvite();
@@ -4232,15 +4606,15 @@
           const obj = await decodeManualCode(els.manualOfferCode.value);
           if (!obj || obj.kind !== 'offer' || !obj.offer || !obj.offer.sdp || !obj.offerId || !obj.from) throw new Error('bad-kind');
           if (obj.from === state.peerId) {
-            manualShowHint(els.manualAnswerHint, '不能应用自己生成的邀请码', 'err');
+            manualShowHint(els.manualAnswerHint, t('manual.error.own'), 'err');
             return;
           }
           if (obj.room !== await roomFingerprint(state.roomId)) {
-            manualShowHint(els.manualAnswerHint, '邀请码属于另一个房间，已拒绝', 'err');
+            manualShowHint(els.manualAnswerHint, t('manual.error.wrongroom'), 'err');
             return;
           }
           if (state.manualAppliedOffers.has(obj.offerId)) {
-            manualShowHint(els.manualAnswerHint, '该邀请码已应用过', 'err');
+            manualShowHint(els.manualAnswerHint, t('manual.error.applied'), 'err');
             return;
           }
           if (!owns()) return;
@@ -4250,14 +4624,13 @@
           // them, so this session must use existing-slot replacement, never
           // addTrack + renegotiation.
           const session = bindPeerSession(obj.from, pc, null, 'inbound', true);
-          const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
-          const remoteSdp = mungeSdpForHighBitrate(obj.offer.sdp, bitrateKbps, els.chkProAudio.checked);
+          const remoteSdp = mungeSdpForHighBitrate(obj.offer.sdp, 0, els.chkProAudio.checked);
           await pc.setRemoteDescription({ type: 'offer', sdp: remoteSdp });
           if (!isCurrentPeerSession(session)) return;
           // Tune the transceivers the offer created; no addTransceiver here.
           primeAnswererTransceivers(pc, state.localStream);
           const answer = await pc.createAnswer();
-          answer.sdp = mungeSdpForHighBitrate(answer.sdp, bitrateKbps, els.chkProAudio.checked);
+          answer.sdp = mungeSdpForHighBitrate(answer.sdp, 0, els.chkProAudio.checked);
           await pc.setLocalDescription(answer);
           if (!isCurrentPeerSession(session)) return;
           const gatheredAll = await waitForIceGatheringManual(pc);
@@ -4276,18 +4649,18 @@
           const fits = await manualCodeQr(els.manualAnswerQr, code, owns);
           if (!owns()) return;
           // Never overwrite an actually connected session's status.
-          const partial = gatheredAll ? '' : '（候选收集未完全完成，已用部分候选；若连接失败请重试生成）';
+          const partial = gatheredAll ? '' : t('manual.partial.ice');
           manualShowHint(els.manualAnswerHint,
-            (fits ? '二维码已生成（适合扫码）' : 'SDP 较大，二维码装不下，请用文本复制传递') + partial);
-          if (!session.connected) setGlobalStatus('手动信令：应答码已生成，请回传给对方', 'warn');
+            (fits ? t('manual.answer.qr.ok') : t('manual.answer.qr.big')) + partial);
+          if (!session.connected) setGlobalStatus('manual.answer.generated', 'warn');
         } catch (err) {
           if (!owns()) return;
           const msg = err && err.message || String(err);
-          const hint = msg === 'corrupted' ? '码已损坏，请让对方重发'
-            : msg === 'unsupported-version' ? '版本不匹配'
-            : msg === 'code-too-large' || msg === 'decompressed-too-large' ? '码超出大小上限'
-            : msg === 'bad-envelope' || msg === 'bad-kind' ? '码内容无效'
-            : '解析失败：' + msg;
+          const hint = msg === 'corrupted' ? t('manual.error.corrupted')
+            : msg === 'unsupported-version' ? t('manual.error.version')
+            : msg === 'code-too-large' || msg === 'decompressed-too-large' ? t('manual.error.toolarge')
+            : msg === 'bad-envelope' || msg === 'bad-kind' ? t('manual.error.invalid')
+            : t('manual.error.parse', { msg });
           manualShowHint(els.manualAnswerHint, hint, 'err');
         }
       }
@@ -4303,16 +4676,16 @@
           const obj = await decodeManualCode(els.manualAnswerCode.value);
           if (!obj || obj.kind !== 'answer' || !obj.answer || !obj.answer.sdp || !obj.offerId || !obj.from) throw new Error('bad-kind');
           if (obj.room !== await roomFingerprint(state.roomId)) {
-            manualShowHint(els.manualOfferHint, '应答码属于另一个房间，已拒绝', 'err');
+            manualShowHint(els.manualOfferHint, t('manual.error.answer.wrongroom'), 'err');
             return;
           }
           const pending = state.manualPending;
           if (!pending || pending.offerId !== obj.offerId) {
-            manualShowHint(els.manualOfferHint, '该应答码与当前邀请不匹配（可能已重置或重新生成过邀请码）', 'err');
+            manualShowHint(els.manualOfferHint, t('manual.error.mismatch'), 'err');
             return;
           }
           if (obj.to !== state.peerId) {
-            manualShowHint(els.manualOfferHint, '应答码不是发给本机的', 'err');
+            manualShowHint(els.manualOfferHint, t('manual.error.notforme'), 'err');
             return;
           }
           if (!owns()) return;
@@ -4324,8 +4697,7 @@
           // offerer's sendrecv slots with the intended current stream
           // (replaceTrack only, no new m-lines), covering capture that
           // started/stopped while the invite was pending.
-          const bitrateKbps = parseInt(els.selBitrate.value, 10) || 20000;
-          const answerSdp = mungeSdpForHighBitrate(obj.answer.sdp, bitrateKbps, els.chkProAudio.checked);
+          const answerSdp = mungeSdpForHighBitrate(obj.answer.sdp, 0, els.chkProAudio.checked);
           const session = bindPeerSession(obj.from, pending.pc, pending.dcCtrl, 'outbound', true);
           clearTimeout(pending.timer);
           await pending.pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
@@ -4336,7 +4708,7 @@
               if (!isCurrentPeerSession(session)) return;
               if (!session.connected && pending.pc.iceConnectionState !== 'connected' &&
                 pending.pc.iceConnectionState !== 'completed') {
-                triggerP2pFailure(session, 'ICE 打洞超时 (15s)');
+                triggerP2pFailure(session, t('p2p.timeout'));
               }
             }, P2P_CONNECT_TIMEOUT_MS);
           }
@@ -4347,16 +4719,16 @@
           els.manualAnswerQr.classList.add('hidden');
           // Connected peers must not see their status clobbered: only announce
           // the handover phase when this session is not already live.
-          manualShowHint(els.manualOfferHint, session.connected ? '' : '应答已应用，正在建立 P2P 连接…');
-          if (!session.connected) setGlobalStatus('手动信令：握手完成，正在 P2P 打洞…', 'warn');
+          manualShowHint(els.manualOfferHint, session.connected ? '' : t('manual.answer.applying'));
+          if (!session.connected) setGlobalStatus('manual.handover', 'warn');
         } catch (err) {
           if (!owns()) return;
           const msg = err && err.message || String(err);
-          const hint = msg === 'corrupted' ? '码已损坏，请让对方重发'
-            : msg === 'unsupported-version' ? '版本不匹配'
-            : msg === 'code-too-large' || msg === 'decompressed-too-large' ? '码超出大小上限'
-            : msg === 'bad-envelope' || msg === 'bad-kind' ? '码内容无效'
-            : '解析失败：' + msg;
+          const hint = msg === 'corrupted' ? t('manual.error.corrupted')
+            : msg === 'unsupported-version' ? t('manual.error.version')
+            : msg === 'code-too-large' || msg === 'decompressed-too-large' ? t('manual.error.toolarge')
+            : msg === 'bad-envelope' || msg === 'bad-kind' ? t('manual.error.invalid')
+            : t('manual.error.parse', { msg });
           // Preserve the pending invite; only show the error.
           manualShowHint(els.manualOfferHint, hint, 'err');
         }
@@ -4369,17 +4741,59 @@
         const hadPending = !!state.manualPending;
         manualDiscardInvite();
         if (hadPending && !hasConnectedPeer()) {
-          setGlobalStatus('手动信令：已重置，请重新生成并交换邀请码', 'warn');
+          setGlobalStatus('manual.reset.status', 'warn');
         } else if (hadPending) {
-          showToast('邀请已重置；已有成员保持在线', 'ok');
+          showToast(t('manual.reset.kept'), 'ok');
         } else {
-          showToast('没有未完成的邀请可重置', 'warn');
+          showToast(t('manual.reset.none'), 'warn');
         }
       }
 
       // ============================================================
       // 11. Routing & View Management
       // ============================================================
+      // Mode texts (HUD chip, card title, placeholders) for the current mode;
+      // also the re-render path on language change.
+      function renderModeTexts(m) {
+        els.receiverMonitorCard.classList.toggle('hidden', m !== 'push');
+        if (m === 'push') renderReceiverMonitors();
+        if (m === 'home') {
+          els.controlsCardTitle.textContent = t('controls.push');
+          els.hudRoleChip.textContent = 'MODE';
+          els.placeholderTitle.textContent = t('ph.default.title');
+          els.placeholderSub.textContent = t('ph.default.sub');
+        } else if (m === 'push') {
+          els.hudRoleChip.textContent = t('hud.room');
+          els.controlsCardTitle.textContent = t('controls.push');
+          els.pushControlsWrap.classList.remove('hidden');
+          els.viewControlsWrap.classList.add('hidden');
+          els.placeholderTitle.textContent = t('ph.push.title');
+          els.placeholderSub.textContent = t('ph.push.sub');
+        } else if (m === 'view') {
+          els.hudRoleChip.textContent = state.cleanMode ? t('hud.view.clean') : t('hud.view');
+          els.controlsCardTitle.textContent = t('controls.view');
+          els.pushControlsWrap.classList.add('hidden');
+          els.viewControlsWrap.classList.remove('hidden');
+          els.placeholderTitle.textContent = t('ph.view.title');
+          if (state.signalMethod === 'manual') {
+            els.placeholderSub.textContent = t('ph.view.sub.manual');
+          } else if (state.signalMethod === AUTO_METHOD) {
+            els.placeholderSub.textContent = t('ph.view.sub.auto');
+          } else if (state.signalMethod === 'mqtt' || state.signalMethod === 'nostr') {
+            els.placeholderSub.textContent = t('ph.view.sub.mqtt', { name: (state.signalMethod === 'mqtt' ? t('method.mqtt') : t('method.nostr')) });
+          } else {
+            els.placeholderSub.textContent = t('ph.view.sub.tracker');
+          }
+        } else if (m === 'file') {
+          els.hudRoleChip.textContent = t('hud.file');
+          els.controlsCardTitle.textContent = t('controls.file');
+          els.pushControlsWrap.classList.remove('hidden');
+          els.viewControlsWrap.classList.add('hidden');
+          els.placeholderTitle.textContent = t('ph.file.title');
+          els.placeholderSub.textContent = t('ph.file.sub');
+        }
+      }
+
       function buildShareUrls(roomId) {
         const base = window.location.href.split('#')[0];
         const signalSuffix = state.signalMethod && state.signalMethod !== 'tracker'
@@ -4432,7 +4846,7 @@
           els.landingView.classList.remove('hidden');
           els.studioView.classList.add('hidden');
           els.leaveRoomBtn.classList.add('hidden');
-          setGlobalStatus('就绪', '');
+          setGlobalStatus('status.ready', '');
           els.trackerStatusCard.classList.remove('hidden'); // Tracker is the default option card on home
           els.signalStatusCard.classList.add('hidden');
           els.manualPanel.classList.add('hidden');
@@ -4456,36 +4870,7 @@
         els.obsUrlInput.value = urls.obs;
         els.viewUrlInput.value = urls.view;
 
-        if (mode === 'push') {
-          els.hudRoleChip.textContent = 'ROOM · 多人推流与同屏';
-          els.controlsCardTitle.textContent = '媒体采集与高码率参数';
-          els.pushControlsWrap.classList.remove('hidden');
-          els.viewControlsWrap.classList.add('hidden');
-          els.placeholderTitle.textContent = '尚未开启画面采集';
-          els.placeholderSub.textContent = '点击下方“开启摄像头”或“共享屏幕”，即可向远端超高清直推；也可以直接用右侧传文件。';
-        } else if (mode === 'view') {
-          els.hudRoleChip.textContent = clean ? 'OBS · 纯净拉流' : 'VIEW · 拉流端';
-          els.controlsCardTitle.textContent = '拉流播放控制';
-          els.pushControlsWrap.classList.add('hidden');
-          els.viewControlsWrap.classList.remove('hidden');
-          els.placeholderTitle.textContent = '正在等待推流端接入…';
-          if (state.signalMethod === 'manual') {
-            els.placeholderSub.textContent = '手动码模式：用右侧「手动信令码」面板与推流端交换邀请/应答码，完成后自动 P2P 直连。';
-          } else if (state.signalMethod === AUTO_METHOD) {
-            els.placeholderSub.textContent = '自动并行信令：Tracker + MQTT + Nostr 三路同时寻址，任一路连通即可 P2P 直连。';
-          } else if (state.signalMethod === 'mqtt' || state.signalMethod === 'nostr') {
-            els.placeholderSub.textContent = `正在通过 ${state.signalMethod === 'mqtt' ? 'MQTT' : 'Nostr'} 信令节点等待推流端进入同一房间，进入后自动 P2P 直连。`;
-          } else {
-            els.placeholderSub.textContent = '已向多个公共 Tracker 广播房间 Hash，推流端进入同一房间后将自动 P2P 直连。';
-          }
-        } else if (mode === 'file') {
-          els.hudRoleChip.textContent = 'FILE · 纯文件快传';
-          els.controlsCardTitle.textContent = '纯文件传输模式（可随时追加视频流）';
-          els.pushControlsWrap.classList.remove('hidden');
-          els.viewControlsWrap.classList.add('hidden');
-          els.placeholderTitle.textContent = '纯 P2P 文件传输模式';
-          els.placeholderSub.textContent = '把右侧“普通观看 / 文件互传链接”发给对方，连上后直接在右侧拖入文件即可高速互传。';
-        }
+        renderModeTexts(mode);
 
         updateFileChannelBadge();
         startStatsLoop();
@@ -4496,7 +4881,7 @@
         runRoomToken = state.roomId;
         if (state.signalMethod === 'manual') {
           // No signaling sockets at all; human-paced code exchange.
-          setGlobalStatus('手动信令：等待交换码…', 'warn');
+          setGlobalStatus('manual.wait.codes', 'warn');
         } else {
           // Seeking pill + discovery notice armed ONCE per room entry (shared
           // helper), before any family opens.
@@ -4548,11 +4933,11 @@
 
       els.regenRoomBtn.addEventListener('click', () => {
         els.roomInput.value = generateMnemonicToken(10);
-        showToast('已生成新的 10 词助记密钥（80-bit 熵）', 'ok');
+        showToast(t('room.regen.toast'), 'ok');
       });
 
       els.copyRoomBtn.addEventListener('click', () => {
-        copyText(els.roomInput.value.trim(), '房间密钥已复制');
+        copyText(els.roomInput.value.trim(), t('room.copied'));
       });
 
       els.startPushBtn.addEventListener('click', () => {
@@ -4563,7 +4948,7 @@
       els.startViewBtn.addEventListener('click', () => {
         const room = normalizeRoomToken(els.roomInput.value);
         if (!room) {
-          showToast('请先输入或粘贴对方的房间密钥', 'err');
+          showToast(t('room.need'), 'err');
           return;
         }
         window.location.hash = `view=${encodeURIComponent(room)}&signal=${encodeURIComponent(els.signalSelect.value)}`;
@@ -4617,12 +5002,12 @@
         raw.split('\n').forEach((line, idx) => {
           const s = line.trim();
           if (!s) return; // blank lines skipped
-          if (s.includes('#')) { bad.push(`第 ${idx + 1} 行不应包含 # 片段：${s.slice(0, 60)}`); return; }
-          if (!/^wss?:\/\//.test(s)) { bad.push(`第 ${idx + 1} 行只支持 ws:// 或 wss:// 地址：${s.slice(0, 60)}`); return; }
+          if (s.includes('#')) { bad.push(t('nodes.err.hash', { n: idx + 1, line: s.slice(0, 60) })); return; }
+          if (!/^wss?:\/\//.test(s)) { bad.push(t('nodes.err.scheme', { n: idx + 1, line: s.slice(0, 60) })); return; }
           let u;
-          try { u = new URL(s); } catch (_) { bad.push(`第 ${idx + 1} 行不是有效的 URL：${s.slice(0, 60)}`); return; }
-          if (u.username || u.password) { bad.push(`第 ${idx + 1} 行不应包含用户名/密码：${s.slice(0, 60)}`); return; }
-          if (!u.hostname) { bad.push(`第 ${idx + 1} 行缺少主机名：${s.slice(0, 60)}`); return; }
+          try { u = new URL(s); } catch (_) { bad.push(t('nodes.err.url', { n: idx + 1, line: s.slice(0, 60) })); return; }
+          if (u.username || u.password) { bad.push(t('nodes.err.creds', { n: idx + 1, line: s.slice(0, 60) })); return; }
+          if (!u.hostname) { bad.push(t('nodes.err.host', { n: idx + 1, line: s.slice(0, 60) })); return; }
           const key = u.href;
           if (seen.has(key)) return; // dedupe on canonical URL, first wins
           seen.add(key);
@@ -4677,8 +5062,8 @@
         const hasRoute = state.mode !== 'home' && state.signalMethod !== 'manual';
         els.signalApplyBtn.classList.toggle('hidden', !hasRoute);
         els.signalApplyHint.textContent = hasRoute
-          ? '「应用已保存节点」会按当前信令方式重新寻址；已建立的 P2P 会话保持连接。'
-          : (state.mode === 'home' ? '进入房间后可在此应用已保存的节点列表。' : '手动码模式不连任何信令服务器，没有可应用的节点。');
+          ? t('nodes.apply.hint.room')
+          : (state.mode === 'home' ? t('nodes.apply.hint.home') : t('nodes.apply.hint.manual'));
       }
 
       let panelLoadSeq = 0; // Invalidate stale async fills after close/reopen
@@ -4707,7 +5092,7 @@
             const r = panelRefs(def);
             setGroupEnabled(def, false); // Stay locked until defaults exist; reopen retries
             signalFeedback(r.feedback,
-              `默认节点来自 signaling.js，模块未能加载：${String(err && err.message || err).slice(0, 120)}。已保存的自定义列表仍会在房间内生效。`,
+              t('nodes.err.module', { msg: String(err && err.message || err).slice(0, 120) }),
               'err');
           });
         });
@@ -4728,17 +5113,17 @@
         const list = parseEndpointLines(r.input.value, r.feedback);
         if (!list) return; // Atomic reject: nothing persisted
         if (!list.length) {
-          signalFeedback(r.feedback, '至少需要一个有效节点；要回到默认列表请用「恢复默认」。', 'err');
+          signalFeedback(r.feedback, t('nodes.need.one'), 'err');
           return;
         }
         try {
           localStorage.setItem(def.storageKey, JSON.stringify(list));
         } catch (err) {
-          signalFeedback(r.feedback, `保存失败（浏览器存储不可用）：${String(err && err.message || err).slice(0, 80)}`, 'err');
+          signalFeedback(r.feedback, t('nodes.save.failed', { msg: String(err && err.message || err).slice(0, 80) }), 'err');
           return;
         }
         r.input.value = list.join('\n'); // normalized/deduped list, AFTER the write
-        signalFeedback(r.feedback, `已保存 ${list.length} 个节点到本浏览器。`, 'ok');
+        signalFeedback(r.feedback, t('nodes.saved', { n: list.length }), 'ok');
       }
 
       // Restore = REMOVE the group's storage override and show the CURRENT
@@ -4750,7 +5135,7 @@
         const defaults = panelDefaultsFor(def);
         r.input.value = defaults.join('\n');
         signalFeedback(r.feedback,
-          defaults.length ? `已移除自定义列表，显示当前默认（${defaults.length} 个节点）；保存或应用后生效。` : '模块未提供默认节点。',
+          defaults.length ? t('nodes.restore.ok', { n: defaults.length }) : t('nodes.restore.empty'),
           defaults.length ? 'ok' : 'err');
       }
 
@@ -4775,12 +5160,12 @@
       els.manualApplyOfferBtn.addEventListener('click', () => manualApplyOfferCode());
       els.manualApplyAnswerBtn.addEventListener('click', () => manualApplyAnswerCode());
       els.manualCopyOfferBtn.addEventListener('click', () => {
-        if (els.manualOfferCode.value) copyText(els.manualOfferCode.value, '邀请码已复制');
-        else showToast('请先生成邀请码', 'err');
+        if (els.manualOfferCode.value) copyText(els.manualOfferCode.value, t('manual.offer.copied'));
+        else showToast(t('manual.need.offer'), 'err');
       });
       els.manualCopyAnswerBtn.addEventListener('click', () => {
-        if (els.manualAnswerCode.value) copyText(els.manualAnswerCode.value, '应答码已复制');
-        else showToast('应答码会在应用对方邀请码后自动生成', 'warn');
+        if (els.manualAnswerCode.value) copyText(els.manualAnswerCode.value, t('manual.answer.copied'));
+        else showToast(t('manual.need.answer.yet'), 'warn');
       });
       els.manualResetBtn.addEventListener('click', () => manualReset());
 
@@ -4789,29 +5174,45 @@
       els.btnStartScreen.addEventListener('click', () => startMedia('screen'));
       els.btnStopMedia.addEventListener('click', () => {
         stopLocalMedia();
-        showToast('已停止本地采集', 'ok');
+        showToast(t('capture.stopped'), 'ok');
       });
 
       els.btnToggleMute.addEventListener('click', () => {
         if (!state.localStream) return;
         state.isMuted = !state.isMuted;
-        state.localStream.getAudioTracks().forEach((t) => { t.enabled = !state.isMuted; });
-        els.btnToggleMute.textContent = state.isMuted ? '取消静音' : '静音麦克风';
+        state.localStream.getAudioTracks().forEach((track) => { track.enabled = !state.isMuted; });
+        els.btnToggleMute.textContent = state.isMuted ? t('btn.unmute') : t('btn.mute');
       });
 
       els.btnToggleCam.addEventListener('click', () => {
         if (!state.localStream) return;
         state.isCamOff = !state.isCamOff;
-        state.localStream.getVideoTracks().forEach((t) => { t.enabled = !state.isCamOff; });
-        els.btnToggleCam.textContent = state.isCamOff ? '恢复画面' : '暂停画面';
+        state.localStream.getVideoTracks().forEach((track) => { track.enabled = !state.isCamOff; });
+        els.btnToggleCam.textContent = state.isCamOff ? t('btn.cam.resume') : t('btn.cam.pause');
       });
 
-      // Hot-update bitrate / fps / hint without reconnecting
-      [els.selBitrate, els.selFps, els.selHint].forEach((sel) => {
-        sel.addEventListener('change', () => {
-          state.peers.forEach((s) => applyLiveSenderBitrate(s.pc));
-          showToast(`已热更新推流参数 (${(parseInt(els.selBitrate.value, 10) / 1000).toFixed(0)} Mbps)`, 'ok');
-        });
+      // Live quality edits: resolution/fps target the active capture,
+      // bitrate caps negotiated senders, hint retargets tracks + senders.
+      els.selResolution.addEventListener('change', () => {
+        applyCaptureConstraints();
+      });
+      els.selFps.addEventListener('change', () => {
+        applyCaptureConstraints();
+        state.peers.forEach((s) => applyLiveSenderBitrate(s.pc));
+      });
+      els.selHint.addEventListener('change', () => {
+        applyContentHintToAllLocalTracks();
+        state.peers.forEach((s) => applyLiveSenderBitrate(s.pc));
+      });
+      els.selBitrate.addEventListener('change', async () => {
+        const { writes, failed } = await applySelectedBitrateNow();
+        if (failed > 0) {
+          showToast(t('settings.bitrate.rejected', { n: selectedVideoBitrateKbps() / 1000 }), 'err');
+        } else if (writes === 0) {
+          showToast(t('capture.wait.connection'), 'warn');
+        } else {
+          showToast(t('settings.bitrate.applied', { n: selectedVideoBitrateKbps() / 1000 }), 'ok');
+        }
       });
 
       // Multi-tile grid actions (Pin / Per-tile Mute)
@@ -4827,7 +5228,7 @@
           const v = tile && tile.querySelector('video');
           if (v) {
             v.muted = !v.muted;
-            muteBtn.textContent = v.muted ? '取消静音' : '静音';
+            muteBtn.textContent = v.muted ? t('tile.unmute') : t('tile.mute');
           }
         }
       });
@@ -4838,7 +5239,7 @@
           v.muted = false;
           v.play().catch(() => {});
         });
-        showToast('已尝试恢复所有远端有声播放', 'ok');
+        showToast(t('view.unmuted.toast'), 'ok');
       });
 
       els.btnFullscreen.addEventListener('click', () => {
@@ -4850,7 +5251,7 @@
           els.videoGrid.querySelector('.video-tile:not(#tile_local) video') ||
           els.videoGrid.querySelector('video');
         if (document.pictureInPictureEnabled && targetVideo && targetVideo.requestPictureInPicture) {
-          targetVideo.requestPictureInPicture().catch(() => showToast('当前无法开启画中画', 'err'));
+          targetVideo.requestPictureInPicture().catch(() => showToast(t('view.pip.fail'), 'err'));
         }
       });
 
@@ -4876,11 +5277,11 @@
       function beginSignalingSeek(runId) {
         if (hasConnectedPeer()) return;
         if (state.signalMethod === AUTO_METHOD) {
-          setGlobalStatus('自动并行信令：Tracker + MQTT + Nostr 三路寻址中…', 'warn');
+          setGlobalStatus('status.connecting.auto', 'warn');
         } else if (state.signalMethod === 'mqtt' || state.signalMethod === 'nostr') {
-          setGlobalStatus(`正在通过 ${state.signalMethod === 'mqtt' ? 'MQTT' : 'Nostr'} 信令寻址…`, 'warn');
+          setGlobalStatus('status.connecting.encrypted', 'warn', { nameKey: state.signalMethod === 'mqtt' ? 'method.mqtt' : 'method.nostr' });
         } else {
-          setGlobalStatus('正在通过多 Tracker 寻址…', 'warn');
+          setGlobalStatus('status.connecting.tracker', 'warn');
         }
         armDiscoveryNotice(runId);
       }
@@ -4905,8 +5306,8 @@
         els.p2pErrorOverlay.classList.add('hidden');
         if (state.signalMethod === 'manual') {
           manualDiscardInvite();
-          setGlobalStatus('手动信令：已重置，请重新生成并交换邀请码', 'warn');
-          showToast('手动模式无服务器可重连，请重新交换邀请码', 'ok');
+          setGlobalStatus('manual.reset.status', 'warn');
+          showToast(t('manual.no.reconnect'), 'ok');
           return;
         }
         // One bump invalidates the old run, then ONE shared close of every
@@ -4922,16 +5323,16 @@
         const stillOwnsRun = () => isCurrentRun(runId) && roomTokenForRun(runId) === state.roomId;
         if (state.signalMethod === 'mqtt' || state.signalMethod === 'nostr') {
           await startEncryptedRoom(state.signalMethod, runId);
-          if (stillOwnsRun()) showToast(`正在重新发起 ${state.signalMethod === 'mqtt' ? 'MQTT' : 'Nostr'} 握手…`, 'ok');
+          if (stillOwnsRun()) showToast(t('reconnect.encrypted', { name: (state.signalMethod === 'mqtt' ? t('method.mqtt') : t('method.nostr')) }), 'ok');
           return;
         }
         if (state.signalMethod === AUTO_METHOD) {
           startAutoSignaling(runId);
-          if (stillOwnsRun()) showToast('正在重新发起三路并行握手（Tracker + MQTT + Nostr）…', 'ok');
+          if (stillOwnsRun()) showToast(t('reconnect.auto'), 'ok');
           return;
         }
         await startTrackers(runId);
-        if (stillOwnsRun()) showToast('正在重新发起多 Tracker 握手…', 'ok');
+        if (stillOwnsRun()) showToast(t('reconnect.tracker'), 'ok');
       }
 
       els.btnReconnectView.addEventListener('click', () => {
@@ -4947,8 +5348,8 @@
       });
 
       // Copy URLs
-      els.copyObsUrlBtn.addEventListener('click', () => copyText(els.obsUrlInput.value, 'OBS 纯净拉流链接已复制'));
-      els.copyViewUrlBtn.addEventListener('click', () => copyText(els.viewUrlInput.value, '观看与文件互传链接已复制'));
+      els.copyObsUrlBtn.addEventListener('click', () => copyText(els.obsUrlInput.value, t('share.copied.obs')));
+      els.copyViewUrlBtn.addEventListener('click', () => copyText(els.viewUrlInput.value, t('share.copied.view')));
 
       // File Drop & Input
       els.fileDropZone.addEventListener('click', () => els.fileInput.click());
@@ -4978,8 +5379,8 @@
       els.transferList.addEventListener('click', (ev) => {
         const btn = ev.target.closest('[data-dl]');
         if (!btn) return;
-        const t = state.transfers.get(btn.getAttribute('data-dl'));
-        if (t && t.blobUrl) triggerDownload(t.blobUrl, t.name);
+        const item = state.transfers.get(btn.getAttribute('data-dl'));
+        if (item && item.blobUrl) triggerDownload(item.blobUrl, item.name);
       });
 
       // Hash change listener
@@ -4993,7 +5394,7 @@
       const themeToggleBtn = $('themeToggleBtn');
       function applyTheme(mode) {
         document.body.setAttribute('data-mode', mode);
-        if (themeToggleBtn) themeToggleBtn.textContent = mode === 'night' ? '昼' : '夜';
+        if (themeToggleBtn) themeToggleBtn.textContent = t(mode === 'night' ? 'theme.day' : 'theme.night');
         try { localStorage.setItem(THEME_STORAGE_KEY, mode); } catch (_) {}
       }
       if (themeToggleBtn) {
@@ -5006,6 +5407,13 @@
         const savedTheme = localStorage.getItem(THEME_STORAGE_KEY);
         if (savedTheme === 'night' || savedTheme === 'day') applyTheme(savedTheme);
       } catch (_) {}
+
+      // ===== Language selection =====
+      els.languageSelect.value = getLanguage();
+      els.languageSelect.addEventListener('change', () => {
+        setLanguage(els.languageSelect.value); // vdonzsi:langchange → re-render + state re-labels
+      });
+      document.addEventListener('vdonzsi:langchange', renderI18nStatefulUI);
 
       // ============================================================
       // 13. Init

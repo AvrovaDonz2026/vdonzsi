@@ -6,7 +6,7 @@
 
 | 维度 | 设计决策 | 理由 | 
 | ----- | ----- | ----- | 
-| **部署形态** | 静态三件套（`index.html`、`signaling.js`、`vendor/`，零构建） | 新房间默认自动并行会用到 `signaling.js` 与其自带资源。三件套一起放到 HTTPS 静态托管并保持相对路径。Tracker 单独路径仍只用页面本身。 |
+| **部署形态** | 静态四件套（`index.html`、`i18n.js`、`signaling.js`、`vendor/`，零构建） | 新房间默认自动并行会用到 `signaling.js` 与其自带资源；`i18n.js` 负责界面中英文切换。四件套一起放到 HTTPS 静态托管并保持相对路径。Tracker 单独路径仍只用页面本身。 |
 | **信令机制** | 新房间默认三路并行握手（多 Tracker 加 MQTT 加 Nostr） | 新链接默认带 `&signal=auto` 并同时打开三条信令。任意一条可用就能完成握手，旧链接不带参数时仍走多 Tracker。手动码保持独立路径不参与并行。 |
 | **房间隐私** | 10 词助记密钥（256 词库 / 80-bit 熵）存入 URL `#hash` | 兼顾高熵防碰撞与口播/手输可读性（自动兼容空格与连字符）；Hash 不发往静态托管服务器，本地归一化后 SHA-1 哈希为 `info_hash` 再上公网 Tracker。 | 
 | **NAT 穿透策略** | 仅公共 STUN，**禁用 TURN**，失败显式报错 | 保持绝对零服务器带宽成本；15 秒 ICE Watchdog 超时或 `failed` 时明确提示“P2P 直连失败”及本地候选诊断。 | 
@@ -80,7 +80,7 @@ URL Hash 增加 `signal=mqtt|nostr|manual|auto` 字段并随分享链接传播�
 
 浏览器 WebRTC 默认面向普通视频会议（通常限制在 2\~4 Mbps、开启语音频段降噪）。为了达到 VDO.Ninja 级别的广电/导播画质，采用**四层叠加调优**：
 
-1. **采集层约束**：支持 4K / 2K / 1080p 与 60/120 FPS；开启 **Pro 音频模式**时显式关闭 `echoCancellation`、`noiseSuppression`、`autoGainControl`，保留双声道 48 kHz 原始立体声。
+1. **采集层约束**：支持 4K / 2K / 1080p 与 60/120 FPS；界面里的分辨率 / 帧率是请求目标，实际采集值以 `getSettings()` 回读为准。开启 **Pro 音频模式**时显式关闭 `echoCancellation`、`noiseSuppression`、`autoGainControl`，保留双声道 48 kHz 原始立体声。
 
 2. **SDP Munging（协商期解锁上限）**：
 
@@ -96,7 +96,8 @@ URL Hash 增加 `signal=mqtt|nostr|manual|auto` 字段并随分享链接传播�
 
 4. **推流期实时热调参**：
 
-   * 通过 `RTCRtpSender.setParameters()` 动态修改 `maxBitrate`（最高 50 Mbps）、`maxFramerate`、`scaleResolutionDownBy: 1` 及 `degradationPreference: 'maintain-resolution'`，**切换码率无需断线重连**。
+   * 通过 `RTCRtpSender.setParameters()` 动态修改 `maxBitrate`（最高 50 Mbps）、`maxFramerate`、`scaleResolutionDownBy: 1` 及 `degradationPreference: 'maintain-resolution'`，**切换码率 / 帧率上限无需断线重连**；码率是发送上限，不等于实测网络速率。
+   * 分辨率 / 帧率变更会尝试应用到当前摄像头或屏幕轨道（浏览器支持 `applyConstraints()` 时原地生效）；编码偏好仍按现有协商路径，在下次协商 / 连接时生效。
 
 ### 3.3 显式 P2P 打洞失败检测（No-TURN 策略）
 
@@ -128,7 +129,7 @@ URL Hash 增加 `signal=mqtt|nostr|manual|auto` 字段并随分享链接传播�
 
 ### 一键静态托管
 
-把仓库中的 `index.html`、`signaling.js` 与 `vendor/` 目录一起推送到以下任意平台即可（**必须使用 HTTPS**，否则浏览器会禁用摄像头与屏幕采集 API；三者的相对路径必须保持不变，MQTT / Nostr 模式与手动二维码依赖旁路的 `signaling.js` 及其自带资源）：
+把仓库中的 `index.html`、`i18n.js`、`signaling.js` 与 `vendor/` 目录一起推送到以下任意平台即可（**必须使用 HTTPS**，否则浏览器会禁用摄像头与屏幕采集 API；四者的相对路径必须保持不变，`i18n.js` 提供界面语言切换，MQTT / Nostr 模式与手动二维码依赖旁路的 `signaling.js` 及其自带资源）：
 
 * **GitHub Pages**：仓库 Settings → Pages → 指向根目录。
 
