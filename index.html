@@ -1462,6 +1462,17 @@
       const SIGNAL_METHODS = ['tracker', 'mqtt', 'nostr', 'manual'];
       const AUTO_METHOD = 'auto'; // signal=auto: Tracker + MQTT + Nostr concurrently; manual stays zero-socket
       const AUTO_ENCRYPTED_METHODS = ['mqtt', 'nostr']; // one logical envelope, two transports
+
+      // --- Trickle ICE constants (early-SDP over the encrypted envelopes) ---
+      const TRICKLE_SUP = 'ti';            // sup bit: early-SDP supported in BOTH directions
+      const TRICKLE_FLUSH_MS = 100;        // coalescing window for candidate batches
+      const TRICKLE_MAX_CANDS = 64;        // cumulative prefix cap (sender stop, receiver reject)
+      const TRICKLE_MAX_CAND_CHARS = 2048; // per-candidate SDP attribute length guard
+      // ~1 KiB envelope headroom under the 36 KiB decoded plaintext seal
+      // bound: each local toJSON record is budgeted ONCE at append (2x its
+      // JSON UTF-8 bytes + separator covers JSON-in-JSON escaping), and
+      // signalSend stringifies each emitted snapshot exactly once.
+      const TRICKLE_CAND_BUDGET_CHARS = 34000;
       const HELLO_TTL_MS = 25000; // Presence replay window; mirrors the 25s hello cadence
 
       // ============================================================
@@ -2031,6 +2042,10 @@
             const m = ev.candidate.candidate.match(/typ\s+(\w+)/);
             if (m) gatheredTypes.add(m[1]);
           }
+          // Trickle sender hook: _candSink is attached BEFORE
+          // setLocalDescription on negotiated trickle attempts only; always
+          // null on legacy tracker / manual / filePc PCs (no behavior change).
+          if (pc._candSink) pc._candSink(ev);
         });
 
         pc._gatheredTypes = gatheredTypes;
@@ -2186,13 +2201,15 @@
         if (state.peers.has(remotePeerId)) {
           cleanupPeer(remotePeerId, state.peers.get(remotePeerId));
         }
-
         const session = {
           remotePeerId,
           pc,
           dcCtrl,
           direction,
           negotiated, // true: pre-negotiated sendrecv slots (envelope/manual) → replaceTrack; false: legacy tracker SDP → addTrack+renegotiate
+          runId: state.runId, // run that created this binding; old-run trickle is disposed on family stop
+          offerId: null, // exchange id; trickle routing key (set by accept/apply paths)
+          trickle: false, // negotiated early-SDP pair (this exchange only)
           filePc: null,
           fileChannels: new Map(), // laneIdx (0..3) -> RTCDataChannel
           incomingFiles: new Map(), // fileSeq -> TransferObj
@@ -2324,6 +2341,9 @@
         if (!session || (expectedSession && session !== expectedSession)) return;
         state.peers.delete(remotePeerId);
         clearTimeout(session.watchdog);
+        // Trickle ownership dies with the bound session: stop scheduled
+        // flushes and queued applies so nothing lingers or replays.
+        if (session.pc && session.pc._trickle) teardownTrickle(session.pc);
         try { session.dcCtrl && session.dcCtrl.close(); } catch (_) {}
         session.fileChannels.forEach((dc) => { try { dc.close(); } catch (_) {} });
         session.fileChannels.clear();
@@ -3076,6 +3096,15 @@
         state.signalHellosSeen.clear();
         state.seenOfferIds.clear();
         state.pendingSignalOffers.forEach((entry, remoteId) => discardPendingSignalOffer(remoteId, entry));
+        // Run change with surviving established peers (keepEstablished
+        // reapply): bound trickle owners of the OLD run stop scheduled flushes
+        // and queued applies WITHOUT closing their live PCs — the post-seal
+        // room guards already block cross-room sends; this disposes timers.
+        state.peers.forEach((session) => {
+          if (session.runId !== state.runId && session.pc && session.pc._trickle) {
+            teardownTrickle(session.pc);
+          }
+        });
       }
 
       async function startTrackers(runId) {
@@ -4153,6 +4182,210 @@
       // other; the higher peer only answers. Presence replays coalesce.
       const SIGNAL_OFFER_TTL_MS = 30000; // Bounded pending offer expiry for recovery
 
+      // --- Trickle ICE over the shared encrypted envelope engine ---
+      // Negotiated per pair via one additive capability bit: hello/offer/answer
+      // carry sup:'ti' only when BOTH ends advertised it. A trickle pair sends
+      // a candidate-free initial SDP and exchanges candidates as cumulative
+      // monotonic prefixes in a single 'ice' envelope type; legacy peers never
+      // see the bit and keep full-SDP handshakes with the existing gather wait.
+      // Initial SDP for a trickle pair must not embed candidates or EOC: the
+      // sender was attached before setLocalDescription, so every candidate
+      // arrives via 'ice' envelopes exactly once. One precise strip; legacy
+      // envelopes keep their SDP verbatim.
+      function stripIceForTrickleSdp(sdp) {
+        return sdp.replace(/^a=(?:candidate:[^\r\n]*|end-of-candidates)(?:\r?\n|$)/gm, '');
+      }
+
+      // Per-attempt trickle state lives ON the PC: the SAME object flows from
+      // pending (state.pendingSignalOffers) to bound (state.peers) through the
+      // synchronous keepPc handoff — no state copying between owners.
+      function attachTrickleSender(pc, remoteId, offerId) {
+        if (pc._trickle) return pc._trickle;
+        const st = {
+          pc, remoteId, offerId,         // addressing of THIS exchange
+          cands: [],                     // accepted local candidates: stable monotonic prefix
+          budgetUsed: 0,                 // append-time plaintext budget accounting
+          sentLen: 0,                    // prefix length covered by the last emitted snapshot
+          sentComplete: false,           // complete already emitted
+          gatherComplete: false,         // local candidate === null seen
+          gateOpen: false,               // both roles: flush allowed (offerer: answer
+                                         // applied; answerer: offer SRD done)
+          srdDone: false,                // remote description of this exchange resolved
+          flushTimer: null,
+          dead: false,                   // teardown/glare/cleanup/run-change marker
+          // receiver side
+          remoteCandidates: [],          // longest RECEIVED prefix (records only)
+          remoteDrained: 0,              // count applied through addIceCandidate
+          remoteComplete: false,
+          eocSent: false,
+          draining: false              // re-entrant guard for drainTrickleRemote
+        };
+        pc._trickle = st;
+
+        // SENDER: createPeerConnection's listener forwards every event here;
+        // wired BEFORE setLocalDescription, so nothing lives only in the SDP.
+        pc._candSink = (ev) => {
+          if (st.dead) return;
+          if (ev.candidate && ev.candidate.candidate) {
+            if (st.cands.length >= TRICKLE_MAX_CANDS) return;
+            const cand = ev.candidate.toJSON();
+            if (typeof cand.candidate !== 'string' || !cand.candidate ||
+                cand.candidate.length > TRICKLE_MAX_CAND_CHARS) return;
+            // Budget each record once: ~2x its JSON UTF-8 bytes + separator
+            // (JSON-in-JSON escaping headroom). Never rewrite earlier records:
+            // the accepted list stays a stable monotonic prefix.
+            const cost = 2 * new TextEncoder().encode(JSON.stringify(cand)).length + 1;
+            if (st.budgetUsed + cost > TRICKLE_CAND_BUDGET_CHARS) return;
+            st.budgetUsed += cost;
+            st.cands.push(cand);
+            scheduleTrickleFlush(st);
+          } else if (!ev.candidate) {
+            // candidate === null: GLOBAL end-of-candidates for all m-lines.
+            st.gatherComplete = true;
+            flushTrickle(st);            // final complete snapshot, immediate
+          }
+          // Per-mline empty candidate events carry no global EOC and are
+          // intentionally ignored.
+        };
+        return st;
+      }
+
+      // SENDER flush: coalesced snapshots; signalSend serializes each
+      // emitted snapshot exactly once (no double stringify here).
+      function scheduleTrickleFlush(st) {
+        if (st.dead || st.flushTimer || st.sentComplete) return;
+        st.flushTimer = setTimeout(() => {
+          st.flushTimer = null;
+          flushTrickle(st);
+        }, TRICKLE_FLUSH_MS);
+      }
+
+      function flushTrickle(st) {
+        if (st.dead || st.sentComplete) return;
+        if (!st.gateOpen) return; // gated: offerer needs the trickle answer,
+                                  // answerer its matching SRD (see call sites)
+        const total = st.cands.length;
+        if (total === st.sentLen && !st.gatherComplete) return; // nothing new
+        if (total === st.sentLen && st.sentComplete) return;
+        const complete = st.gatherComplete;
+        // Live cumulative prefix: signalSend stringifies synchronously, so no
+        // copy is needed; later appends ride the next flush.
+        sendTrickleIce(st, st.cands, complete);
+        st.sentLen = total;
+        if (complete) st.sentComplete = true;
+      }
+
+      // Send one 'ice' envelope through the shared engine. Both roles are
+      // gated (offerer: matching trickle answer applied; answerer: matching
+      // SRD done), so every snapshot here is sent by the BOUND owner —
+      // signalSend re-checks the peers identity after sealing.
+      function sendTrickleIce(st, candidates, complete) {
+        const session = state.peers.get(st.remoteId);
+        if (!session || session.pc !== st.pc) return; // no longer the bound owner
+        signalSend(AUTO_METHOD, {
+          v: 1, type: 'ice', to: st.remoteId, from: state.peerId,
+          offerId: st.offerId, candidates, complete
+        }, session);
+      }
+
+      // RECEIVER: route one 'ice' envelope to THIS run's matching exchange by
+      // owner lookup only — candidates never create a PC and never touch
+      // tracker/manual/filePc paths. Without a live owner the payload is
+      // staged bounded (the offer may still be in flight on another
+      // transport) and replayed on bind.
+      function applyTrickleIce(env) {
+        if (env.to !== state.peerId || typeof env.offerId !== 'string' || !env.offerId) return;
+        let pc = null;
+        const pending = state.pendingSignalOffers.get(env.from);
+        if (pending && pending.offerId === env.offerId && pending.pc && pending.pc._trickle) {
+          pc = pending.pc;
+        } else {
+          const session = state.peers.get(env.from);
+          if (session && session.offerId === env.offerId && session.pc && session.pc._trickle) {
+            pc = session.pc;
+          }
+        }
+        // Unmatched / stale exchange (attempt expired, replaced, or unknown):
+        // silently out of scope. Honest senders never emit candidates before
+        // their exchange exists on the receiver (see gate below), so a
+        // strictly-bounded, no-store drop cannot strand a live pair.
+        applyTrickleRecords(pc, pc._trickle, env.candidates, env.complete === true);
+      }
+
+      // Longest-RECEIVED-prefix discipline: compare against
+      // remoteCandidates.length (records), never remoteDrained (which lags
+      // while SRD/addIceCandidate is pending). Late duplicates, reordered
+      // shorter snapshots and post-EOC reports cannot regress or double-apply.
+      function applyTrickleRecords(pc, st, candidates, complete) {
+        if (!st || st.dead || st.eocSent) return;
+        if (!Array.isArray(candidates) || candidates.length > TRICKLE_MAX_CANDS) return;
+        if (candidates.length < st.remoteCandidates.length) return;
+        if (candidates.length === st.remoteCandidates.length &&
+            (st.remoteComplete || !complete)) return;
+        // A complete prefix is terminal: no longer prefix can arrive after
+        // the remote's global end-of-candidates.
+        if (st.remoteComplete) return;
+        // Validate the whole unseen suffix first, then append (reject the
+        // batch atomically on any malformed item). CandidateInit permits
+        // null sdpMid / sdpMLineIndex / usernameFragment; at least one
+        // mid-or-mline anchor must be present.
+        for (let i = st.remoteCandidates.length; i < candidates.length; i++) {
+          const c = candidates[i];
+          if (!c || typeof c.candidate !== 'string' || !c.candidate ||
+              c.candidate.length > TRICKLE_MAX_CAND_CHARS) return;
+          if (c.sdpMid != null && (typeof c.sdpMid !== 'string' || c.sdpMid.length > 8)) return;
+          if (c.sdpMLineIndex != null && (!Number.isInteger(c.sdpMLineIndex) ||
+              c.sdpMLineIndex < 0 || c.sdpMLineIndex > 63)) return;
+          if (c.usernameFragment != null &&
+              (typeof c.usernameFragment !== 'string' || c.usernameFragment.length > 256)) return;
+          if ((c.sdpMid == null || c.sdpMid === '') && c.sdpMLineIndex == null) return;
+        }
+        for (let i = st.remoteCandidates.length; i < candidates.length; i++) {
+          st.remoteCandidates.push(candidates[i]);
+        }
+        if (complete) st.remoteComplete = true;
+        drainTrickleRemote(pc, st);
+      }
+
+      // Apply the unseen suffix sequentially once this exchange's remote
+      // description is in; EOC exactly once, after the whole prefix drained.
+      // One re-entrant guard serializes overlapping snapshots (no promise
+      // chain per snapshot); unexpected PC errors surface to the console
+      // instead of being swallowed.
+      function drainTrickleRemote(pc, st) {
+        if (st.dead || st.draining) return;
+        st.draining = true;
+        (async () => {
+          while (!st.dead && st.srdDone && st.remoteDrained < st.remoteCandidates.length) {
+            try {
+              await pc.addIceCandidate(st.remoteCandidates[st.remoteDrained]);
+            } catch (err) {
+              // Malformed/inapplicable candidate is never fatal: the drain
+              // proceeds and a later prefix re-delivers the remainder.
+            }
+            st.remoteDrained++;
+          }
+          if (!st.dead && st.srdDone && st.remoteComplete &&
+              st.remoteDrained >= st.remoteCandidates.length && !st.eocSent) {
+            st.eocSent = true;
+            try { await pc.addIceCandidate(null); } catch (_) {}
+          }
+        })().catch((err) => { console.warn('trickle drain error:', err); })
+          .finally(() => { st.draining = false; });
+      }
+
+
+      // Cancel all trickle work for a PC (attempt expiry, glare, reapply,
+      // cleanup, run change): no further sends, no queued applies, no timers.
+      function teardownTrickle(pc) {
+        const st = pc._trickle;
+        if (!st) return;
+        st.dead = true;
+        if (st.flushTimer) { clearTimeout(st.flushTimer); st.flushTimer = null; }
+        pc._candSink = null;
+        pc._trickle = null;
+      }
+
       function isOffererForPair(remoteId) {
         return state.peerId < remoteId;
       }
@@ -4197,6 +4430,7 @@
       // encrypted socket of the given method group(s). Post-seal guards:
       // identity, room handle and — for per-session answers — owning session.
       async function signalSend(methods, envelope, owningSession = null) {
+        const runId = state.runId; // captured once; post-seal test uses it
         const room = state.signalRoom;
         if (!room || !isCurrentRun(state.runId)) return;
         // Accepted groups: 'auto' (both encrypted families) or one of them.
@@ -4209,12 +4443,18 @@
           return;
         }
         // Re-check AFTER sealing: room entry may have changed while we waited.
-        if (state.signalRoom !== room || !isCurrentRun(state.runId)) return;
-        if (owningSession && state.peers.get(owningSession.remotePeerId) !== owningSession) return;
+        if (state.signalRoom !== room || !isCurrentRun(runId)) return;
+        // Owner liveness, dual-kind: a bound session must still own its peer
+        // slot; a pending discovery attempt (pendingSignal) must still be the
+        // resident attempt for its remote. One post-seal guard covers BOTH —
+        // an async caller's pre-seal check alone cannot see expiry/glare.
+        if (owningSession && (owningSession.pendingSignal
+          ? state.pendingSignalOffers.get(owningSession.remoteId) !== owningSession
+          : state.peers.get(owningSession.remotePeerId) !== owningSession)) return;
         const groups = methods === AUTO_METHOD ? AUTO_ENCRYPTED_METHODS : [methods];
         groups.forEach((method) => {
           state.signalEntries.get(method)?.forEach((entry) => {
-            if (entry.runId === state.runId && entry.status === 'ok' && entry.socket) {
+            if (entry.runId === runId && entry.status === 'ok' && entry.socket) {
               const sent = entry.socket.send(sealed);
               if (!sent) console.warn('signal send dropped:', envelope.type);
             }
@@ -4254,7 +4494,10 @@
       function helloEnvelope() {
         // Bounded echo for presence: no gen, no fingerprint inside the sealed
         // room payload (AES-authenticated topic already proves the room).
-        return { v: 1, type: 'hello', from: state.peerId };
+        // sup:'ti' advertises early-SDP (send + receive) support; a build
+        // without it omits the bit, so a mixed pair always falls back to the
+        // legacy full-SDP handshake.
+        return { v: 1, type: 'hello', from: state.peerId, sup: TRICKLE_SUP };
       }
 
       async function publishHello(runId) {
@@ -4263,19 +4506,24 @@
       }
 
       function discardPendingSignalOffer(remoteId, entry, { keepPc = false } = {}) {
+        // A stale expiry must never delete a REPLACEMENT attempt for the same
+        // remote (fresh hello after expiry): identity check first. This also
+        // clears the expiry timer armed before the offer send.
+        if (state.pendingSignalOffers.get(remoteId) !== entry) return;
         clearTimeout(entry.expiry);
         state.pendingSignalOffers.delete(remoteId);
         // Envelope discovery PCs are NOT tracker pendingOffers: only real
         // tracker announce payloads live in state.pendingOffers (no fake
         // .offer bookkeeping, so prune/announce never touch them).
         if (!keepPc) {
+          teardownTrickle(entry.pc); // stops queued sends/applies; keepPc handoff keeps state
           try { entry.pc.close(); } catch (_) {}
         }
       }
 
       // Deterministic single-offerer discovery on hello (runs in auto AND
       // explicit mqtt/nostr rooms — the engine is method-agnostic).
-      function onPeerDiscovered(runId, remoteId) {
+      function onPeerDiscovered(runId, remoteId, remoteSupportsTrickle = false) {
         if (!isCurrentRun(runId)) return;
         // Hello alone is not signaling progress; the discovery notice stays
         // armed until a valid offer or answer moves the needle.
@@ -4285,6 +4533,7 @@
         const room = state.signalRoom;
         if (!room) return;
         const run = { runId, room };
+        const trickle = remoteSupportsTrickle === true; // offer sup needs BOTH ends
 
         const offerId = randomString(20);
         const pc = createPeerConnection(remoteId);
@@ -4292,30 +4541,38 @@
         addAlternateSendrecvTransceivers(pc);
         if (state.localStream) attachStreamToPc(pc, state.localStream);
 
-        const entry = { pc, dcCtrl, offerId, remoteId, createdAt: Date.now(), run };
+        const entry = { pc, dcCtrl, offerId, remoteId, createdAt: Date.now(), run, pendingSignal: true, trickle };
         state.pendingSignalOffers.set(remoteId, entry);
 
         (async () => {
           try {
+            if (trickle) attachTrickleSender(pc, remoteId, offerId); // BEFORE setLocalDescription
             const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
             offer.sdp = mungeSdpForHighBitrate(offer.sdp, 0, els.chkProAudio.checked);
             await pc.setLocalDescription(offer);
-            await waitForIceGathering(pc);
+            if (!trickle) await waitForIceGathering(pc); // legacy: unchanged bounded pre-send wait
             if (!isCurrentRun(run.runId) || state.signalRoom !== run.room || roomTokenForRun(run.runId) !== state.roomId) {
               discardPendingSignalOffer(remoteId, entry);
               return;
             }
-            await signalSend(AUTO_METHOD, {
-              v: 1, type: 'offer', to: remoteId, from: state.peerId, offerId,
-              offer: { type: 'offer', sdp: pc.localDescription.sdp }
-            });
-            // Bounded expiry: if no answer in time, free the PC so a fresh hello /
-            // retry can create a clean one (no replay of stale SDP).
+            // Owner passed so a fast trickle answer's keepPc handoff can
+            // clear the post-seal guard; expiry is armed BEFORE the send so
+            // the fastest possible answer cannot outlive it.
             entry.expiry = setTimeout(() => {
               if (state.pendingSignalOffers.get(remoteId) === entry) {
                 discardPendingSignalOffer(remoteId, entry);
               }
             }, SIGNAL_OFFER_TTL_MS);
+            await signalSend(AUTO_METHOD, {
+              v: 1, type: 'offer', to: remoteId, from: state.peerId, offerId,
+              offer: {
+                type: 'offer',
+                // Trickle pair: candidate-free initial SDP (sender attached
+                // before setLocal; candidates follow via 'ice' envelopes).
+                sdp: trickle ? stripIceForTrickleSdp(pc.localDescription.sdp) : pc.localDescription.sdp
+              },
+              ...(trickle ? { sup: TRICKLE_SUP } : {})
+            }, entry);
           } catch (err) {
             console.warn('offer generation error:', err);
             discardPendingSignalOffer(remoteId, entry);
@@ -4346,7 +4603,9 @@
           const now = Date.now();
           if (seen && now - seen < 15000) return; // Cross-endpoint coalesced
           state.signalHellosSeen.set(env.from, now);
-          onPeerDiscovered(runId, env.from);
+          // sup is evaluated per message (no cache): the 25s presence cadence
+          // refreshes whatever capability the remote actually advertised.
+          onPeerDiscovered(runId, env.from, env.sup === TRICKLE_SUP);
           // Echo hello once so the other side learns us too (coalesced by its dedup).
           signalSend(AUTO_METHOD, helloEnvelope());
           return;
@@ -4363,6 +4622,12 @@
           if (env.to !== state.peerId || !env.offerId || !env.answer || !env.answer.sdp) return;
           noteSignalingProgress(runId);
           applySignaledAnswer(runId, env);
+          return;
+        }
+
+        if (env.type === 'ice') {
+          // Candidate prefixes address ONE exchange; never create a PC here.
+          applyTrickleIce(env);
           return;
         }
       }
@@ -4437,10 +4702,23 @@
         if (!glareAcceptInboundOffer(remoteId, env.offerId)) return;
         const pc = createPeerConnection(remoteId);
         const session = bindPeerSession(remoteId, pc, null, 'inbound', true);
+        // The offer speaks for the remote: 'sup' present ⇔ early-SDP both ends.
+        const trickle = env.sup === TRICKLE_SUP;
+        session.offerId = env.offerId;
+        session.trickle = trickle;
         try {
+          if (trickle) attachTrickleSender(pc, remoteId, env.offerId); // BEFORE setLocalDescription
           const remoteSdp = mungeSdpForHighBitrate(env.offer.sdp, 0, els.chkProAudio.checked);
           await pc.setRemoteDescription({ type: 'offer', sdp: remoteSdp });
           if (!isCurrentPeerSession(session)) return;
+          // Trickle: inbound prefixes recorded during SRD drain now that this
+          // exchange's remote description is in.
+          if (trickle && pc._trickle) {
+            pc._trickle.srdDone = true;
+            pc._trickle.gateOpen = true; // answerer gate: offer SRD done
+            flushTrickle(pc._trickle);
+            drainTrickleRemote(pc, pc._trickle);
+          }
           // Tune the transceivers the offer created (do NOT add new ones before
           // SRD — that would create unassociated m-lines), then replace tracks.
           primeAnswererTransceivers(pc, state.localStream);
@@ -4448,7 +4726,7 @@
           answer.sdp = mungeSdpForHighBitrate(answer.sdp, 0, els.chkProAudio.checked);
           await pc.setLocalDescription(answer);
           if (!isCurrentPeerSession(session)) return;
-          await waitForIceGathering(pc);
+          if (!trickle) await waitForIceGathering(pc); // legacy: unchanged bounded pre-send wait
           if (!isCurrentPeerSession(session)) return;
           const room = state.signalRoom;
           if (!isCurrentRun(runId) || !room) {
@@ -4462,7 +4740,13 @@
           await signalSend(AUTO_METHOD, {
             v: 1, type: 'answer', to: remoteId, from: state.peerId,
             offerId: env.offerId,
-            answer: { type: 'answer', sdp: pc.localDescription.sdp }
+            answer: {
+              type: 'answer',
+              // Trickle pair: candidate-free initial SDP (sender attached
+              // before setLocal; candidates follow via 'ice' envelopes).
+              sdp: trickle ? stripIceForTrickleSdp(pc.localDescription.sdp) : pc.localDescription.sdp
+            },
+            ...(trickle ? { sup: TRICKLE_SUP } : {})
           }, session);
           if (!isCurrentPeerSession(session)) return;
           if (!session.connected) {
@@ -4504,14 +4788,45 @@
           discardPendingSignalOffer(remoteId, pending);
           return;
         }
+        // Trickle agreement needs BOTH ends: A offered sup (its remote hello
+        // had it) AND the answer echoes it. A non-trickle answer to an
+        // advertised trickle offer is NOT accepted as a half-trickle pair:
+        // the previous offer was candidate-free, so carrying candidates for
+        // it would be fiction. Binding requires matching capability; the
+        // pending attempt waits out its TTL and a legacy hello/offer cycle
+        // follows (old peers never advertise sup and stay legacy in both
+        // roles). If we learn the remote IS trickle-capable only after it
+        // answered without sup, forget the seen-ID so its next legacy-shaped
+        // full-SDP offer (via any route) is accepted.
+        if (pending.trickle === true && env.sup !== TRICKLE_SUP) {
+          discardPendingSignalOffer(remoteId, pending);
+          forgetSeenOfferId(remoteId, env.offerId);
+          return;
+        }
+        const trickle = pending.trickle === true;
+        // keepPc: the SAME attempt object flows pending → bound; its
+        // pc._trickle state (local prefix, received records, gate) survives
+        // untouched — no owner-to-owner copying, no orphan staging.
         discardPendingSignalOffer(remoteId, pending, { keepPc: true });
         const { pc, dcCtrl } = pending;
         const session = bindPeerSession(remoteId, pc, dcCtrl, 'outbound', true);
+        session.offerId = pending.offerId;
+        session.trickle = trickle;
         (async () => {
           try {
             const answerSdp = mungeSdpForHighBitrate(env.answer.sdp, 0, els.chkProAudio.checked);
             await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
             if (!isCurrentPeerSession(session)) return;
+            if (trickle && pc._trickle) {
+              // Gate opens: matching trickle answer accepted. The local
+              // prefix flushes now (the offerer gate was closed until this
+              // point — no orphan pre-answer candidate sends), and inbound
+              // candidates recorded during the wait drain immediately.
+              pc._trickle.srdDone = true;
+              pc._trickle.gateOpen = true;
+              flushTrickle(pc._trickle);
+              drainTrickleRemote(pc, pc._trickle);
+            }
             if (!session.connected && !hasConnectedPeer()) setGlobalStatus('status.signaling.progress', 'warn');
           } catch (err) {
             console.warn('applySignaledAnswer error:', err);
