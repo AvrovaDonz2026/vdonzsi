@@ -1058,7 +1058,7 @@
   <main class="landing-wrap" id="landingView">
     <div class="hero">
       <h1 data-i18n="hero.h1">视频房和文件直传</h1>
-      <p data-i18n="hero.p">无后端、无中继；房间密钥保存在链接里，打开即用。</p>
+      <p data-i18n="hero.p">开房后，把链接发给对方。</p>
     </div>
 
     <div class="room-box">
@@ -1067,7 +1067,7 @@
         <button class="btn btn-sm" id="regenRoomBtn" data-i18n="room.regen">重新生成密钥</button>
       </div>
       <div class="room-input-row">
-        <input type="text" class="input" id="roomInput" data-i18n-placeholder="room.input.placeholder" placeholder="输入或生成 10 个随机单词助记密钥（如 amber-cedar-linen-...）" spellcheck="false" autocomplete="off">
+        <input type="text" class="input" id="roomInput" data-i18n-placeholder="room.input.placeholder" placeholder="输入房间密钥" spellcheck="false" autocomplete="off">
         <select class="select" id="signalSelect" style="max-width: 230px;" data-i18n-title="signal.select.title" title="选择信令方式">
           <option value="auto" selected data-i18n="signal.auto">信令：自动并行（Tracker + MQTT + Nostr）</option>
           <option value="tracker" data-i18n="signal.tracker">信令：多 Tracker</option>
@@ -1081,20 +1081,20 @@
 
     <div class="mode-grid">
       <div class="mode-card">
-        <h3 data-i18n="card1.h3">多人视频房 / 推流 (Room)</h3>
-        <p data-i18n="card1.p">多人同屏视频，摄像头或屏幕采集，可同时传文件。</p>
+        <h3 data-i18n="card1.h3">视频房</h3>
+        <p data-i18n="card1.p">开摄像头或共享屏幕。</p>
         <button class="btn btn-primary" id="startPushBtn" data-i18n="card1.btn">进入视频房</button>
       </div>
 
       <div class="mode-card">
-        <h3 data-i18n="card2.h3">拉流观看 / OBS 接入 (View)</h3>
-        <p data-i18n="card2.p">接收远端画面，可复制纯净链接贴入 OBS。</p>
+        <h3 data-i18n="card2.h3">观看 / OBS</h3>
+        <p data-i18n="card2.p">观看画面，或接入 OBS。</p>
         <button class="btn btn-blue" id="startViewBtn" data-i18n="card2.btn">进入观看端</button>
       </div>
 
       <div class="mode-card">
-        <h3 data-i18n="card3.h3">纯 P2P 文件快传 (File Drop)</h3>
-        <p data-i18n="card3.p">无需摄像头，独立数据通道，多文件并发直传。</p>
+        <h3 data-i18n="card3.h3">文件直传</h3>
+        <p data-i18n="card3.p">不用开摄像头。</p>
         <button class="btn" id="startFileBtn" data-i18n="card3.btn">进入文件快传</button>
       </div>
     </div>
@@ -1157,10 +1157,10 @@
             <div class="field">
               <label for="selResolution" data-i18n="field.resolution">分辨率</label>
               <select class="select" id="selResolution">
-                <option value="3840x2160" data-i18n="opt.res.3840">4K UHD (3840×2160)</option>
-                <option value="2560x1440" data-i18n="opt.res.2560">2K QHD (2560×1440)</option>
-                <option value="1920x1080" selected data-i18n="opt.res.1920">1080p FHD (1920×1080)</option>
-                <option value="1280x720" data-i18n="opt.res.1280">720p HD (1280×720)</option>
+                <option value="3840x2160" data-i18n="opt.res.3840">4K</option>
+                <option value="2560x1440" data-i18n="opt.res.2560">1440p</option>
+                <option value="1920x1080" selected data-i18n="opt.res.1920">1080p</option>
+                <option value="1280x720" data-i18n="opt.res.1280">720p</option>
               </select>
             </div>
 
@@ -1197,8 +1197,8 @@
             <div class="field">
               <label for="selHint" data-i18n="field.hint">画面优化</label>
               <select class="select" id="selHint">
-                <option value="motion" selected data-i18n="opt.hint.motion">motion（流畅）</option>
-                <option value="detail" data-i18n="opt.hint.detail">detail（锐利）</option>
+                <option value="motion" selected data-i18n="opt.hint.motion">流畅优先</option>
+                <option value="detail" data-i18n="opt.hint.detail">细节优先</option>
               </select>
             </div>
           </div>
@@ -1206,9 +1206,8 @@
           <div class="toggle-row">
             <label class="checkbox-label">
               <input type="checkbox" id="chkProAudio" checked>
-              <span data-i18n="chk.proaudio">专业音频（无降噪 / 回声消除，510 kbps 立体声）</span>
+              <span data-i18n="chk.proaudio">专业音频（采集或协商时应用）</span>
             </label>
-            <span style="font-family: var(--mono); font-size: 11px; color: var(--text-muted);" data-i18n="sdp.unlock">SDP b=AS + RTCRtpSender 双重解锁</span>
           </div>
           <div style="font-family: var(--mono); font-size: 11px; color: var(--text-muted); margin-top: 8px; min-height: 15px;" id="captureStatus"></div>
         </div>
