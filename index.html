@@ -3142,6 +3142,7 @@
           try { oldFilePc.close(); } catch (_) {}
         }
         const fpc = new RTCPeerConnection({ iceServers: ICE_SERVERS, iceCandidatePoolSize: 4 });
+        session.filePc = fpc;
 
         fpc.addEventListener('icecandidate', (ev) => {
           if (ev.candidate && session.dcCtrl && session.dcCtrl.readyState === 'open') {
