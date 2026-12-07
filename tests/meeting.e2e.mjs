@@ -153,6 +153,7 @@ function vdsInstrument({ local } = {}) {
   try {
     const os = RTCDataChannel.prototype.send;
     RTCDataChannel.prototype.send = function (data) {
+      const result = os.call(this, data);
       try {
         let n = 0;
         if (data instanceof ArrayBuffer) n = data.byteLength;
@@ -165,7 +166,7 @@ function vdsInstrument({ local } = {}) {
           V.fileSend.packets++; V.fileSend.bytes += n;
         }
       } catch {}
-      return os.call(this, data);
+      return result;
     };
   } catch {}
   try {
@@ -403,6 +404,33 @@ async function fileFlow(p) {
     });
   } catch { return { sent: 0, received: 0 }; }
 }
+// Pace only the fixture File's reads: gate slice(start>0) reads until both
+// senders' first packets are accepted natively. Real setInputFiles + real
+// sockets; send semantics (bufferedAmount etc.) untouched.
+async function armFileReader(p) {
+  await p.page.evaluate(() => {
+    const input = document.querySelector('#fileInput');
+    if (!input || window.__vdsFileArmed) return;
+    window.__vdsFileArmed = true;
+    const gate = Promise.withResolvers();
+    window.__vdsReleaseFileReader = () => gate.resolve();
+    input.addEventListener('change', () => {
+      const file = input.files && input.files[0];
+      if (!file) return;
+      const origSlice = file.slice.bind(file);
+      file.slice = (start, end, type) => {
+        const blob = origSlice(start, end, type);
+        if (!(start > 0)) return blob;
+        const origRead = blob.arrayBuffer.bind(blob);
+        blob.arrayBuffer = async () => { await gate.promise; return origRead(); };
+        return blob;
+      };
+    }, { capture: true, once: true });
+  });
+}
+async function releaseFileReader(p) {
+  await p.page.evaluate(() => { if (window.__vdsReleaseFileReader) window.__vdsReleaseFileReader(); });
+}
 async function sendWindow(p) {
   try {
     return await p.page.evaluate(() => {
@@ -595,17 +623,34 @@ try {
     const exact12 = badgeCounts.every((n) => n === 12);
     log('stage3', 'file lane badge counts=' + JSON.stringify(badgeCounts) + ' exact12=' + exact12 + ' firstAll12AtMs=' + (all12At ? all12At - runEpoch : 'never'));
     evidence.phases.stage3Lanes = { observedCounts: badgeCounts, exact12, firstAll12AtMs: all12At ? all12At - runEpoch : null, budgetMs: BUDGET.lanes };
+    if (!exact12) throw new Error(`stage3 precondition: expected exactly 12 file lanes (3 peers x 4) on every participant; observed ${JSON.stringify(badgeCounts)}`);
   }
 
   const preFrames = await Promise.all(parts.map((p) => snapshot(p, false)));
   if (!exactActive(preFrames)) throw new Error('stage3 precondition: mixed media not exactly 3 active remote tiles on every participant');
+  await Promise.all([armFileReader(parts[0]), armFileReader(parts[1])]);
+  const dispatchDeadline = Date.now() + BUDGET.files;
   const enq = await Promise.allSettled([
     parts[0].page.setInputFiles('#fileInput', pathA),
     parts[1].page.setInputFiles('#fileInput', pathB)
   ]);
   if (enq.some((r) => r.status === 'rejected')) throw new Error('stage3 setInputFiles rejected');
   const sendEpochApprox = Date.now();
-  log('stage3', 'P1+P2 enqueued files simultaneously via #fileInput');
+  log('stage3', 'P1+P2 enqueued files via #fileInput; readers gated until both first packets land');
+  const remainingMs = () => Math.max(1, dispatchDeadline - Date.now());
+  await Promise.all(parts.slice(0, 2).map((pp) => pp.page.waitForFunction(
+    () => !!(window.__vds && window.__vds.fileSend && window.__vds.fileSend.first),
+    null, { polling: 250, timeout: remainingMs() }
+  )));
+  const firstA = await sendWindow(parts[0]);
+  const firstB = await sendWindow(parts[1]);
+  const releaseAt = Date.now();
+  await Promise.all([releaseFileReader(parts[0]), releaseFileReader(parts[1])]);
+  evidence.phases.stage3Dispatch = {
+    firstSendMs: { A: firstA ? firstA.first - runEpoch : null, B: firstB ? firstB.first - runEpoch : null },
+    releaseMs: releaseAt - runEpoch
+  };
+  log('stage3', 'both first packets accepted (A@' + (firstA ? firstA.first - runEpoch : '?') + 'ms B@' + (firstB ? firstB.first - runEpoch : '?') + 'ms); readers released @' + (releaseAt - runEpoch) + 'ms');
 
   const deliveries = [];
   for (const key of ['A', 'B']) {
