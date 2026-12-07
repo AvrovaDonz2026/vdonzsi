@@ -2436,6 +2436,10 @@
           trickle: false, // negotiated early-SDP pair (this exchange only)
           filePc: null,
           fileIceQueue: null, // lazy: early file-pc-ice candidates awaiting a remote description on filePc
+          renegotiationChain: Promise.resolve(), // serialized legacy renegotiation ops
+          renegotiationPending: false, // track change not yet conveyed by an offer/answer
+          renegotiationQueued: false, // a drain op is already queued on the chain
+          renegotiationRev: 0, // bumped on every mark; detects marks during an op
           fileChannels: new Map(), // laneIdx (0..3) -> RTCDataChannel
           incomingFiles: new Map(), // fileSeq -> TransferObj
           connected: false,
@@ -2532,6 +2536,16 @@
           };
         });
 
+        if (!negotiated) {
+          pc.addEventListener('negotiationneeded', () => {
+            if (!isCurrentPeerSession(session) || session.negotiated) return;
+            markLegacyRenegotiation(session);
+            if (pc.signalingState === 'stable' && session.dcCtrl && session.dcCtrl.readyState === 'open') {
+              queueLegacyRenegotiation(session);
+            }
+          });
+        }
+
         pc.addEventListener('datachannel', (ev) => {
           if (!isCurrentPeerSession(session)) return;
           if (ev.channel.label === 'ctrl') {
@@ -2607,19 +2621,110 @@
         applyLiveSenderBitrate(pc);
       }
 
-      async function renegotiateWithPeer(session) {
+      // Legacy (tracker) renegotiation: one serialized op chain per session
+      // shared by local offers and ctrl offer/answer handling, so async
+      // createOffer/SRD/answer steps can never interleave. Glare: the lower
+      // peerId is impolite (isOffererForPair) — on a colliding incoming
+      // offer while have-local-offer it ignores the offer and keeps its own;
+      // the polite side applies the incoming offer (implicit rollback of its
+      // own) and answers. Either side may still offer while stable, so
+      // single-sided camera/screen starts are unaffected. Track changes
+      // requested while busy stay pending (rev-marked) and drain on stable.
+      function markLegacyRenegotiation(session) {
+        session.renegotiationRev = (session.renegotiationRev || 0) + 1;
+        session.renegotiationPending = true;
+      }
+
+      function enqueueLegacyRenegotiationOp(session, op) {
+        const run = Promise.resolve(session.renegotiationChain).then(() => op()).catch(() => {});
+        session.renegotiationChain = run;
+        return run;
+      }
+
+      function queueLegacyRenegotiation(session) {
+        if (!isCurrentPeerSession(session) || session.negotiated) return;
+        markLegacyRenegotiation(session);
+        if (session.renegotiationQueued) return;
+        session.renegotiationQueued = true;
+        enqueueLegacyRenegotiationOp(session, async () => {
+          session.renegotiationQueued = false;
+          await drainLegacyRenegotiation(session);
+        });
+      }
+
+      function resumeLegacyRenegotiation(session) {
+        if (session.renegotiationPending) queueLegacyRenegotiation(session);
+      }
+
+      async function drainLegacyRenegotiation(session) {
+        if (!isCurrentPeerSession(session) || session.negotiated) return;
+        if (!session.renegotiationPending) return;
+        const pc = session.pc;
         if (!session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
+        if (pc.signalingState !== 'stable') return;
+        session.renegotiationPending = false;
+        const revAtOffer = session.renegotiationRev || 0;
         try {
-          const offer = await session.pc.createOffer();
+          const offer = await pc.createOffer();
+          if (!isCurrentPeerSession(session)) return;
           offer.sdp = mungeSdpForHighBitrate(offer.sdp, 0, els.chkProAudio.checked);
-          await session.pc.setLocalDescription(offer);
+          await pc.setLocalDescription(offer);
+          if (!isCurrentPeerSession(session)) return;
+          if (!session.dcCtrl || session.dcCtrl.readyState !== 'open') {
+            session.renegotiationPending = true;
+            return;
+          }
           session.dcCtrl.send(JSON.stringify({
             type: 'renegotiate-offer',
-            sdp: session.pc.localDescription.sdp
+            sdp: pc.localDescription.sdp
           }));
         } catch (err) {
           console.warn('Renegotiate failed:', err);
+          return;
         }
+        if ((session.renegotiationRev || 0) !== revAtOffer) resumeLegacyRenegotiation(session);
+      }
+
+      async function handleLegacyRenegotiateOffer(session, sdp) {
+        if (!isCurrentPeerSession(session)) return;
+        const pc = session.pc;
+        if (pc.signalingState === 'have-local-offer' && isOffererForPair(session.remotePeerId)) return;
+        try {
+          await pc.setRemoteDescription({ type: 'offer', sdp });
+          if (!isCurrentPeerSession(session)) return;
+          const revAtAnswer = session.renegotiationRev || 0;
+          const answer = await pc.createAnswer();
+          answer.sdp = mungeSdpForHighBitrate(answer.sdp, 0, els.chkProAudio.checked);
+          await pc.setLocalDescription(answer);
+          if (!isCurrentPeerSession(session)) return;
+          if (!session.dcCtrl || session.dcCtrl.readyState !== 'open') {
+            session.renegotiationPending = true;
+            return;
+          }
+          session.dcCtrl.send(JSON.stringify({
+            type: 'renegotiate-answer',
+            sdp: pc.localDescription.sdp
+          }));
+          if ((session.renegotiationRev || 0) === revAtAnswer) session.renegotiationPending = false;
+          resumeLegacyRenegotiation(session);
+        } catch (err) {
+          console.warn('Handle renegotiate offer error:', err);
+        }
+      }
+
+      async function handleLegacyRenegotiateAnswer(session, sdp) {
+        if (!isCurrentPeerSession(session)) return;
+        const pc = session.pc;
+        if (pc.signalingState !== 'have-local-offer') return;
+        try {
+          await pc.setRemoteDescription({ type: 'answer', sdp });
+          if (!isCurrentPeerSession(session)) return;
+          applyLiveSenderBitrate(pc);
+        } catch (err) {
+          console.warn('Handle renegotiate answer error:', err);
+          return;
+        }
+        resumeLegacyRenegotiation(session);
       }
 
       function setupCtrlChannel(session) {
@@ -2638,7 +2743,7 @@
           // create extra m-lines, so only legacy tracker SDP renegotiates.
           if (state.localStream && state.mode === 'push' && !session.negotiated) {
             attachStreamToPc(session.pc, state.localStream);
-            renegotiateWithPeer(session);
+            queueLegacyRenegotiation(session);
           }
           // Deterministic initiator spins up dedicated filePc (isolated from media congestion control)
           if (state.peerId > session.remotePeerId && !session.filePc) {
@@ -2659,25 +2764,9 @@
             return;
           }
           if (msg.type === 'renegotiate-offer') {
-            try {
-              await session.pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
-              const answer = await session.pc.createAnswer();
-              answer.sdp = mungeSdpForHighBitrate(answer.sdp, 0, els.chkProAudio.checked);
-              await session.pc.setLocalDescription(answer);
-              dc.send(JSON.stringify({
-                type: 'renegotiate-answer',
-                sdp: session.pc.localDescription.sdp
-              }));
-            } catch (err) {
-              console.warn('Handle renegotiate offer error:', err);
-            }
+            enqueueLegacyRenegotiationOp(session, () => handleLegacyRenegotiateOffer(session, msg.sdp));
           } else if (msg.type === 'renegotiate-answer') {
-            try {
-              await session.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
-              applyLiveSenderBitrate(session.pc);
-            } catch (err) {
-              console.warn('Handle renegotiate answer error:', err);
-            }
+            enqueueLegacyRenegotiationOp(session, () => handleLegacyRenegotiateAnswer(session, msg.sdp));
           } else if (msg.type === 'file-pc-offer') {
             await handleFilePcOffer(session, msg.sdp);
           } else if (msg.type === 'file-pc-answer') {
@@ -3622,6 +3711,7 @@
             attachStreamToPc(pc, state.localStream);
           }
 
+          const revAtAnswer = session.renegotiationRev || 0;
           const answer = await pc.createAnswer();
           if (!isCurrentPeerSession(session)) return;
           answer.sdp = mungeSdpForHighBitrate(answer.sdp, 0, els.chkProAudio.checked);
@@ -3656,6 +3746,8 @@
               sdp: pc.localDescription.sdp
             }
           }));
+          if ((session.renegotiationRev || 0) === revAtAnswer) session.renegotiationPending = false;
+          else resumeLegacyRenegotiation(session);
           if (!session.connected && !hasConnectedPeer()) setGlobalStatus('status.signaling.progress', 'warn');
         } catch (err) {
           if (isCurrentPeerSession(session)) {
@@ -3692,6 +3784,7 @@
           const answerSdp = mungeSdpForHighBitrate(msg.answer.sdp, 0, els.chkProAudio.checked);
           await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
           if (!isCurrentPeerSession(session)) return;
+          resumeLegacyRenegotiation(session);
           if (!session.connected && !isCurrentRun(answerRunId)) {
             // Room switched mid-handshake: this provisional outbound session can
             // never send an announce again; free it so the new room is clean.
@@ -3889,7 +3982,7 @@
               replaceTracksOnNegotiatedPc(session.pc, stream);
             } else {
               attachStreamToPc(session.pc, stream);
-              renegotiateWithPeer(session);
+              queueLegacyRenegotiation(session);
             }
           });
 
