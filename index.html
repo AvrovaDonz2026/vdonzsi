@@ -1097,9 +1097,9 @@
 
     <div class="mode-grid">
       <div class="mode-card">
-        <h3 data-i18n="card1.h3">视频房</h3>
-        <p data-i18n="card1.p">开摄像头或共享屏幕。</p>
-        <button class="btn btn-primary" id="startPushBtn" data-i18n="card1.btn">进入视频房</button>
+        <h3 data-i18n="card1.h3">会议</h3>
+        <p data-i18n="card1.p">开摄像头或共享屏幕，和大家一起开会。</p>
+        <button class="btn btn-primary" id="startPushBtn" data-i18n="card1.btn">进入会议</button>
       </div>
 
       <div class="mode-card">
@@ -1282,6 +1282,15 @@
         <div class="card-title">
           <span data-i18n="share.title">分享链接</span>
         </div>
+        <div id="meetingLinkWrap" class="hidden">
+          <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 4px;" data-i18n="share.meeting">参会链接</div>
+          <div class="link-row">
+            <input type="text" id="meetingUrlInput" readonly>
+            <button class="btn btn-sm btn-primary" id="copyMeetingUrlBtn" data-i18n="share.copy">复制</button>
+          </div>
+          <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px; margin-bottom: 8px;" data-i18n="share.meeting.hint">对方点开后进入同一会议室，可自己开摄像头或共享屏幕。</div>
+        </div>
+
         <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 4px;" data-i18n="share.obs">OBS 纯净链接</div>
         <div class="link-row">
           <input type="text" id="obsUrlInput" readonly>
@@ -1632,6 +1641,9 @@
         copyObsUrlBtn: $('copyObsUrlBtn'),
         viewUrlInput: $('viewUrlInput'),
         copyViewUrlBtn: $('copyViewUrlBtn'),
+        meetingUrlInput: $('meetingUrlInput'),
+        copyMeetingUrlBtn: $('copyMeetingUrlBtn'),
+        meetingLinkWrap: $('meetingLinkWrap'),
         icePairType: $('icePairType'),
         statBitrate: $('statBitrate'),
         statRes: $('statRes'),
@@ -5348,6 +5360,7 @@
       // also the re-render path on language change.
       function renderModeTexts(m) {
         els.receiverMonitorCard.classList.toggle('hidden', m !== 'push');
+        els.meetingLinkWrap.classList.toggle('hidden', m !== 'push');
         if (m === 'push') renderReceiverMonitors();
         if (m === 'home') {
           els.controlsCardTitle.textContent = t('controls.push');
@@ -5462,6 +5475,7 @@
         const urls = buildShareUrls(state.roomId);
         els.obsUrlInput.value = urls.obs;
         els.viewUrlInput.value = urls.view;
+        els.meetingUrlInput.value = urls.push;
 
         renderModeTexts(mode);
 
@@ -5962,6 +5976,7 @@
       // Copy URLs
       els.copyObsUrlBtn.addEventListener('click', () => copyText(els.obsUrlInput.value, t('share.copied.obs')));
       els.copyViewUrlBtn.addEventListener('click', () => copyText(els.viewUrlInput.value, t('share.copied.view')));
+      els.copyMeetingUrlBtn.addEventListener('click', () => copyText(els.meetingUrlInput.value, t('share.copied.meeting')));
 
       // File Drop & Input
       els.fileDropZone.addEventListener('click', () => els.fileInput.click());
