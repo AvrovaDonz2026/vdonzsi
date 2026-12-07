@@ -62,7 +62,7 @@ flowchart LR
 
 1. **房间隔离**：将用户房间密钥加上命名空间前缀 `v-donz-si-v1:<roomId>`，使用 WebCrypto `SHA-1` 计算出 20 字节二进制 `info_hash`。
 
-2. **Offer 预收集（Non-Trickle ICE）**：由于公共 Tracker 不适合高频转发零散 ICE Candidate，发起端创建 `RTCPeerConnection` 后等待 `iceGatheringState === 'complete'`（最长 2.8 秒兜底），将所有候选打包进完整 SDP Offer，再一次性向 9 个 Tracker 并行发送 `action: "announce"`。
+2. **Offer 预收集（Non-Trickle ICE）**：由于公共 Tracker 不适合高频转发零散 ICE Candidate，发起端创建 `RTCPeerConnection` 后等待 `iceGatheringState === 'complete'`（最长 2.8 秒兜底），将所有候选打包进完整 SDP Offer，再一次性向全部在线 Tracker 并行发送 `action: "announce"`。
 
 3. **多路去重与同时入房**：同一对端可能通过多个 Tracker 同时返回 Answer；连接通常由先到的信令胜出。若 Answer 与尚未建立的 inbound Offer 会话冲突，优先保留已打开 `ctrl` 或 `RTCPeerConnection.connectionState === 'connected'` 的会话；两者都未建立时按 `peerId` 字典序裁决：较小 ID 保留 outbound，较大 ID 保留 inbound，另一条连接关闭回收。重复 Offer/Answer 仍按 `remotePeerId` 去重。
 
@@ -70,7 +70,7 @@ flowchart LR
 
 ### 3.1a 备选信令路径：MQTT / Nostr / 手动码
 
-URL Hash 增加 `signal=mqtt|nostr|manual|auto` 字段并随分享链接传播。新建房间链接默认带 `&signal=auto`。自动并行下 Tracker、MQTT 与 Nostr 三条信令同时打开。两边在任一传输上共用一个可达节点即可完成握手。MQTT 与 Nostr 的节点列表各自维护。不带 `signal` 的旧链接仍走多 Tracker 路径。手动码保持独立。状态按传输分别展示。同一远端最终只建立一个会话。重复 offer 与 answer 按会话是否已建立裁决。
+URL Hash 增加 `signal=mqtt|nostr|manual|auto` 字段并随分享链接传播。新建房间链接默认带 `&signal=auto`。自动并行下 Tracker、MQTT 与 Nostr 三条信令同时打开。两边在任一传输上共用一个可达节点即可完成握手。三组节点列表统一在顶栏「信令节点」面板维护（首页与房间共用一个实例）：每组多行输入、逐组保存（非法行整组拒绝并标出行号、重复地址去重保序、至少一个有效节点）、恢复默认（移除该组存储覆盖并显示当前 `SIGNAL_ENDPOINTS`/内置 Tracker 默认，不快照序列化，后续默认扩充在恢复后可见）。编辑与保存只写本浏览器，不改动当前套接字与状态计数；房间内「应用已保存节点」走既有重连生命周期（run bump → 共享停机 → 寻址提示与 20s 超时只重装一次 → 按当前模式重启信令），已建立 P2P 会话保留、仅清理未完成的握手会话。不带 `signal` 的旧链接仍走多 Tracker 路径。手动码保持独立。状态按传输分别展示。同一远端最终只建立一个会话。重复 offer 与 answer 按会话是否已建立裁决。
 
 * **MQTT over WSS / Nostr 中继**：每条路径维护可编辑的公共节点列表（默认列表由自托管 `signaling.js` 模块提供，模块同时暴露 `SIGNAL_ENDPOINTS`、`openSignalSocket`（返回 `{send, close}`，自身不重试）、`createSignalRoom`（房间级加密 seal/open）与 `signalQrDataUrl`）。应用对每个节点沿用 Tracker 的连通期限 + 指数退避（按连接持续 ≥8 秒重置）+ 抖动重连逻辑。载荷不是明文 SDP：应用把信令封包（`hello`/`offer`/`answer` JSON）经 `room.seal()` 加密后发出，中转节点只见密文，房间归属由加密 topic 本身证明，封包内不再冗余指纹。**确定性发现**：收到 `hello` 后，同一对两端按 `peerId` 字典序唯一确定发起方——较小的一方为该对端创建一个专用、寻址的 pending PC 与 `offerId`（每对端同时最多一个，30 秒内无应答即作废释放，后续 hello 可重建，不会重放陈旧 SDP），较大的一方只应答；`hello` 回声与跨节点重复由按 `peerId` 的去重窗口合并。应答按 `offerId` 与对端相关联校验后才绑定；发现超时提示保持武装直到真正收到有效 Offer/Answer。所有异步等待后都按捕获的 run/方法/room 校验再继续，被放弃的 PC 就地关闭；模块加载失败与网络错误分别以真实错误提示，不吞成"成功"。备选模式的 PC 在发起时就带 sendrecv 音视频 transceiver：发起方在 `createOffer` 前添加，应答方在 `setRemoteDescription` 之后把既有 transceiver 调成 sendrecv 并 `replaceTrack`，之后开摄像头/屏幕只是 `replaceTrack`，不再 addTrack/重协商，后续视频与 ctrl/文件通道全部走既有流程。
 
@@ -128,11 +128,11 @@ URL Hash 增加 `signal=mqtt|nostr|manual|auto` 字段并随分享链接传播�
 
 ### 一键静态托管
 
-将 `p2p-ninja.html` 重命名为 `index.html`，直接推送到以下任意平台即可（**必须使用 HTTPS**，否则浏览器会禁用摄像头与屏幕采集 API）：
+把仓库中的 `index.html`、`signaling.js` 与 `vendor/` 目录一起推送到以下任意平台即可（**必须使用 HTTPS**，否则浏览器会禁用摄像头与屏幕采集 API；三者的相对路径必须保持不变，MQTT / Nostr 模式与手动二维码依赖旁路的 `signaling.js` 及其自带资源）：
 
 * **GitHub Pages**：仓库 Settings → Pages → 指向根目录。
 
-* **Cloudflare Pages / Vercel / Netlify**：直接拖入单文件目录即可上线。
+* **Cloudflare Pages / Vercel / Netlify**：直接上传整个目录即可上线。
 
 ### URL Hash 路由规范
 
@@ -150,6 +150,6 @@ URL Hash 增加 `signal=mqtt|nostr|manual|auto` 字段并随分享链接传播�
 
 * **超大文件（> 2 GB）内存限制**：当前接收端使用内存 `Blob` 组装分片，数百 MB 至 1\~2 GB 通常无压力；若需传输 10 GB+ 超大文件，可接入 Chrome 的 **File System Access API**（`showSaveFilePicker`）直接流式落盘。
 
-* **国内网络下的公共 Tracker 连通性**：内置了 9 个公共 WSS Tracker（涵盖 WebTorrent 社区节点与 PeerTube 公共中继），同时在首页提供了可持久化的自定义 Tracker 文本框；如果特定网络环境屏蔽了上述节点，可随时替换为可用的 WSS Tracker，或按相同接口扩展 Nostr 中继作为备用信令。
+* **国内网络下的公共节点连通性**：内置 10 个公共 WSS Tracker（涵盖 WebTorrent 社区节点与 PeerTube 公共中继）以及 4 个 MQTT / 7 个 Nostr 公共节点（默认列表由自托管 `signaling.js` 的 `SIGNAL_ENDPOINTS` 提供，其中本次新增的 8 个节点均经实际浏览器验证协议转发；所有公共节点不承诺可用性）；顶栏「信令节点」面板提供可持久化的三组自定义列表（非法行整组拒绝、重复去重、恢复默认即移除覆盖），房间内可一键「应用已保存节点」按当前信令方式重新寻址且保留已建立的 P2P 会话；如果特定网络环境屏蔽了默认节点，可随时替换为可用的地址。
 
 * **对称型 NAT**：按设计原则不引入 TURN，遇到此类网络时最快的无成本替代是让两端连入同一虚拟局域网（如 Tailscale / ZeroTier），此时 ICE 会直接走 `host` 候选秒通。

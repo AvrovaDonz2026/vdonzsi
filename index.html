@@ -439,31 +439,7 @@
       line-height: 1.65;
     }
 
-    /* Tracker Config Panel */
-    .accordion {
-      background: var(--panel-3);
-      border: 1px solid var(--rule);
-    }
-
-    .accordion-header {
-      width: 100%;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 13px 16px;
-      font-family: var(--font-mono);
-      font-size: 12px;
-      letter-spacing: 0.06em;
-      color: var(--ink-2);
-    }
-
-    .accordion-header:hover { color: var(--ink); background: var(--panel-2); }
-
-    .accordion-body {
-      padding: 0 16px 16px;
-      border-top: 1px solid var(--rule);
-    }
-
+    /* Config Textareas (shared signaling panel) */
     .textarea {
       width: 100%;
       min-height: 165px;
@@ -852,6 +828,66 @@
     .badge.retry { color: var(--warn); }
     .badge.err { color: var(--danger); }
 
+    /* Shared signaling-nodes dialog (native <dialog>, theme tokens) */
+    .signal-config-dialog {
+      width: min(560px, 92vw);
+      max-height: min(82vh, 720px);
+      overflow-y: auto;
+      padding: 20px 22px;
+      background: var(--panel);
+      color: var(--ink);
+      border: 1px solid var(--rule-strong);
+      border-top: 3px solid var(--seal);
+      font-family: var(--font-ui);
+    }
+    .signal-config-dialog::backdrop {
+      background: rgba(17, 15, 12, 0.55);
+    }
+    body[data-mode="night"] .signal-config-dialog::backdrop {
+      background: rgba(0, 0, 0, 0.6);
+    }
+    .signal-config-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    .signal-config-title {
+      font-family: var(--font-serif);
+      font-size: 18px;
+      font-weight: 500;
+    }
+    .signal-config-group {
+      border-top: 1px solid var(--rule);
+      padding-top: 12px;
+      margin-top: 12px;
+    }
+    .signal-config-label {
+      font-size: 12px;
+      font-weight: 600;
+      margin-bottom: 6px;
+      color: var(--ink-2);
+    }
+    .signal-config-feedback {
+      font-size: 11px;
+      color: var(--text-muted);
+      min-height: 15px;
+      margin-top: 4px;
+      white-space: pre-line;
+    }
+    .signal-config-feedback.err { color: var(--danger); }
+    .signal-config-feedback.ok { color: var(--success); }
+    .signal-config-apply-row {
+      border-top: 1px solid var(--rule);
+      margin-top: 14px;
+      padding-top: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
     /* Telemetry Grid */
     .stats-grid {
       display: grid;
@@ -1043,6 +1079,7 @@
         <span class="dot"></span>
         <span id="globalStatusText">就绪</span>
       </span>
+      <button class="btn btn-sm" id="signalConfigBtn" title="信令节点配置">信令节点</button>
       <button class="btn btn-sm" id="themeToggleBtn" title="切换昼/夜纸面模式">夜</button>
       <button class="btn btn-sm hidden" id="leaveRoomBtn">退出房间</button>
     </div>
@@ -1053,7 +1090,7 @@
     <div class="hero">
       <div class="hero-kicker">ANTIPHON EDITION · ZERO-BACKEND WEBRTC STUDIO</div>
       <h1>纯静态超高清多人视频与并发文件快传</h1>
-      <p>零后端、零中继服务器。借用 9 个公共 WebTorrent WebSocket Tracker 并行信令握手，建立端到端全互联超高清视频房与独立 4 路并发二进制文件传输通道。</p>
+      <p>零后端、零中继服务器。借用公共 WebTorrent WebSocket Tracker 与 MQTT / Nostr 公共节点并行信令握手，建立端到端全互联超高清视频房与独立 4 路并发二进制文件传输通道。</p>
     </div>
 
     <div class="room-box">
@@ -1097,34 +1134,6 @@
       </div>
     </div>
 
-    <div class="accordion">
-      <button class="accordion-header" id="trackerAccordionBtn" type="button">
-        <span>自定义并行 WebTorrent WSS Trackers（默认 9 节点并行握手）</span>
-        <span id="trackerAccordionArrow">展开 ▾</span>
-      </button>
-      <div class="accordion-body hidden" id="trackerAccordionBody">
-        <textarea class="textarea" id="trackerConfigInput" spellcheck="false"></textarea>
-        <div class="controls-row" style="margin-top: 10px; justify-content: space-between;">
-          <span style="font-size: 12px; color: var(--text-muted);">每行一个 wss:// 地址，所有节点将并行广播 Offer 以提高发现速度。</span>
-          <div class="controls-row">
-            <button class="btn btn-sm" id="resetTrackersBtn">恢复默认</button>
-            <button class="btn btn-sm btn-primary" id="saveTrackersBtn">保存列表</button>
-          </div>
-        </div>
-        <div class="controls-row" style="margin-top: 18px; gap: 14px; align-items: flex-start; flex-wrap: wrap;">
-          <div style="flex: 1; min-width: 260px;">
-            <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 6px;">MQTT over WSS Broker（每行一个，选「MQTT」时使用）</div>
-            <textarea class="textarea" id="mqttConfigInput" style="min-height: 90px;" spellcheck="false"></textarea>
-            <button class="btn btn-sm" id="saveMqttBtn" style="margin-top: 6px;">保存 MQTT 列表</button>
-          </div>
-          <div style="flex: 1; min-width: 260px;">
-            <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 6px;">Nostr 中继（每行一个 wss://，选「Nostr」时使用）</div>
-            <textarea class="textarea" id="nostrConfigInput" style="min-height: 90px;" spellcheck="false"></textarea>
-            <button class="btn btn-sm" id="saveNostrBtn" style="margin-top: 6px;">保存 Nostr 列表</button>
-          </div>
-        </div>
-      </div>
-    </div>
   </main>
 
   <!-- Studio View (Push / View / File) -->
@@ -1368,6 +1377,53 @@
 
   <div class="toast-wrap" id="toastWrap"></div>
 
+  <!-- Shared signaling nodes dialog (topbar 信令节点 button; one instance for
+       home and any ordinary room; OBS clean hides the topbar, so no extra gate). -->
+  <dialog id="signalConfigDialog" class="signal-config-dialog" aria-labelledby="signalConfigTitle">
+    <div class="signal-config-head">
+      <h2 class="signal-config-title" id="signalConfigTitle">信令节点配置</h2>
+      <button class="btn btn-sm" id="signalConfigCloseBtn" type="button" title="关闭（Esc）">关闭</button>
+    </div>
+    <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 10px;">
+      每行一个节点地址，支持 <code>wss://</code>（公网）与 <code>ws://</code>（本地测试）。「保存」只写入本浏览器，不改当前连接；房间内用「应用已保存节点」按当前信令方式重新寻址（已建立的 P2P 会话保持连接）。
+    </div>
+
+    <div class="signal-config-group">
+      <label class="signal-config-label" for="signalTrackerInput">Tracker（WebTorrent WSS，自动并行与多 Tracker 模式共用）</label>
+      <textarea class="textarea" id="signalTrackerInput" spellcheck="false" style="min-height: 110px;" aria-describedby="signalTrackerFeedback"></textarea>
+      <div class="signal-config-feedback" id="signalTrackerFeedback" role="status" aria-live="polite"></div>
+      <div class="controls-row" style="margin-top: 6px; justify-content: flex-end;">
+        <button class="btn btn-sm" id="signalTrackerResetBtn" type="button">恢复默认</button>
+        <button class="btn btn-sm btn-primary" id="signalTrackerSaveBtn" type="button">保存 Tracker 列表</button>
+      </div>
+    </div>
+
+    <div class="signal-config-group">
+      <label class="signal-config-label" for="signalMqttInput">MQTT over WSS（自动并行与 MQTT 模式共用）</label>
+      <textarea class="textarea" id="signalMqttInput" spellcheck="false" style="min-height: 84px;" aria-describedby="signalMqttFeedback"></textarea>
+      <div class="signal-config-feedback" id="signalMqttFeedback" role="status" aria-live="polite"></div>
+      <div class="controls-row" style="margin-top: 6px; justify-content: flex-end;">
+        <button class="btn btn-sm" id="signalMqttResetBtn" type="button">恢复默认</button>
+        <button class="btn btn-sm btn-primary" id="signalMqttSaveBtn" type="button">保存 MQTT 列表</button>
+      </div>
+    </div>
+
+    <div class="signal-config-group">
+      <label class="signal-config-label" for="signalNostrInput">Nostr 中继（自动并行与 Nostr 模式共用）</label>
+      <textarea class="textarea" id="signalNostrInput" spellcheck="false" style="min-height: 84px;" aria-describedby="signalNostrFeedback"></textarea>
+      <div class="signal-config-feedback" id="signalNostrFeedback" role="status" aria-live="polite"></div>
+      <div class="controls-row" style="margin-top: 6px; justify-content: flex-end;">
+        <button class="btn btn-sm" id="signalNostrResetBtn" type="button">恢复默认</button>
+        <button class="btn btn-sm btn-primary" id="signalNostrSaveBtn" type="button">保存 Nostr 列表</button>
+      </div>
+    </div>
+
+    <div class="signal-config-apply-row">
+      <span style="font-size: 12px; color: var(--text-muted);" id="signalApplyHint" role="status" aria-live="polite">房间内才会显示应用按钮。</span>
+      <button class="btn btn-sm btn-blue hidden" id="signalApplyBtn" type="button">应用已保存节点（重新寻址，保持已建立的 P2P）</button>
+    </div>
+  </dialog>
+
   <script>
     (() => {
       'use strict';
@@ -1384,7 +1440,8 @@
         'wss://video.blender.org/tracker/socket',
         'wss://peertube.live/tracker/socket',
         'wss://open.tube/tracker/socket',
-        'wss://qot.abiir.top:443/announce'
+        'wss://qot.abiir.top:443/announce',
+        'wss://tracker.novage.com.ua'
       ];
 
       const ICE_SERVERS = [
@@ -1436,8 +1493,9 @@
         helloTimer: null, // 25s presence keepalive in auto/mqtt/nostr rooms
         manualPending: null, // Single pending manual invite: { offerId, pc, dcCtrl }
         manualAppliedOffers: new Set(), // Offer IDs already consumed
-        trackers: loadTrackers(),
         sockets: new Map(), // url -> { ws, status, timer, retryTimer, consecutiveFailures, openedAt, runId }
+        runTrackerUrls: [], // Tracker list snapshot taken at route start; status rows render THIS, not live storage
+        runEncryptedUrls: null, // { mqtt: string[], nostr: string[] } snapshot at encrypted start; null when not running
         pendingOffers: new Map(), // offerId -> { pc, dcCtrl, offer, createdAt }
         peers: new Map(), // remotePeerId -> PeerSession
         localStream: null,
@@ -1475,12 +1533,23 @@
         startPushBtn: $('startPushBtn'),
         startViewBtn: $('startViewBtn'),
         startFileBtn: $('startFileBtn'),
-        trackerAccordionBtn: $('trackerAccordionBtn'),
-        trackerAccordionArrow: $('trackerAccordionArrow'),
-        trackerAccordionBody: $('trackerAccordionBody'),
-        trackerConfigInput: $('trackerConfigInput'),
-        resetTrackersBtn: $('resetTrackersBtn'),
-        saveTrackersBtn: $('saveTrackersBtn'),
+        signalConfigBtn: $('signalConfigBtn'),
+        signalConfigDialog: $('signalConfigDialog'),
+        signalConfigCloseBtn: $('signalConfigCloseBtn'),
+        signalTrackerInput: $('signalTrackerInput'),
+        signalMqttInput: $('signalMqttInput'),
+        signalNostrInput: $('signalNostrInput'),
+        signalTrackerSaveBtn: $('signalTrackerSaveBtn'),
+        signalMqttSaveBtn: $('signalMqttSaveBtn'),
+        signalNostrSaveBtn: $('signalNostrSaveBtn'),
+        signalTrackerResetBtn: $('signalTrackerResetBtn'),
+        signalMqttResetBtn: $('signalMqttResetBtn'),
+        signalNostrResetBtn: $('signalNostrResetBtn'),
+        signalTrackerFeedback: $('signalTrackerFeedback'),
+        signalMqttFeedback: $('signalMqttFeedback'),
+        signalNostrFeedback: $('signalNostrFeedback'),
+        signalApplyBtn: $('signalApplyBtn'),
+        signalApplyHint: $('signalApplyHint'),
         videoStage: $('videoStage'),
         videoGrid: $('videoGrid'),
         stagePlaceholder: $('stagePlaceholder'),
@@ -1536,10 +1605,6 @@
         signalSummary: $('signalSummary'),
         mqttStatusList: $('mqttStatusList'),
         nostrStatusList: $('nostrStatusList'),
-        saveMqttBtn: $('saveMqttBtn'),
-        saveNostrBtn: $('saveNostrBtn'),
-        mqttConfigInput: $('mqttConfigInput'),
-        nostrConfigInput: $('nostrConfigInput'),
         manualPanel: $('manualPanel'),
         manualOfferCode: $('manualOfferCode'),
         manualAnswerCode: $('manualAnswerCode'),
@@ -1616,7 +1681,9 @@
       }
 
       function saveTrackers(list) {
-        state.trackers = list;
+        // Persistence only: a live room keeps its current sockets/announces
+        // until an explicit re-apply; the next tracker route start re-reads
+        // the store through loadTrackers().
         try {
           localStorage.setItem(STORAGE_KEY_TRACKERS, JSON.stringify(list));
         } catch (_) {}
@@ -2746,6 +2813,7 @@
         AUTO_ENCRYPTED_METHODS.forEach((method) => stopSignalSockets(method));
         if (state.helloTimer) { clearInterval(state.helloTimer); state.helloTimer = null; }
         state.signalRoom = null;
+        state.runEncryptedUrls = null;
         state.signalHellosSeen.clear();
         state.seenOfferIds.clear();
         state.pendingSignalOffers.forEach((entry, remoteId) => discardPendingSignalOffer(remoteId, entry));
@@ -2766,7 +2834,13 @@
         const offers = await createOfferBatch(2, runId);
         if (!isCurrentRun(runId)) return;
 
-        state.trackers.forEach((url) => {
+        // Tracker list is read from storage at route start (custom list wins,
+        // defaults after a restore-override-removal) and SNAPSHOT for this
+        // run: status rows render the active run's list until the next
+        // explicit apply/reconnect — editing/saving alone never touches it.
+        const trackerUrls = loadTrackers();
+        state.runTrackerUrls = trackerUrls;
+        trackerUrls.forEach((url) => {
           connectSingleTracker(url, runId);
         });
 
@@ -3068,6 +3142,7 @@
           }
         });
         state.sockets.clear();
+        state.runTrackerUrls = [];
         state.pendingOffers.forEach((p) => {
           try { p.pc.close(); } catch (_) {}
         });
@@ -3077,7 +3152,10 @@
       function renderTrackerList() {
         els.trackerStatusList.innerHTML = '';
         let okCount = 0;
-        state.trackers.forEach((url) => {
+        // Rows are the ACTIVE RUN's tracker snapshot only (set at route start,
+        // cleared on stop) — never a live storage fetch during redraws.
+        const urls = state.runTrackerUrls;
+        urls.forEach((url) => {
           const entry = state.sockets.get(url);
           const st = entry && entry.runId === state.runId ? entry.status : 'wait';
           if (st === 'ok') okCount++;
@@ -3091,7 +3169,7 @@
           `;
           els.trackerStatusList.appendChild(div);
         });
-        els.trackerSummary.textContent = `${okCount}/${state.trackers.length}`;
+        els.trackerSummary.textContent = `${okCount}/${urls.length}`;
       }
 
       // ============================================================
@@ -3508,7 +3586,8 @@
         els.signalStatusTitle.textContent = 'MQTT / Nostr 信令节点状态';
         listEl.innerHTML = '';
         let ok = 0;
-        const { list } = signalEndpointList(method, method === 'mqtt' ? STORAGE_KEY_MQTT : STORAGE_KEY_NOSTR);
+        // Active-run snapshot only: no live storage read during status redraws.
+        const list = state.runEncryptedUrls ? (state.runEncryptedUrls[method] || []) : [];
         list.forEach((url) => {
           const entry = map.get(url);
           const st = entry && entry.runId === state.runId ? entry.status : 'wait';
@@ -3925,6 +4004,10 @@
       function startSignalEndpoints(method, runId, room) {
         const storedKey = method === 'mqtt' ? STORAGE_KEY_MQTT : STORAGE_KEY_NOSTR;
         const { list } = signalEndpointList(method, storedKey);
+        // Active-run snapshot: status redraws render THIS list only (no live
+        // storage fetch while retries/status ticks redraw).
+        state.runEncryptedUrls = state.runEncryptedUrls || { mqtt: [], nostr: [] };
+        state.runEncryptedUrls[method] = list;
         state.signalEntries.set(method, new Map());
         if (!list.length) {
           // Module is the sole default source; mark this group only, never kill
@@ -4415,16 +4498,9 @@
           // No signaling sockets at all; human-paced code exchange.
           setGlobalStatus('手动信令：等待交换码…', 'warn');
         } else {
-          // Seeking pill + discovery notice armed ONCE per room entry, before
-          // any family opens — family startups never overwrite a live status.
-          if (state.signalMethod === AUTO_METHOD) {
-            setGlobalStatus('自动并行信令：Tracker + MQTT + Nostr 三路寻址中…', 'warn');
-          } else if (state.signalMethod === 'mqtt' || state.signalMethod === 'nostr') {
-            setGlobalStatus(`正在通过 ${state.signalMethod === 'mqtt' ? 'MQTT' : 'Nostr'} 信令寻址…`, 'warn');
-          } else {
-            setGlobalStatus('正在通过多 Tracker 寻址…', 'warn');
-          }
-          armDiscoveryNotice(runId);
+          // Seeking pill + discovery notice armed ONCE per room entry (shared
+          // helper), before any family opens.
+          beginSignalingSeek(runId);
           if (state.signalMethod === 'mqtt' || state.signalMethod === 'nostr') {
             await startEncryptedRoom(state.signalMethod, runId);
           } else if (state.signalMethod === AUTO_METHOD) {
@@ -4505,49 +4581,192 @@
         state.signalMethod = els.signalSelect.value;
       });
 
-      els.trackerAccordionBtn.addEventListener('click', () => {
-        const isHidden = els.trackerAccordionBody.classList.toggle('hidden');
-        els.trackerAccordionArrow.textContent = isHidden ? '展开 ▾' : '收起 ▴';
-        // Populate module default endpoint lists when the panel is first opened
-        // (lazily; no vendored import in pure Tracker mode until here).
-        if (!isHidden) {
-          ensureSignalModule().then((mod) => {
-            const { list: mqttList } = signalEndpointList('mqtt', STORAGE_KEY_MQTT);
-            const { list: nostrList } = signalEndpointList('nostr', STORAGE_KEY_NOSTR);
-            if (!els.mqttConfigInput.value) els.mqttConfigInput.value = mqttList.join('\n');
-            if (!els.nostrConfigInput.value) els.nostrConfigInput.value = nostrList.join('\n');
-          }).catch((err) => {
-            console.warn('signaling module load failed:', err);
-            if (!els.mqttConfigInput.value) {
-              els.mqttConfigInput.value = '（默认节点来自 signaling.js，模块未能加载）';
-            }
-            if (!els.nostrConfigInput.value) {
-              els.nostrConfigInput.value = '（默认节点来自 signaling.js，模块未能加载）';
-            }
-          });
-        }
-      });
+      // ===== Shared signaling-nodes panel (native <dialog>) =====
+      // ONE group table drives labels, inputs, feedback, storage keys and
+      // enablement — no per-group copied logic.
+      const SIGNAL_PANEL_GROUPS = [
+        { group: 'tracker', label: 'Tracker', storageKey: STORAGE_KEY_TRACKERS, isTracker: true },
+        { group: 'mqtt', label: 'MQTT', storageKey: STORAGE_KEY_MQTT, isTracker: false },
+        { group: 'nostr', label: 'Nostr', storageKey: STORAGE_KEY_NOSTR, isTracker: false },
+      ];
 
-      // MQTT / Nostr endpoint list persistence (module defaults are sole fallback).
-      function saveEndpointList(storedKey, textarea, methodLabel) {
-        const list = textarea.value
-          .split('\n')
-          .map((s) => s.trim())
-          .filter((s) => s.startsWith('wss://') || s.startsWith('ws://'));
-        if (!list.length) {
-          showToast(`请至少输入一个有效的 wss:// ${methodLabel} 地址`, 'err');
-          return;
-        }
-        try { localStorage.setItem(storedKey, JSON.stringify(list)); } catch (_) {}
-        showToast(`已保存 ${list.length} 个 ${methodLabel} 节点`, 'ok');
+      function panelRefs(def) {
+        return {
+          input: def.group === 'tracker' ? els.signalTrackerInput : def.group === 'mqtt' ? els.signalMqttInput : els.signalNostrInput,
+          feedback: def.group === 'tracker' ? els.signalTrackerFeedback : def.group === 'mqtt' ? els.signalMqttFeedback : els.signalNostrFeedback,
+          saveBtn: def.group === 'tracker' ? els.signalTrackerSaveBtn : def.group === 'mqtt' ? els.signalMqttSaveBtn : els.signalNostrSaveBtn,
+          resetBtn: def.group === 'tracker' ? els.signalTrackerResetBtn : def.group === 'mqtt' ? els.signalMqttResetBtn : els.signalNostrResetBtn,
+        };
       }
 
-      els.saveMqttBtn.addEventListener('click', () => {
-        saveEndpointList(STORAGE_KEY_MQTT, els.mqttConfigInput, 'MQTT');
+      function signalFeedback(el, text, tone = '') {
+        el.textContent = text || '';
+        el.className = 'signal-config-feedback' + (tone ? ' ' + tone : '');
+      }
+
+      // Real URL parsing per line: scheme must literally spell ws:// or
+      // wss://, host required, any literal '#' (including a trailing bare
+      // one) rejected, credentials rejected. Blank lines skipped. Dedupe on
+      // the CANONICAL URL but keep the FIRST entered text, so documented
+      // endpoint paths (e.g. Mosquitto) are never rewritten on save.
+      // An invalid line rejects the WHOLE group save (atomic).
+      function parseEndpointLines(raw, feedbackEl) {
+        const seen = new Set();
+        const list = [];
+        const bad = [];
+        raw.split('\n').forEach((line, idx) => {
+          const s = line.trim();
+          if (!s) return; // blank lines skipped
+          if (s.includes('#')) { bad.push(`第 ${idx + 1} 行不应包含 # 片段：${s.slice(0, 60)}`); return; }
+          if (!/^wss?:\/\//.test(s)) { bad.push(`第 ${idx + 1} 行只支持 ws:// 或 wss:// 地址：${s.slice(0, 60)}`); return; }
+          let u;
+          try { u = new URL(s); } catch (_) { bad.push(`第 ${idx + 1} 行不是有效的 URL：${s.slice(0, 60)}`); return; }
+          if (u.username || u.password) { bad.push(`第 ${idx + 1} 行不应包含用户名/密码：${s.slice(0, 60)}`); return; }
+          if (!u.hostname) { bad.push(`第 ${idx + 1} 行缺少主机名：${s.slice(0, 60)}`); return; }
+          const key = u.href;
+          if (seen.has(key)) return; // dedupe on canonical URL, first wins
+          seen.add(key);
+          list.push(s); // first-entered TEXT preserved, not normalized
+        });
+        if (bad.length) {
+          signalFeedback(feedbackEl, bad.join('\n'), 'err');
+          return null;
+        }
+        return list;
+      }
+
+      // Current effective list for a panel group: tracker reads the persisted
+      // tracker store (loadTrackers already falls back to defaults); encrypted
+      // groups read their stored override, or the module defaults once loaded.
+      function panelListFor(def) {
+        if (def.isTracker) return loadTrackers();
+        return signalEndpointList(def.group, def.storageKey).list;
+      }
+
+      function panelDefaultsFor(def) {
+        if (def.isTracker) return [...DEFAULT_TRACKERS];
+        return signalEndpointList(def.group, def.storageKey).defaults;
+      }
+
+      function setGroupEnabled(def, enabled) {
+        const r = panelRefs(def);
+        r.input.disabled = !enabled;
+        r.saveBtn.disabled = !enabled;
+        r.resetBtn.disabled = !enabled;
+      }
+
+      function fillPanelInputs() {
+        SIGNAL_PANEL_GROUPS.forEach((def) => {
+          const r = panelRefs(def);
+          const values = panelListFor(def);
+          r.input.value = values.join('\n');
+          signalFeedback(r.feedback, '');
+          // Tracker is always usable; encrypted groups stay WHOLLY disabled
+          // (inputs, save, reset — including their custom values) until the
+          // module resolves, so async default loading can never overwrite
+          // user edits. Reopening the panel retries the load.
+          if (def.isTracker) setGroupEnabled(def, true);
+          else setGroupEnabled(def, false);
+        });
+        syncPanelApplyRow();
+      }
+
+      function syncPanelApplyRow() {
+        // Explicit apply only exists where a network route applies; manual
+        // rooms and home have nothing to re-apply (manual has zero sockets).
+        const hasRoute = state.mode !== 'home' && state.signalMethod !== 'manual';
+        els.signalApplyBtn.classList.toggle('hidden', !hasRoute);
+        els.signalApplyHint.textContent = hasRoute
+          ? '「应用已保存节点」会按当前信令方式重新寻址；已建立的 P2P 会话保持连接。'
+          : (state.mode === 'home' ? '进入房间后可在此应用已保存的节点列表。' : '手动码模式不连任何信令服务器，没有可应用的节点。');
+      }
+
+      let panelLoadSeq = 0; // Invalidate stale async fills after close/reopen
+
+      function openSignalConfigPanel() {
+        fillPanelInputs();
+        els.signalConfigDialog.showModal();
+        const seq = ++panelLoadSeq;
+        // Lazy module load for encrypted-group defaults; shows a real module
+        // failure instead of empty faux defaults. A previously SAVED override
+        // list was already placed into the (disabled) input at open time, so
+        // custom values are visible-but-locked and preserved verbatim.
+        ensureSignalModule().then(() => {
+          if (seq !== panelLoadSeq || !els.signalConfigDialog.open) return;
+          SIGNAL_PANEL_GROUPS.forEach((def) => {
+            if (def.isTracker) return;
+            const r = panelRefs(def);
+            r.input.value = panelListFor(def).join('\n');
+            setGroupEnabled(def, true);
+            signalFeedback(r.feedback, '');
+          });
+        }).catch((err) => {
+          if (seq !== panelLoadSeq || !els.signalConfigDialog.open) return;
+          SIGNAL_PANEL_GROUPS.forEach((def) => {
+            if (def.isTracker) return;
+            const r = panelRefs(def);
+            setGroupEnabled(def, false); // Stay locked until defaults exist; reopen retries
+            signalFeedback(r.feedback,
+              `默认节点来自 signaling.js，模块未能加载：${String(err && err.message || err).slice(0, 120)}。已保存的自定义列表仍会在房间内生效。`,
+              'err');
+          });
+        });
+      }
+
+      els.signalConfigBtn.addEventListener('click', openSignalConfigPanel);
+      els.signalConfigCloseBtn.addEventListener('click', () => els.signalConfigDialog.close());
+      // Cancel/Escape is the native dismissal; inputs are re-filled on open,
+      // and a stale async default load is invalidated by panelLoadSeq.
+
+      // Shared group save: validate → persist → THEN show the saved (deduped,
+      // first-text) list back in the textarea — only after a successful
+      // storage write. Storage failure shows an error and never fakes success
+      // or clears the displayed override. Saving alone never touches current
+      // sockets/status counts (explicit apply or the next room applies it).
+      function saveGroup(def) {
+        const r = panelRefs(def);
+        const list = parseEndpointLines(r.input.value, r.feedback);
+        if (!list) return; // Atomic reject: nothing persisted
+        if (!list.length) {
+          signalFeedback(r.feedback, '至少需要一个有效节点；要回到默认列表请用「恢复默认」。', 'err');
+          return;
+        }
+        try {
+          localStorage.setItem(def.storageKey, JSON.stringify(list));
+        } catch (err) {
+          signalFeedback(r.feedback, `保存失败（浏览器存储不可用）：${String(err && err.message || err).slice(0, 80)}`, 'err');
+          return;
+        }
+        r.input.value = list.join('\n'); // normalized/deduped list, AFTER the write
+        signalFeedback(r.feedback, `已保存 ${list.length} 个节点到本浏览器。`, 'ok');
+      }
+
+      // Restore = REMOVE the group's storage override and show the CURRENT
+      // module defaults (future additions appear after restore; nothing is
+      // serialized as a "defaults snapshot").
+      function restoreGroup(def) {
+        const r = panelRefs(def);
+        try { localStorage.removeItem(def.storageKey); } catch (_) {}
+        const defaults = panelDefaultsFor(def);
+        r.input.value = defaults.join('\n');
+        signalFeedback(r.feedback,
+          defaults.length ? `已移除自定义列表，显示当前默认（${defaults.length} 个节点）；保存或应用后生效。` : '模块未提供默认节点。',
+          defaults.length ? 'ok' : 'err');
+      }
+
+      SIGNAL_PANEL_GROUPS.forEach((def) => {
+        panelRefs(def).saveBtn.addEventListener('click', () => saveGroup(def));
+        panelRefs(def).resetBtn.addEventListener('click', () => restoreGroup(def));
       });
 
-      els.saveNostrBtn.addEventListener('click', () => {
-        saveEndpointList(STORAGE_KEY_NOSTR, els.nostrConfigInput, 'Nostr');
+      // In-room explicit apply: same shared run bump/stop/start path as the
+      // reconnect buttons — established sessions retained (keepEstablished),
+      // provisional peers cleaned, seek/discovery re-armed exactly once when
+      // no connected peer exists, then the current mode restarts against the
+      // freshly saved lists.
+      els.signalApplyBtn.addEventListener('click', async () => {
+        els.signalConfigDialog.close();
+        await restartSelectedSignaling({ keepEstablished: true });
       });
 
       // Manual code panel. Applying a valid invite generates the answer code
@@ -4564,25 +4783,6 @@
         else showToast('应答码会在应用对方邀请码后自动生成', 'warn');
       });
       els.manualResetBtn.addEventListener('click', () => manualReset());
-
-      els.resetTrackersBtn.addEventListener('click', () => {
-        saveTrackers([...DEFAULT_TRACKERS]);
-        els.trackerConfigInput.value = DEFAULT_TRACKERS.join('\n');
-        showToast('已恢复默认 Tracker 列表', 'ok');
-      });
-
-      els.saveTrackersBtn.addEventListener('click', () => {
-        const list = els.trackerConfigInput.value
-          .split('\n')
-          .map((s) => s.trim())
-          .filter((s) => s.startsWith('wss://') || s.startsWith('ws://'));
-        if (!list.length) {
-          showToast('请至少输入一个有效的 wss:// 地址', 'err');
-          return;
-        }
-        saveTrackers(list);
-        showToast(`已保存 ${list.length} 个 Tracker 节点`, 'ok');
-      });
 
       // Push controls
       els.btnStartCam.addEventListener('click', () => startMedia('camera'));
@@ -4667,8 +4867,41 @@
       // One selected-method retry for both manual reconnect buttons. The local
       // stream is preserved (not stopped); one run bump invalidates the old
       // work, then the family(ies) for this room restart on the new run.
-      async function restartSelectedSignaling() {
-        Array.from(state.peers.keys()).forEach((id) => cleanupPeer(id));
+      // Shared signaling start: ONE seeking pill + ONE armDiscoveryNotice per
+      // room entry / re-apply, before any family opens — the exact-once
+      // discovery re-arm after teardown that family startups must not repeat.
+      // Skipped when an established peer is already live: keep its real
+      // "P2P 已直连" pill instead of a fake seeking state that would never
+      // clear if no NEW peer joins.
+      function beginSignalingSeek(runId) {
+        if (hasConnectedPeer()) return;
+        if (state.signalMethod === AUTO_METHOD) {
+          setGlobalStatus('自动并行信令：Tracker + MQTT + Nostr 三路寻址中…', 'warn');
+        } else if (state.signalMethod === 'mqtt' || state.signalMethod === 'nostr') {
+          setGlobalStatus(`正在通过 ${state.signalMethod === 'mqtt' ? 'MQTT' : 'Nostr'} 信令寻址…`, 'warn');
+        } else {
+          setGlobalStatus('正在通过多 Tracker 寻址…', 'warn');
+        }
+        armDiscoveryNotice(runId);
+      }
+
+      // Tear down only provisional peers: sessions that never reached an open
+      // ctrl channel / connected PC keep their discovery PCs from being
+      // stranded mid-handshake when the route restarts. Established sessions
+      // (open ctrl or connected PC) are intentionally retained so applying
+      // saved nodes keeps live media/file transfers running.
+      function cleanupProvisionalPeers() {
+        Array.from(state.peers.entries()).forEach(([remoteId, session]) => {
+          if (!isPeerSessionEstablished(session)) cleanupPeer(remoteId, session);
+        });
+      }
+
+      // keepEstablished (settings apply): only provisional peers are cleaned,
+      // established P2P sessions survive the route restart. Default/omitted
+      // (explicit reconnect buttons): full recovery — every peer torn down.
+      async function restartSelectedSignaling({ keepEstablished = false } = {}) {
+        if (keepEstablished) cleanupProvisionalPeers();
+        else Array.from(state.peers.keys()).forEach((id) => cleanupPeer(id));
         els.p2pErrorOverlay.classList.add('hidden');
         if (state.signalMethod === 'manual') {
           manualDiscardInvite();
@@ -4683,6 +4916,9 @@
         const runId = ++state.runId;
         runRoomToken = state.roomId;
         stopAllSignalFamilies();
+        // Shared seek once after teardown: pill + discovery notice, exactly
+        // once, before any family opens (baseline omitted the re-arm here).
+        beginSignalingSeek(runId);
         const stillOwnsRun = () => isCurrentRun(runId) && roomTokenForRun(runId) === state.roomId;
         if (state.signalMethod === 'mqtt' || state.signalMethod === 'nostr') {
           await startEncryptedRoom(state.signalMethod, runId);
@@ -4775,7 +5011,6 @@
       // 13. Init
       // ============================================================
       els.roomInput.value = generateMnemonicToken(10);
-      els.trackerConfigInput.value = state.trackers.join('\n');
 
       const initial = parseHash();
       enterMode(initial.mode, initial.roomId, initial.clean, initial.signal);

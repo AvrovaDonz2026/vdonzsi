@@ -18,14 +18,22 @@ const loadNoble = () => (nobleLoad ??= Promise.all([
 
 // Operator-documented public nodes (see README for provenance). Small explicit list;
 // availability is never guaranteed and callers must treat each entry as best-effort.
+// Every entry below was probe-checked for WSS protocol forwarding before inclusion.
 export const SIGNAL_ENDPOINTS = {
   mqtt: [
     'wss://broker.emqx.io:8084/mqtt',
     'wss://broker.hivemq.com:8884/mqtt',
+    'wss://broker.connectmq.com:8084/mqtt',
+    'wss://test.mosquitto.org:8081',
   ],
   nostr: [
     'wss://relay.damus.io',
     'wss://nos.lol',
+    'wss://relay.primal.net',
+    'wss://relay.snort.social',
+    'wss://relay.nostr.net',
+    'wss://offchain.pub',
+    'wss://nostr.mom',
   ],
 };
 
