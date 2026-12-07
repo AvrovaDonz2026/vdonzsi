@@ -796,21 +796,58 @@ try {
     for (let r = 0; r < 4; r++) if (r !== senderIdx) deliveries.push({ key, recipientIdx: r, name: expected[key].name, readyAt: null });
   }
   {
-    const end = Date.now() + BUDGET.files;
-    let announced = '';
-    while (Date.now() < end) {
-      let readyCount = 0;
-      for (const d of deliveries) {
-        if (!d.readyAt && await rowReady(parts[d.recipientIdx], d.name)) d.readyAt = Date.now();
-        if (d.readyAt) readyCount++;
+    const deliveryCapMs = 60000;
+    const deliveryStart = Date.now();
+    const watchers = deliveries.map(async (d) => {
+      const loc = parts[d.recipientIdx].page.locator('.transfer-item', { hasText: d.name }).locator('[data-dl]').first();
+      try {
+        await loc.waitFor({ state: 'attached', timeout: Math.max(1, deliveryCapMs - (Date.now() - deliveryStart)) });
+        d.readyAt = Date.now();
+      } catch {}
+    });
+    const progress = (async () => {
+      let announced = '';
+      while (Date.now() - deliveryStart < deliveryCapMs) {
+        const readyCount = deliveries.filter((d) => d.readyAt).length;
+        const sig = readyCount + '/' + deliveries.length;
+        if (sig !== announced) { log('stage3', 'download rows ready ' + sig); announced = sig; }
+        if (readyCount >= deliveries.length) break;
+        await sleep(1000);
       }
-      const sig = readyCount + '/' + deliveries.length;
-      if (sig !== announced) { log('stage3', 'download rows ready ' + sig); announced = sig; }
-      if (readyCount >= deliveries.length) break;
-      await sleep(1200);
+    })();
+    await Promise.all([Promise.all(watchers), progress]);
+    const missingDeliveries = deliveries.filter((d) => !d.readyAt);
+    const missing = missingDeliveries.map((d) => d.key + '->P' + (d.recipientIdx + 1));
+    if (missing.length) {
+      const diag = { atMs: elapsed(), missing, badges: badgeCounts, deliveries: [] };
+      for (const d of missingDeliveries) {
+        const senderIdx = d.key === 'A' ? 0 : 1;
+        let row = null; let rowError = null;
+        try {
+          row = await parts[d.recipientIdx].page.evaluate((fname) => {
+            const items = Array.from(document.querySelectorAll('.transfer-item'));
+            const el = items.find((x) => { const t = x.querySelector('.transfer-name'); return t && t.textContent.includes(fname); });
+            if (!el) return null;
+            return { speedText: (el.querySelector('[data-speed]') || {}).textContent || '', bytesText: (el.querySelector('[data-bytes]') || {}).textContent || '', hasDownload: !!el.querySelector('[data-dl]') };
+          }, d.name);
+        } catch (e) { rowError = sanitize(e && e.message); }
+        if (row) { row.speedText = sanitize(row.speedText); row.bytesText = sanitize(row.bytesText); }
+        const win = await sendWindow(parts[senderIdx]);
+        diag.deliveries.push({
+          key: d.key, recipient: 'P' + (d.recipientIdx + 1), sender: 'P' + (senderIdx + 1),
+          rowPresent: row ? true : (rowError ? null : false),
+          rowError,
+          rowSpeed: row ? row.speedText : null,
+          rowBytes: row ? row.bytesText : null,
+          rowHasDownload: row ? row.hasDownload : null,
+          senderWindow: win ? { packets: win.count, durationMs: win.last - win.first, binaryBytes: win.bytes } : null
+        });
+      }
+      evidence.phases.stage3Missing = diag;
+      const err = new Error('stage3 deliveries timeout missing: ' + missing.join(','));
+      err.stage3Missing = diag;
+      throw err;
     }
-    const missing = deliveries.filter((d) => !d.readyAt).map((d) => d.key + '->P' + (d.recipientIdx + 1));
-    if (missing.length) throw new Error('stage3 deliveries timeout missing: ' + missing.join(','));
   }
   const postFrames = await Promise.all(parts.map((p) => snapshot(p, true)));
   if (!exactActive(postFrames)) throw new Error('stage3 post-transfer: not exactly 3 active remote tiles on every participant');
@@ -948,6 +985,163 @@ try {
     if (!(camBack.magenta <= 0.35)) throw new Error('trackerSwitch camera return still shows stale magenta (frac=' + camBack.magenta + ')');
     switchEvidence.steps.cameraBack = { dims: camBack.w + 'x' + camBack.h, magenta: camBack.magenta, frameDelta: camBack.frames - screenAdv.frames, source: await srcCheck('cameraBackSource') };
     log('trackerSwitch PASS', JSON.stringify(switchEvidence.steps));
+    // Appended regression (local only): closing the first real file lane
+    // mid-transfer must fail terminally on both ends, not fake success.
+    phase = 'tracker-closed-lane';
+    {
+      const closedEvidence = { badgesBefore: null, laneRetained: false, laneWasOpen: false, laneClosed: false, nativePacketsBeforeClose: 0, senderSpeed: '', receiverSpeed: '', senderFailed: false, receiverFailed: false, senderSuccessClaimed: false, receiverSuccessClaimed: false, receiverHasDownload: false, recovery: null };
+      evidence.phases.trackerClosedLane = closedEvidence;
+      const isFailedText = (s) => /Failed|传输失败/.test(s || '');
+      const isDoneText = (s) => /完成|Done/.test(s || '');
+      const transferState = async (pp, fname) => {
+        try {
+          return await pp.page.evaluate((n) => {
+            const items = Array.from(document.querySelectorAll('.transfer-item'));
+            const el = items.find((x) => { const t = x.querySelector('.transfer-name'); return t && t.textContent.includes(n); });
+            if (!el) return { found: false, bytes: 0, speedText: '', hasDl: false };
+            const bt = (el.querySelector('[data-bytes]') || {}).textContent || '';
+            const m = bt.match(/^\s*([\d.]+)\s*(B|KB|MB|GB)/);
+            const mult = { B: 1, KB: 1024, MB: 1048576, GB: 1073741824 };
+            return { found: true, bytes: m ? Math.round(parseFloat(m[1]) * (mult[m[2]] || 1)) : 0, speedText: (el.querySelector('[data-speed]') || {}).textContent || '', hasDl: !!el.querySelector('[data-dl]') };
+          }, fname);
+        } catch { return { found: false, bytes: 0, speedText: '', hasDl: false }; }
+      };
+      const clearClosedHook = async () => {
+        try {
+          await sender.page.evaluate(() => { const rec = window.__vdsClosedLane; if (rec && rec.orig) { try { RTCDataChannel.prototype.send = rec.orig; } catch {} } window.__vdsClosedLane = null; });
+        } catch {}
+      };
+      let badgePair = [];
+      {
+        const endB = Date.now() + BUDGET.lanes;
+        while (Date.now() < endB) {
+          badgePair = await Promise.all([receiver, sender].map((pp) => badgeCount(pp)));
+          if (badgePair.every((n) => n === 4)) break;
+          await sleep(1000);
+        }
+      }
+      closedEvidence.badgesBefore = badgePair;
+      if (!badgePair.every((n) => n === 4)) throw new Error('trackerClosedLane precondition badges not exact 4 both: ' + JSON.stringify(badgePair));
+      const sizeC = 1024 * 1024 + 40123;
+      const bufC = bufA.subarray(4096, 4096 + sizeC);
+      const nameC = `vdsClosed-${TOK}.bin`;
+      await armFileReader(sender);
+      await sender.page.evaluate(() => {
+        if (window.__vdsClosedLane) return;
+        const orig = RTCDataChannel.prototype.send;
+        const rec = { dc: null, orig };
+        window.__vdsClosedLane = rec;
+        RTCDataChannel.prototype.send = function (data) {
+          const r = orig.call(this, data);
+          try {
+            let n = 0;
+            if (data instanceof ArrayBuffer) n = data.byteLength;
+            else if (ArrayBuffer.isView(data)) n = data.byteLength;
+            if (!rec.dc && n > 1024 && String(this.label || '').startsWith('file-')) rec.dc = this;
+          } catch {}
+          return r;
+        };
+      });
+      await sender.page.setInputFiles('#fileInput', { name: nameC, mimeType: 'application/octet-stream', buffer: bufC });
+      let recvState = { found: false, bytes: 0, speedText: '', hasDl: false };
+      {
+        const endW = Date.now() + BUDGET.files;
+        while (Date.now() < endW) {
+          recvState = await transferState(receiver, nameC);
+          if (recvState.found && recvState.bytes > 0) break;
+          await sleep(500);
+        }
+      }
+      if (!(recvState.found && recvState.bytes > 0)) {
+        await clearClosedHook();
+        await releaseFileReader(sender);
+        throw new Error('trackerClosedLane receiver never showed nonzero bytes for interrupted file; last=' + JSON.stringify(recvState));
+      }
+      const winC = await sendWindow(sender);
+      closedEvidence.nativePacketsBeforeClose = winC ? winC.count : 0;
+      const closeRes = await sender.page.evaluate(async () => {
+        const rec2 = window.__vdsClosedLane;
+        if (!rec2 || !rec2.dc) return { retained: false, wasOpen: false, isFile: false, stateAfter: '' };
+        const dc = rec2.dc;
+        const out = { retained: true, wasOpen: dc.readyState === 'open', isFile: String(dc.label || '').startsWith('file-'), stateAfter: 'open' };
+        try { dc.close(); } catch {}
+        out.stateAfter = dc.readyState;
+        if (out.stateAfter === 'open') {
+          try { await Promise.race([new Promise((res) => dc.addEventListener('close', res, { once: true })), new Promise((res) => setTimeout(res, 2000))]); } catch {}
+          out.stateAfter = dc.readyState;
+        }
+        return out;
+      });
+      closedEvidence.laneRetained = !!closeRes.retained;
+      closedEvidence.laneWasOpen = !!closeRes.wasOpen;
+      closedEvidence.laneClosed = !!(closeRes.retained && closeRes.isFile && (closeRes.stateAfter === 'closed' || closeRes.stateAfter === 'closing'));
+      closedEvidence.laneStateAfter = closeRes.stateAfter || '';
+      await clearClosedHook();
+      await releaseFileReader(sender);
+      if (!closedEvidence.laneClosed || !closedEvidence.laneWasOpen || !(closedEvidence.nativePacketsBeforeClose >= 1)) throw new Error('trackerClosedLane first native file lane not retained/open before close: ' + JSON.stringify(closeRes));
+      let sState = { found: false, bytes: 0, speedText: '', hasDl: false };
+      let rState = { found: false, bytes: 0, speedText: '', hasDl: false };
+      {
+        const endT = Date.now() + BUDGET.files;
+        while (Date.now() < endT) {
+          const pair = await Promise.all([transferState(sender, nameC), transferState(receiver, nameC)]);
+          sState = pair[0]; rState = pair[1];
+          if (isDoneText(sState.speedText) || (isFailedText(sState.speedText) && isFailedText(rState.speedText))) break;
+          await sleep(700);
+        }
+      }
+      closedEvidence.senderSpeed = sState.speedText;
+      closedEvidence.receiverSpeed = rState.speedText;
+      closedEvidence.senderFailed = isFailedText(sState.speedText);
+      closedEvidence.receiverFailed = isFailedText(rState.speedText);
+      closedEvidence.senderSuccessClaimed = isDoneText(sState.speedText);
+      closedEvidence.receiverSuccessClaimed = isDoneText(rState.speedText);
+      closedEvidence.receiverHasDownload = !!rState.hasDl;
+      if (!closedEvidence.senderFailed || !closedEvidence.receiverFailed || closedEvidence.senderSuccessClaimed || closedEvidence.receiverSuccessClaimed || closedEvidence.receiverHasDownload) {
+        throw new Error('trackerClosedLane interrupted transfer not terminally Failed on both ends; senderSpeed=' + JSON.stringify(sState.speedText) + ' receiverSpeed=' + JSON.stringify(rState.speedText) + ' receiverHasDownload=' + closedEvidence.receiverHasDownload);
+      }
+      const sizeD = 200 * 1024 + 777;
+      const bufD = makeBuf(sizeD, 123);
+      const nameD = `vdsAgain-${TOK}.bin`;
+      await sender.page.setInputFiles('#fileInput', { name: nameD, mimeType: 'application/octet-stream', buffer: bufD });
+      let readyD = false;
+      {
+        const endR = Date.now() + BUDGET.files;
+        while (Date.now() < endR) {
+          if (await rowReady(receiver, nameD)) { readyD = true; break; }
+          await sleep(800);
+        }
+      }
+      if (!readyD) throw new Error('trackerClosedLane recovery file download row never ready');
+      const dlPromise = receiver.page.waitForEvent('download', { timeout: 15000 });
+      await receiver.page.locator('.transfer-item', { hasText: nameD }).locator('[data-dl]').first().click();
+      const dl = await dlPromise;
+      const savePath = path.join(dlDir, 'P1-' + nameD);
+      await dl.saveAs(savePath);
+      const got = await fs.readFile(savePath);
+      closedEvidence.recovery = { size: sizeD, actualSize: got.length, match: got.length === sizeD && sha256(got) === sha256(bufD) };
+      if (!closedEvidence.recovery.match) throw new Error('trackerClosedLane recovery file hash/size mismatch');
+      const nameZ = `vdsZero-${TOK}.bin`;
+      await sender.page.setInputFiles('#fileInput', { name: nameZ, mimeType: 'application/octet-stream', buffer: Buffer.alloc(0) });
+      let readyZ = false;
+      {
+        const endZ = Date.now() + BUDGET.files;
+        while (Date.now() < endZ) {
+          if (await rowReady(receiver, nameZ)) { readyZ = true; break; }
+          await sleep(800);
+        }
+      }
+      if (!readyZ) throw new Error('trackerClosedLane zero-byte file download row never ready');
+      const dlZPromise = receiver.page.waitForEvent('download', { timeout: 15000 });
+      await receiver.page.locator('.transfer-item', { hasText: nameZ }).locator('[data-dl]').first().click();
+      const dlZ = await dlZPromise;
+      const saveZPath = path.join(dlDir, 'P1-' + nameZ);
+      await dlZ.saveAs(saveZPath);
+      const gotZ = await fs.readFile(saveZPath);
+      closedEvidence.zeroByte = { size: 0, actualSize: gotZ.length, match: gotZ.length === 0 };
+      if (!closedEvidence.zeroByte.match) throw new Error('trackerClosedLane zero-byte download size mismatch');
+      log('trackerClosedLane PASS', JSON.stringify(closedEvidence));
+    }
   }
 
   success = true;
@@ -964,6 +1158,7 @@ try {
   };
   evidence.failure = { phase, side: sideByPhase[phase] || phase, message: sanitize(e.message || String(e)) };
   if (e && e.stage2Timeout) evidence.failure.stage2Timeout = e.stage2Timeout;
+  if (e && e.stage3Missing) evidence.failure.stage3Missing = e.stage3Missing;
   console.log('[FAIL phase=' + phase + '] ' + sanitize(e.message || String(e)));
   if (phase === 'stage1-cameras') {
     try {
