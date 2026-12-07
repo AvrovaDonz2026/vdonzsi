@@ -554,6 +554,63 @@ async function stage1Snapshot(p) {
     }), 5000);
   } catch { return null; }
 }
+// Bounded, sanitized file-PC snapshot for stage3 lane-timeout failures:
+// file PCs only (stage1Snapshot kind classification; __vds.pcs carries no
+// peer identity), per-PC states/descriptions/candidates and file-* channel
+// stats. Types/states/counts only — never SDP, addresses, or peer IDs. Never throws.
+async function stage3Snapshot(p) {
+  const withTimeout = (promise, ms) => Promise.race([
+    promise,
+    new Promise((res) => setTimeout(() => res(null), ms))
+  ]);
+  try {
+    const snap = await withTimeout(p.page.evaluate(async () => {
+      const badgeEl = document.querySelector('#fileChannelStatus');
+      const badgeText = badgeEl ? String(badgeEl.textContent || '').slice(0, 80) : null;
+      const pcs = [];
+      for (const pc of ((window.__vds && window.__vds.pcs) || [])) {
+        if (pcs.length >= 8) break;
+        const entry = { sig: pc.signalingState, ice: pc.iceConnectionState, conn: pc.connectionState, gather: pc.iceGatheringState, kind: 'media', hasRemoteDesc: !!pc.remoteDescription, hasLocalDesc: !!pc.localDescription, localCands: {}, remoteCands: {}, selectedPair: null, fileChannels: 0, fileOpen: 0, dataChannels: [] };
+        try {
+          const trx = pc.getTransceivers();
+          const hasMedia = trx.some((t) => t.sender.track || t.receiver.track);
+          entry.kind = trx.length === 0 ? 'file' : (hasMedia ? 'media' : 'file');
+        } catch {}
+        if (entry.kind !== 'file') continue;
+        try {
+          const rep = await pc.getStats();
+          const cand = new Map(); let sel = null;
+          rep.forEach((r) => {
+            if (r.type === 'local-candidate') { cand.set(r.id, r.candidateType + ':' + (r.protocol || '')); entry.localCands[r.candidateType || '?'] = (entry.localCands[r.candidateType || '?'] || 0) + 1; }
+            if (r.type === 'remote-candidate') { cand.set(r.id, r.candidateType + ':' + (r.protocol || '')); entry.remoteCands[r.candidateType || '?'] = (entry.remoteCands[r.candidateType || '?'] || 0) + 1; }
+            if (r.type === 'candidate-pair' && (r.selected || r.nominated)) sel = r;
+            if (r.type === 'data-channel' && String(r.label || '').startsWith('file-')) {
+              entry.dataChannels.push({
+                label: String(r.label || '').slice(0, 32), state: r.state || '?',
+                messagesSent: r.messagesSent || 0, messagesReceived: r.messagesReceived || 0
+              });
+            }
+          });
+          if (sel) entry.selectedPair = (cand.get(sel.localCandidateId) || '?') + '<->' + (cand.get(sel.remoteCandidateId) || '?');
+        } catch {}
+        entry.fileChannels = entry.dataChannels.length;
+        entry.fileOpen = entry.dataChannels.filter((d) => d.state === 'open').length;
+        entry.dataChannels = entry.dataChannels.slice(0, 16);
+        pcs.push(entry);
+      }
+      return { badgeText, pcs };
+    }), 5000);
+    if (!snap) return null;
+    return {
+      badgeText: snap.badgeText == null ? null : sanitize(snap.badgeText),
+      pcs: (snap.pcs || []).map((pc) => ({
+        ...pc,
+        dataChannels: (pc.dataChannels || []).map((d) => ({ ...d, label: sanitize(d.label) }))
+      }))
+    };
+  } catch { return null; }
+}
+
 // Companion proof for tracker switching: the single stable media PC's video
 // sender must carry the SAME track object as the local preview <video>.
 // Publishes only {sameSource, videoSenders} — never track/peer IDs.
@@ -761,7 +818,20 @@ try {
     const exact12 = badgeCounts.every((n) => n === 12);
     log('stage3', 'file lane badge counts=' + JSON.stringify(badgeCounts) + ' exact12=' + exact12 + ' firstAll12AtMs=' + (all12At ? all12At - runEpoch : 'never'));
     evidence.phases.stage3Lanes = { observedCounts: badgeCounts, exact12, firstAll12AtMs: all12At ? all12At - runEpoch : null, budgetMs: BUDGET.lanes };
-    if (!exact12) throw new Error(`stage3 precondition: expected exactly 12 file lanes (3 peers x 4) on every participant; observed ${JSON.stringify(badgeCounts)}`);
+    if (!exact12) {
+      let stage3Snapshots = null;
+      try {
+        const snaps = await Promise.all(parts.map((pp) => (pp ? stage3Snapshot(pp) : Promise.resolve(null))));
+        stage3Snapshots = parts.map((pp, i) => ({ participant: 'P' + (i + 1), ...(snaps[i] || { error: 'snapshot-unavailable' }) }));
+      } catch { stage3Snapshots = parts.map((pp, i) => ({ participant: 'P' + (i + 1), error: 'snapshot-unavailable' })); }
+      const consoleSamples = parts.map((pp, i) => ({ participant: 'P' + (i + 1), samples: pp ? pp.consoleErrors.slice(0, 3) : [] }));
+      evidence.phases.stage3Lanes.stage3Snapshot = stage3Snapshots;
+      evidence.phases.stage3Lanes.consoleSamples = consoleSamples;
+      const err = new Error(`stage3 precondition: expected exactly 12 file lanes (3 peers x 4) on every participant; observed ${JSON.stringify(badgeCounts)}`);
+      err.stage3Snapshot = stage3Snapshots;
+      err.consoleSamples = consoleSamples;
+      throw err;
+    }
   }
 
   const preFrames = await Promise.all(parts.map((p) => snapshot(p, false)));
@@ -1159,6 +1229,8 @@ try {
   evidence.failure = { phase, side: sideByPhase[phase] || phase, message: sanitize(e.message || String(e)) };
   if (e && e.stage2Timeout) evidence.failure.stage2Timeout = e.stage2Timeout;
   if (e && e.stage3Missing) evidence.failure.stage3Missing = e.stage3Missing;
+  if (e && e.stage3Snapshot) evidence.failure.stage3Snapshot = e.stage3Snapshot;
+  if (e && e.consoleSamples) evidence.failure.consoleSamples = e.consoleSamples;
   console.log('[FAIL phase=' + phase + '] ' + sanitize(e.message || String(e)));
   if (phase === 'stage1-cameras') {
     try {
@@ -1175,7 +1247,8 @@ try {
       participant: 'P' + (i + 1),
       pageErrorCount: p ? p.pageErrors.length : 0,
       consoleErrorCount: p ? p.consoleErrors.length : 0,
-      samples: p ? p.pageErrors.slice(0, 3) : []
+      samples: p ? p.pageErrors.slice(0, 3) : [],
+      consoleSamples: p ? p.consoleErrors.slice(0, 3) : []
     }))
   };
   await writeEvidence();
