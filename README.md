@@ -34,4 +34,19 @@ MQTT / Nostr 模式同样会自动重连断开的节点，超时提示里写明�
 
 信令说明：房间内的音视频和文件始终是浏览器之间的端到端直连，公共节点只参与握手；没有 TURN 中继，对称型 NAT 或严格防火墙可能无法打通，先换个网络或改用手动码再试。这里不保存任何房间记录，密钥只在 URL Hash 里。
 
+## 本地测试
+
+浏览器端到端测试在 `tests/` 下，只用 Node 22 + Playwright，不需要构建应用（应用仍是纯静态文件，测试不改动发布文件）。默认不设 `VDS_BASE_URL` 时，测试在本机回环上用真实 Chromium 跑完四路假摄像头、两路 Chrome 标签页共享、两文件并发传输与六次校验和一致的下载：
+
+```bash
+cd tests
+npm ci
+npx playwright install --no-shell chromium
+npm test
+```
+
+`npm test` 运行 `node meeting.e2e.mjs`。GitHub Actions 的 PR 与推到 `main` 的检查（Browser E2E）只跑这一路本机回环测试，结果确定，不依赖公网基础设施。
+
+生产冒烟（Production smoke）是另一道独立检查，只能在 Actions 里手动触发或由每日定时运行：它把同样的测试指向生产站 `https://v.donz.si/`，走公共信令与相同的 ICE 路径。冒烟失败不会拦截 PR 合入，也不需要任何生产密钥。
+
 实现细节见[架构文档](./ARCHITECTURE.md)。许可证：[BSD 3-Clause](./LICENSE)。

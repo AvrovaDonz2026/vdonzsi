@@ -1,0 +1,710 @@
+// tests/meeting.e2e.mjs — 4-participant WebRTC meeting gate (camera, native screen, concurrent files).
+//
+// Local (default): serves this workspace on 127.0.0.1, one minimal local Nostr relay,
+//                  offsite network isolated by the harness (WebSocket/HTTP blocked,
+//                  public STUN stripped in the harness PC wrapper). Real app crypto/
+//                  signaling handling over a real local socket; no production source changes.
+// Live:             VDS_BASE_URL=https://v.donz.si/ npm test
+//                  Same scenarios against the deployed app: real auto signaling,
+//                  unchanged ICE config / public nodes.
+//
+// Run from tests/:  npm test        (or: node meeting.e2e.mjs)
+// Optional env:     VDS_BASE_URL, VDS_EVIDENCE_PATH, VDS_CHROME_PATH (dev convenience only).
+
+import { chromium } from 'playwright';
+import { WebSocketServer } from 'ws';
+import http from 'node:http';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const ORIGIN_APP = process.env.VDS_BASE_URL || '';
+const LIVE = !!ORIGIN_APP;
+const EVIDENCE_PATH = process.env.VDS_EVIDENCE_PATH || null; // optional sanitized JSON destination (CI diagnostics upload)
+const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(TESTS_DIR, '..');
+const runEpoch = Date.now();
+// Bounded phase budgets (ms). Local loopback is fast; live discovery gets more room.
+const BUDGET = ORIGIN_APP
+  ? { room: 40000, tiles: 35000, frames: 12000, markers: 20000, lanes: 40000, files: 60000 }
+  : { room: 25000, tiles: 25000, frames: 10000, markers: 15000, lanes: 30000, files: 30000 };
+const t0 = Date.now();
+const elapsed = () => Date.now() - t0;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const hex = (n) => randomBytes(n).toString('hex');
+const sha256 = (b) => createHash('sha256').update(b).digest('hex');
+const log = (stage, msg) => console.log(`[${stage} +${(elapsed() / 1000).toFixed(1)}s] ${msg}`);
+
+function sanitize(s) {
+  return String(s == null ? '' : s)
+    .replace(/https?:\/\/\S+/g, '[url]')
+    .replace(/wss?:\/\/\S+/g, '[ws-url]')
+    .replace(/#\S+/g, '#[redacted]')
+    .replace(/[0-9a-f]{24,}/gi, '[token]')
+    .replace(/\s+/g, ' ')
+    .slice(0, 180);
+}
+
+const evidence = {
+  mode: LIVE ? 'live' : 'local',
+  generatedAt: new Date().toISOString(),
+  browserVersion: null,
+  participants: 4,
+  signaling: LIVE ? 'production default auto (unmodified)' : 'local minimal Nostr relay via app signal=nostr knob + localStorage endpoints',
+  ice: LIVE ? 'production default ICE (unmodified)' : 'host-only (public STUN stripped by harness wrapper; loopback)',
+  inputs: {
+    camera: 'Chrome fake camera/mic device (TEST INPUT)',
+    screens: 'native getDisplayMedia tab capture, auto-select-by-title per separate Chrome process'
+  },
+  phases: {},
+  verdict: 'INCOMPLETE'
+};
+async function writeEvidence() {
+  if (!EVIDENCE_PATH) return;
+  try { await fs.writeFile(EVIDENCE_PATH, JSON.stringify(evidence, null, 2)); }
+  catch (e) { console.log('[evidence] write failed: ' + sanitize(e.message)); }
+}
+
+// ---------------- local servers ----------------
+const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
+const TOK = hex(3);
+const TARGETS = {
+  magenta: { title: `VDS_SCREEN_MAGENTA_${TOK}`, color: '#ff00ff' },
+  yellow: { title: `VDS_SCREEN_YELLOW_${TOK}`, color: '#ffff00' }
+};
+function targetHtml(t) {
+  return '<!doctype html><html><head><meta charset="utf-8"><title>' + t.title + '</title>' +
+    '<style>html,body{margin:0;height:100%;background:' + t.color + ';overflow:hidden}#box{position:absolute;width:140px;height:90px;background:#fff;left:0;top:38%}</style></head>' +
+    '<body><div id="box"></div><script>const b=document.getElementById("box");function f(t){const w=Math.max(200,innerWidth-160);b.style.left=((t/9)%w)+"px";requestAnimationFrame(f);}requestAnimationFrame(f);</script></body></html>';
+}
+function startStaticServer() {
+  const server = http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      if (url.pathname === '/__target/magenta' || url.pathname === '/__target/yellow') {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        return res.end(targetHtml(TARGETS[url.pathname.slice(10)]));
+      }
+      const rel = url.pathname === '/' ? '/index.html' : url.pathname;
+      const allowed = rel === '/index.html' || rel === '/i18n.js' || rel === '/signaling.js' || rel.startsWith('/vendor/');
+      if (!allowed) { res.writeHead(404); return res.end(); }
+      const file = path.normalize(path.join(REPO_ROOT, rel));
+      if (!file.startsWith(REPO_ROOT)) { res.writeHead(403); return res.end(); }
+      const body = await fs.readFile(file);
+      res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream' });
+      res.end(body);
+    } catch { res.writeHead(404); res.end(); }
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port })));
+}
+function startRelay() {
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  const subs = new Set();
+  wss.on('connection', (ws) => {
+    const entry = { ws, subIds: new Map() };
+    subs.add(entry);
+    ws.on('message', (data) => {
+      let msg; try { msg = JSON.parse(data.toString()); } catch { return; }
+      if (!Array.isArray(msg)) return;
+      if (msg[0] === 'REQ') {
+        const subId = String(msg[1] || '');
+        const filter = msg[2] || {};
+        const topics = Array.isArray(filter['#t']) ? filter['#t'].map(String) : [];
+        entry.subIds.set(subId, new Set(topics));
+        try { ws.send(JSON.stringify(['EOSE', subId])); } catch {}
+      } else if (msg[0] === 'EVENT') {
+        const ev = msg[1];
+        const tag = ev && Array.isArray(ev.tags) ? ev.tags.find((t) => Array.isArray(t) && t[0] === 't') : null;
+        const topic = tag ? String(tag[1]) : null;
+        for (const other of subs) {
+          if (other.ws.readyState !== 1) continue;
+          for (const [subId, topics] of other.subIds) {
+            if (!topic || topics.size === 0 || topics.has(topic)) {
+              try { other.ws.send(JSON.stringify(['EVENT', subId, ev])); } catch {}
+            }
+          }
+        }
+      } else if (msg[0] === 'CLOSE') {
+        entry.subIds.delete(String(msg[1] || ''));
+      }
+    });
+    ws.on('close', () => subs.delete(entry));
+  });
+  return new Promise((resolve) => wss.on('listening', () => resolve({ wss, port: wss.address().port })));
+}
+
+// ---------------- instrumentation (pass-through; local mode strips public STUN) ----------------
+function vdsInstrument({ local } = {}) {
+  const V = { pcs: [], captures: [], fileSend: null };
+  window.__vds = V;
+  try {
+    const OrigPC = window.RTCPeerConnection;
+    function PCWrapper(cfg, ...rest) {
+      let useCfg = cfg;
+      if (local && cfg && typeof cfg === 'object') { useCfg = { ...cfg, iceServers: [] }; }
+      const pc = new OrigPC(useCfg, ...rest);
+      try { V.pcs.push(pc); } catch {}
+      return pc;
+    }
+    PCWrapper.prototype = OrigPC.prototype;
+    window.RTCPeerConnection = PCWrapper;
+  } catch {}
+  try {
+    const os = RTCDataChannel.prototype.send;
+    RTCDataChannel.prototype.send = function (data) {
+      try {
+        let n = 0;
+        if (data instanceof ArrayBuffer) n = data.byteLength;
+        else if (ArrayBuffer.isView(data)) n = data.byteLength;
+        if (n > 1024 && String(this.label || '').startsWith('file-')) {
+          const t = Date.now();
+          if (!V.fileSend) V.fileSend = { first: t, last: t, packets: 0, bytes: 0 };
+          V.fileSend.first = Math.min(V.fileSend.first, t);
+          V.fileSend.last = Math.max(V.fileSend.last, t);
+          V.fileSend.packets++; V.fileSend.bytes += n;
+        }
+      } catch {}
+      return os.call(this, data);
+    };
+  } catch {}
+  try {
+    const md = navigator.mediaDevices;
+    if (md && md.getDisplayMedia) {
+      const og = md.getDisplayMedia.bind(md);
+      md.getDisplayMedia = async (...a) => {
+        try {
+          const st = await og(...a);
+          const tr = st.getVideoTracks()[0];
+          const s = tr && tr.getSettings ? tr.getSettings() : {};
+          V.captures.push({ api: 'native-getDisplayMedia', ok: true, w: s.width || 0, h: s.height || 0, displaySurface: s.displaySurface || '', t: Date.now() });
+          return st;
+        } catch (e) {
+          V.captures.push({ api: 'native-getDisplayMedia', ok: false, error: String((e && e.name) || e), t: Date.now() });
+          throw e;
+        }
+      };
+    }
+  } catch {}
+}
+
+// ---------------- participants ----------------
+const parts = [];
+let relayUrl = null;
+let fixtureBase = null;
+
+async function createParticipant(idx, targetKey) {
+  const args = [
+    '--no-sandbox', '--disable-dev-shm-usage',
+    '--use-fake-device-for-media-stream',
+    '--autoplay-policy=no-user-gesture-required',
+    '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
+    '--window-size=1280,900'
+  ];
+  if (targetKey) {
+    const title = TARGETS[targetKey].title;
+    args.push('--auto-select-tab-capture-source-by-title=' + title);
+    args.push('--auto-select-desktop-capture-source-by-title=' + title);
+  }
+  const launchOpts = { headless: !process.env.VDS_HEADED, args, ignoreDefaultArgs: ['--use-fake-ui-for-media-stream'] };
+  if (process.env.VDS_CHROME_PATH) launchOpts.executablePath = process.env.VDS_CHROME_PATH;
+  else launchOpts.channel = 'chromium';
+  const browser = await chromium.launch(launchOpts);
+  if (!evidence.browserVersion) { try { evidence.browserVersion = browser.version(); } catch {} }
+  const context = await browser.newContext({
+    permissions: ['camera', 'microphone'], acceptDownloads: true,
+    viewport: { width: 1280, height: 900 }
+  });
+  await context.addInitScript(vdsInstrument, { local: !LIVE });
+  if (!LIVE) {
+    // Isolate offsite HTTP(S); WebSocket signaling to offsite is not used in
+    // local mode (app is steered to the local relay via signal=nostr + storage).
+    await context.route('**/*', (route) => {
+      const u = route.request().url();
+      if (u.startsWith('http://127.0.0.1')) return route.continue();
+      return route.abort();
+    });
+    await context.addInitScript((url) => {
+      try { localStorage.setItem('v_donz_si_nostr_v1', JSON.stringify([url])); } catch {}
+    }, relayUrl);
+  }
+  const p = { idx, label: 'P' + idx, browser, context, page: null, pageErrors: [], consoleErrors: [] };
+  if (targetKey) {
+    const tp = await context.newPage();
+    await tp.goto(`${fixtureBase}/__target/${targetKey}`, { waitUntil: 'load', timeout: 20000 });
+    p.targetPage = tp;
+  }
+  p.page = await context.newPage();
+  p.page.on('pageerror', (e) => p.pageErrors.push(sanitize(e && e.message)));
+  p.page.on('console', (m) => { if (m.type() === 'error') p.consoleErrors.push(sanitize(m.text())); });
+  parts[idx - 1] = p;
+  return p;
+}
+
+async function snapshot(p, markers) {
+  return await p.page.evaluate((want) => {
+    const tiles = Array.from(document.querySelectorAll('#videoGrid .video-tile'));
+    let ctx = null;
+    if (want) { const c = document.createElement('canvas'); c.width = 160; c.height = 90; ctx = c.getContext('2d', { willReadFrequently: true }); }
+    function fracs(v) {
+      if (!ctx || !v || v.readyState < 2 || !v.videoWidth) return { magenta: 0, yellow: 0 };
+      try {
+        ctx.drawImage(v, 0, 0, 160, 90);
+        const d = ctx.getImageData(0, 0, 160, 90).data;
+        let m = 0, y = 0;
+        for (let i = 0; i < d.length; i += 16) {
+          const r = d[i], g = d[i + 1], b = d[i + 2];
+          if (r > 180 && g < 120 && b > 180) m++;
+          if (r > 180 && g > 180 && b < 120) y++;
+        }
+        const n = d.length / 16;
+        return { magenta: m / n, yellow: y / n };
+      } catch { return { magenta: 0, yellow: 0 }; }
+    }
+    const remote = []; let local = null;
+    for (const tile of tiles) {
+      const v = tile.querySelector('video');
+      let q = null;
+      try { q = v && v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null; } catch {}
+      const f = fracs(v);
+      const total = q ? (q.totalVideoFrames || 0) : 0;
+      const dropped = q ? (q.droppedVideoFrames || 0) : 0;
+      const presented = Math.max(0, total - dropped);
+      const rec = {
+        key: tile.id, // internal matching key only; never logged/written
+        w: v ? v.videoWidth : 0, h: v ? v.videoHeight : 0,
+        frames: presented, total, dropped, paused: v ? !!v.paused : true,
+        ready: v ? v.readyState : 0,
+        magenta: +f.magenta.toFixed(3), yellow: +f.yellow.toFixed(3)
+      };
+      if (tile.id === 'tile_local') local = rec; else remote.push(rec);
+    }
+    return { remote, local, visibility: document.visibilityState, hasFocus: document.hasFocus() };
+  }, !!markers);
+}
+const snapSummary = (snaps) => snaps.map((s, i) => `P${i + 1}:remote=${s.remote.length} dims=${s.remote.map((r) => r.w + 'x' + r.h).join(',')} presented=[${s.remote.map((r) => r.frames).join(',')}]`).join(' | ');
+// Exact gate: exactly 3 remote tiles per participant, each ready, unpaused,
+// non-zero dims. Keyed by internal tile key; a missing/replaced key fails.
+function exactActive(snaps) {
+  if (!snaps || snaps.length !== 4) return false;
+  return snaps.every((s) => Array.isArray(s.remote) && s.remote.length === 3 &&
+    s.remote.every((r) => r.key && r.key !== 'tile_local' && r.ready >= 2 && !r.paused && r.w > 0 && r.h > 0));
+}
+function keyDeltas(base, cur, need) {
+  for (let i = 0; i < 4; i++) {
+    const bmap = new Map((base[i].remote || []).map((r) => [r.key, r]));
+    if (bmap.size !== 3 || (cur[i].remote || []).length !== 3) return null;
+    for (const r of cur[i].remote) {
+      const b = bmap.get(r.key);
+      if (!b) return null;
+      if (!Number.isFinite(r.frames) || !Number.isFinite(b.frames) || r.frames < b.frames) return null;
+      if (r.frames - b.frames < need) return null;
+    }
+  }
+  return cur.map((s, i) => {
+    const bmap = new Map(base[i].remote.map((r) => [r.key, r]));
+    return s.remote.map((r) => r.frames - bmap.get(r.key).frames);
+  });
+}
+
+async function waitTiles(timeoutMs) {
+  const end = Date.now() + timeoutMs; let last = null;
+  while (Date.now() < end) {
+    last = await Promise.all(parts.map((p) => snapshot(p, false)));
+    if (exactActive(last)) return last;
+    await sleep(600);
+  }
+  throw new Error('remote tiles/dims timeout; last: ' + snapSummary(last || []));
+}
+// Cumulative per-tile advance (fake/native sources present at variable rates;
+// a short-window simultaneous threshold is flaky). Requires every one of the
+// 12 remote directions to gain >= need frames from its first observation.
+async function waitFramesAdvance(timeoutMs, markers, label, need = 8) {
+  const end = Date.now() + timeoutMs;
+  let base = null; let cur = null; let best = null;
+  while (Date.now() < end) {
+    cur = await Promise.all(parts.map((p) => snapshot(p, markers)));
+    if (exactActive(cur)) {
+      if (!base) base = cur;
+      else {
+        const sameKeys = cur.every((sn, i) => {
+          const a = new Set(base[i].remote.map((r) => r.key));
+          const bset = new Set(sn.remote.map((r) => r.key));
+          return a.size === 3 && bset.size === 3 && [...a].every((k) => bset.has(k));
+        });
+        if (!sameKeys) base = cur; // tile set replaced (screen switch): re-anchor
+        else {
+          const deltas = keyDeltas(base, cur, need);
+          if (deltas) return { base, cur, deltas };
+          let worst = Infinity;
+          for (let i = 0; i < 4; i++) {
+            const bm = new Map(base[i].remote.map((r) => [r.key, r]));
+            for (const r of cur[i].remote) {
+              const b = bm.get(r.key);
+              worst = Math.min(worst, b ? r.frames - b.frames : -1);
+            }
+          }
+          if (!best || worst > best.worst) best = { worst, base: base.map((sn) => sn.remote.map((r) => r.frames)), cur: cur.map((sn) => sn.remote.map((r) => r.frames)) };
+        }
+      }
+    }
+    await sleep(1200);
+  }
+  const details = (cur || []).map((sn, i) => `P${i + 1}[vis=${sn.visibility || '?'} focus=${!!sn.hasFocus} ready=[${(sn.remote || []).map((r) => r.ready).join(',')}] paused=[${(sn.remote || []).map((r) => r.paused ? 1 : 0).join(',')}] dims=${(sn.remote || []).map((r) => r.w + 'x' + r.h).join(',')} presented=[${(sn.remote || []).map((r) => r.frames).join(',')}]`).join(' ');
+  throw new Error(label + ' frame-advance timeout worst=' + (best ? best.worst : 'NA') + ' bestBase=' + JSON.stringify(best ? best.base : null) + ' bestCur=' + JSON.stringify(best ? best.cur : null) + '; ' + details);
+}
+
+async function badgeCount(p) {
+  try {
+    const t = await p.page.textContent('#fileChannelStatus', { timeout: 2000 });
+    const m = t && String(t).match(/\d+/);
+    return m ? parseInt(m[0], 10) : 0;
+  } catch { return 0; }
+}
+async function rowReady(p, name) {
+  try {
+    return await p.page.evaluate((fname) => {
+      const items = Array.from(document.querySelectorAll('.transfer-item'));
+      return items.some((el) => {
+        const n = el.querySelector('.transfer-name');
+        return n && n.textContent.includes(fname) && !!el.querySelector('[data-dl]');
+      });
+    }, name);
+  } catch { return false; }
+}
+// Plain traffic probe from the final stats pass: every participant must
+// show data-channel activity on file-* lanes (sent as sender, received as
+// peer). Asserts traffic only; does not prove ICE ordering. Six SHA-verified
+// downloads remain the independent delivery proof.
+async function fileFlow(p) {
+  try {
+    return await p.page.evaluate(async () => {
+      let sent = 0, received = 0;
+      const list = (window.__vds && window.__vds.pcs) || [];
+      for (const pc of list) {
+        try {
+          const rep = await pc.getStats();
+          rep.forEach((r) => {
+            if (r.type === 'data-channel' && String(r.label || '').startsWith('file-')) {
+              sent += r.messagesSent || 0;
+              received += r.messagesReceived || 0;
+            }
+          });
+        } catch {}
+      }
+      return { sent, received };
+    });
+  } catch { return { sent: 0, received: 0 }; }
+}
+async function sendWindow(p) {
+  try {
+    return await p.page.evaluate(() => {
+      const w = window.__vds ? window.__vds.fileSend : null;
+      if (!w) return null;
+      return { count: w.packets, first: w.first, last: w.last, bytes: w.bytes };
+    });
+  } catch { return null; }
+}
+async function iceCounts(p) {
+  try {
+    return await p.page.evaluate(async () => {
+      const counts = {}; let pcs = 0;
+      const list = (window.__vds && window.__vds.pcs) || [];
+      for (const pc of list) {
+        try {
+          const rep = await pc.getStats(); pcs++;
+          const cand = new Map(); let sel = null;
+          rep.forEach((r) => {
+            if (r.type === 'local-candidate' || r.type === 'remote-candidate') cand.set(r.id, r.candidateType);
+            if (r.type === 'candidate-pair' && (r.selected || r.nominated)) sel = r;
+          });
+          if (sel) {
+            const k = (cand.get(sel.localCandidateId) || '?') + '<->' + (cand.get(sel.remoteCandidateId) || '?');
+            counts[k] = (counts[k] || 0) + 1;
+          }
+        } catch {}
+      }
+      return { pcs, counts };
+    });
+  } catch { return { pcs: 0, counts: {} }; }
+}
+async function capturesOf(p) {
+  try { return await p.page.evaluate(() => (window.__vds ? window.__vds.captures : [])); }
+  catch { return []; }
+}
+
+// ---------------- main ----------------
+let phase = 'init';
+let success = false;
+let staticServer = null, wssHandle = null, scratchDir = null;
+
+try {
+  scratchDir = await fs.mkdtemp('/tmp/vds-e2e-');
+  const dlDir = path.join(scratchDir, 'dl');
+  await fs.mkdir(dlDir, { recursive: true });
+
+  const stat = await startStaticServer();
+  staticServer = stat.server;
+  fixtureBase = `http://127.0.0.1:${stat.port}`;
+  if (!LIVE) {
+    const relay = await startRelay();
+    wssHandle = relay.wss;
+    relayUrl = `ws://127.0.0.1:${relay.port}`;
+  }
+  const baseUrl = LIVE ? ORIGIN_APP : `${fixtureBase}/`;
+
+  phase = 'launch';
+  log('launch', `starting 4 separate Chrome processes (${LIVE ? 'live app' : 'local workspace'}; fake camera TEST INPUT; native tab capture for screens)`);
+  await createParticipant(1, null);
+  await createParticipant(2, null);
+  await createParticipant(3, 'magenta');
+  await createParticipant(4, 'yellow');
+  log('launch', 'browserVersion=' + (evidence.browserVersion || '?'));
+
+  phase = 'entry';
+  const p1 = parts[0];
+  await p1.page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await p1.page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+  if (!LIVE) await p1.page.selectOption('#signalSelect', 'nostr');
+  await p1.page.click('#startPushBtn');
+  await p1.page.waitForFunction(() => {
+    const el = document.querySelector('#meetingUrlInput');
+    return el && el.value && el.value.length > 10;
+  }, null, { timeout: 20000 });
+  const meetingUrl = await p1.page.inputValue('#meetingUrlInput');
+  if (!meetingUrl) throw new Error('entry: meetingUrlInput empty after #startPushBtn');
+  log('entry', 'creator entered via #startPushBtn; meeting link obtained (not logged)');
+  for (let i = 1; i < 4; i++) {
+    const p = parts[i];
+    await p.page.goto(meetingUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    log('entry', p.label + ' opened meeting link');
+  }
+  for (const p of parts) {
+    await p.page.waitForSelector('#btnStartCam', { state: 'visible', timeout: 30000 });
+    await p.page.selectOption('#selResolution', '1280x720');
+    await p.page.selectOption('#selFps', '30');
+    const chosen = await p.page.evaluate(() => ({
+      res: document.querySelector('#selResolution')?.value,
+      fps: document.querySelector('#selFps')?.value
+    }));
+    if (chosen.res !== '1280x720' || chosen.fps !== '30') throw new Error(`entry: ${p.label} 720p/30 selection not applied (${JSON.stringify(chosen)})`);
+  }
+  log('entry', 'all 4 in room UI, 720p30 selected');
+
+  // Stage 1: all four cameras in parallel.
+  phase = 'stage1-cameras';
+  const clicks = await Promise.allSettled(parts.map((p) => p.page.click('#btnStartCam', { timeout: 20000 })));
+  const bad = clicks.map((r, i) => (r.status === 'rejected' ? parts[i].label : null)).filter(Boolean);
+  if (bad.length) throw new Error('stage1 camera click failed: ' + bad.join(','));
+  log('stage1', 'all 4 #btnStartCam clicks issued in parallel');
+  await waitTiles(BUDGET.tiles);
+  const frames1 = await waitFramesAdvance(BUDGET.frames, false, 'stage1');
+  evidence.phases.stage1 = {
+    remoteTilesPerParticipant: frames1.cur.map((s) => s.remote.length),
+    dims: frames1.cur.map((s) => s.remote.map((r) => r.w + 'x' + r.h)),
+    frameDeltas: frames1.deltas,
+    directionsVerified: 12,
+    capture: 'fake camera/mic device (TEST INPUT)'
+  };
+  log('stage1', 'PASS 12 directions with dims + advancing frames: ' + snapSummary(frames1.cur));
+
+  // Stage 2: P3/P4 switch to native tab screens; P1/P2 keep cameras.
+  phase = 'stage2-screens';
+  const scr = await Promise.allSettled([
+    parts[2].page.click('#btnStartScreen', { timeout: 20000 }),
+    parts[3].page.click('#btnStartScreen', { timeout: 20000 })
+  ]);
+  if (scr.some((r) => r.status === 'rejected')) throw new Error('stage2 screen click failed');
+  log('stage2', 'P3/P4 #btnStartScreen clicks issued (native tab capture by title)');
+  const has = (s, k) => s.remote.some((r) => r[k] > 0.35);
+  const markersOk = (snaps) => has(snaps[0], 'magenta') && has(snaps[0], 'yellow') &&
+    has(snaps[1], 'magenta') && has(snaps[1], 'yellow') && has(snaps[3], 'magenta') && has(snaps[2], 'yellow');
+  let markerSnaps = null;
+  {
+    const end = Date.now() + BUDGET.markers;
+    while (Date.now() < end) {
+      markerSnaps = await Promise.all(parts.map((p) => snapshot(p, true)));
+      if (markersOk(markerSnaps)) break;
+      markerSnaps = null;
+      await sleep(900);
+    }
+  }
+  if (!markerSnaps) {
+    const last = await Promise.all(parts.map((p) => snapshot(p, true))).catch(() => null);
+    throw new Error('stage2 screen markers timeout; last per observer: ' +
+      (last ? last.map((s, i) => 'P' + (i + 1) + ' M[' + s.remote.map((r) => r.magenta).join(',') + '] Y[' + s.remote.map((r) => r.yellow).join(',') + ']').join(' | ') : 'unavailable'));
+  }
+  // Native tab capture can focus the captured tab, hiding the sender app
+  // page so its remote video elements stop presenting frames. Bring the
+  // two sender app pages forward; captured tabs remain the real sources.
+  await Promise.all(parts.slice(2).map((p) => p.page.bringToFront()));
+  const frames2 = await waitFramesAdvance(BUDGET.frames, true, 'stage2');
+  if (!markersOk(frames2.cur)) throw new Error('stage2 screen markers lost during continued mixed playback');
+  const summarizeCap = (arr) => {
+    const oks = (arr || []).filter((c) => c.api === 'native-getDisplayMedia' && c.ok && c.displaySurface === 'browser');
+    if (!oks.length) return { api: 'native-getDisplayMedia', ok: false, browserSurfaceTracks: 0, attempts: (arr || []).filter((c) => c.api === 'native-getDisplayMedia').map((c) => sanitize(c.error || c.displaySurface || 'no-browser-surface')) };
+    const c = oks[oks.length - 1];
+    return { api: 'native tab getDisplayMedia (auto-select-by-title)', ok: true, browserSurfaceTracks: oks.length, w: c.w, h: c.h, displaySurface: c.displaySurface };
+  };
+  const cap3 = summarizeCap(await capturesOf(parts[2]));
+  const cap4 = summarizeCap(await capturesOf(parts[3]));
+  evidence.phases.stage2 = {
+    screenSenders: ['P3', 'P4'], cameraKeepers: ['P1', 'P2'],
+    captureApi: { P3: cap3, P4: cap4 },
+    markersDecodedByBothCameraObservers: true,
+    markerFractions: markerSnaps.map((s, i) => ({ observer: 'P' + (i + 1), magenta: s.remote.map((r) => r.magenta), yellow: s.remote.map((r) => r.yellow) })),
+    frameDeltasAfterSwitch: frames2.deltas,
+    stillAdvancingAllFour: true,
+    markersRetainedThroughAdvance: true,
+    visibilityAfterSwitch: frames2.cur.map((sn) => ({ state: sn.visibility || '?', focused: !!sn.hasFocus }))
+  };
+  if (!cap3.ok || !cap4.ok) throw new Error('stage2 native browser-surface tab capture missing on a screen sender (no canvas fallback in CI gate)');
+  log('stage2', 'PASS distinct magenta/yellow screens decoded by P1+P2; capture=' + JSON.stringify(evidence.phases.stage2.captureApi));
+
+  // Stage 3: two concurrent multi-chunk files from different participants, mixed media still playing.
+  phase = 'stage3-files';
+  const sizeA = 2 * 1024 * 1024 + 512 * 1024 + 12345;
+  const sizeB = 3 * 1024 * 1024 + 54321;
+  const nameA = `vdsA-${TOK}.bin`;
+  const nameB = `vdsB-${TOK}.bin`;
+  const makeBuf = (size, seed) => { const b = Buffer.alloc(size); for (let i = 0; i < size; i++) b[i] = (i * 31 + seed + ((i >> 12) & 31)) & 255; return b; };
+  const bufA = makeBuf(sizeA, 17); const bufB = makeBuf(sizeB, 91);
+  const pathA = path.join(scratchDir, nameA); const pathB = path.join(scratchDir, nameB);
+  await fs.writeFile(pathA, bufA); await fs.writeFile(pathB, bufB);
+  const expected = {
+    A: { name: nameA, size: sizeA, sha256: sha256(bufA), sender: 'P1' },
+    B: { name: nameB, size: sizeB, sha256: sha256(bufB), sender: 'P2' }
+  };
+
+  let badgeCounts = [];
+  {
+    const end = Date.now() + BUDGET.lanes;
+    let all12At = null;
+    while (Date.now() < end) {
+      badgeCounts = await Promise.all(parts.map((p) => badgeCount(p)));
+      if (badgeCounts.every((n) => n === 12)) { all12At = Date.now(); break; }
+      await sleep(1000);
+    }
+    badgeCounts = await Promise.all(parts.map((p) => badgeCount(p)));
+    const exact12 = badgeCounts.every((n) => n === 12);
+    log('stage3', 'file lane badge counts=' + JSON.stringify(badgeCounts) + ' exact12=' + exact12 + ' firstAll12AtMs=' + (all12At ? all12At - runEpoch : 'never'));
+    evidence.phases.stage3Lanes = { countsAtGate: badgeCounts, exact12AtDeadline: exact12, firstAll12AtMs: all12At ? all12At - runEpoch : null, budgetMs: BUDGET.lanes };
+    if (!exact12) throw new Error('stage3 precondition: expected exactly 12 file lanes (3 peers x 4) on every participant at deadline: ' + JSON.stringify(badgeCounts));
+  }
+
+  const preFrames = await Promise.all(parts.map((p) => snapshot(p, false)));
+  if (!exactActive(preFrames)) throw new Error('stage3 precondition: mixed media not exactly 3 active remote tiles on every participant');
+  const enq = await Promise.allSettled([
+    parts[0].page.setInputFiles('#fileInput', pathA),
+    parts[1].page.setInputFiles('#fileInput', pathB)
+  ]);
+  if (enq.some((r) => r.status === 'rejected')) throw new Error('stage3 setInputFiles rejected');
+  const sendEpochApprox = Date.now();
+  log('stage3', 'P1+P2 enqueued files simultaneously via #fileInput');
+
+  const deliveries = [];
+  for (const key of ['A', 'B']) {
+    const senderIdx = key === 'A' ? 0 : 1;
+    for (let r = 0; r < 4; r++) if (r !== senderIdx) deliveries.push({ key, recipientIdx: r, name: expected[key].name, readyAt: null });
+  }
+  {
+    const end = Date.now() + BUDGET.files;
+    let announced = '';
+    while (Date.now() < end) {
+      let readyCount = 0;
+      for (const d of deliveries) {
+        if (!d.readyAt && await rowReady(parts[d.recipientIdx], d.name)) d.readyAt = Date.now();
+        if (d.readyAt) readyCount++;
+      }
+      const sig = readyCount + '/' + deliveries.length;
+      if (sig !== announced) { log('stage3', 'download rows ready ' + sig); announced = sig; }
+      if (readyCount >= deliveries.length) break;
+      await sleep(1200);
+    }
+    const missing = deliveries.filter((d) => !d.readyAt).map((d) => d.key + '->P' + (d.recipientIdx + 1));
+    if (missing.length) throw new Error('stage3 deliveries timeout missing: ' + missing.join(','));
+  }
+  const postFrames = await Promise.all(parts.map((p) => snapshot(p, true)));
+  if (!exactActive(postFrames)) throw new Error('stage3 post-transfer: not exactly 3 active remote tiles on every participant');
+  if (!markersOk(postFrames)) throw new Error('stage3 post-transfer: screen markers lost during file transfer');
+  const framesAcross = keyDeltas(preFrames, postFrames, 1);
+  if (!framesAcross) throw new Error('stage3 frame matching failed (missing/replaced tile key or non-advancing presented frames)');
+
+  const winA = await sendWindow(parts[0]);
+  const winB = await sendWindow(parts[1]);
+  const rel = (w) => w ? { packets: w.count, firstMs: w.first - runEpoch, lastMs: w.last - runEpoch, durationMs: w.last - w.first, binaryBytes: w.bytes } : null;
+  const overlapMs = (winA && winB) ? Math.max(0, Math.min(winA.last, winB.last) - Math.max(winA.first, winB.first)) : 0;
+
+  const results = [];
+  for (const d of deliveries) {
+    const rec = parts[d.recipientIdx];
+    const exp = expected[d.key];
+    const dlPromise = rec.page.waitForEvent('download', { timeout: 15000 });
+    await rec.page.locator('.transfer-item', { hasText: exp.name }).locator('[data-dl]').first().click();
+    const dl = await dlPromise;
+    const savePath = path.join(dlDir, 'P' + (d.recipientIdx + 1) + '-' + exp.name);
+    await dl.saveAs(savePath);
+    const got = await fs.readFile(savePath);
+    const gotSha = sha256(got);
+    results.push({
+      file: d.key, sender: exp.sender, recipient: 'P' + (d.recipientIdx + 1),
+      expectedSize: exp.size, actualSize: got.length,
+      expectedSha256: exp.sha256, actualSha256: gotSha,
+      match: got.length === exp.size && gotSha === exp.sha256,
+      readyAfterSendMs: d.readyAt - sendEpochApprox
+    });
+  }
+  evidence.phases.stage3 = {
+    badgeLaneCounts: badgeCounts,
+    files: Object.fromEntries(Object.entries(expected).map(([k, v]) => [k, { sender: v.sender, size: v.size, sha256: v.sha256 }])),
+    sendWindows: { A_from_P1: rel(winA), B_from_P2: rel(winB) },
+    overlapMs,
+    downloads: results,
+    downloadsMatched: results.filter((r) => r.match).length + '/6',
+    frameDeltasAcrossTransfer: framesAcross
+  };
+  log('stage3', 'downloads matched ' + evidence.phases.stage3.downloadsMatched + ' overlapMs=' + overlapMs);
+  if (!results.every((r) => r.match)) throw new Error('stage3 hash/size mismatch on at least one download');
+  if (!(overlapMs > 0)) throw new Error('stage3 sender windows did not overlap (overlapMs=' + overlapMs + ')');
+  if (!(framesAcross.length === 4 && framesAcross.every((ds) => ds.length === 3 && ds.every((d) => d > 0)))) throw new Error('stage3 a remote frame count did not advance across transfers');
+  const flow = await Promise.all(parts.map((p) => fileFlow(p)));
+  evidence.phases.stage3.fileFlowThisRun = flow;
+  if (!flow.every((f) => f.sent + f.received > 0)) throw new Error('stage3 a participant saw no file-lane traffic this run');
+
+  phase = 'stats';
+  const iceAll = await Promise.all(parts.map((p) => iceCounts(p)));
+  const iceTotals = {};
+  for (const x of iceAll) for (const [k, v] of Object.entries(x.counts || {})) iceTotals[k] = (iceTotals[k] || 0) + v;
+  evidence.icePairTypeCounts = iceTotals;
+  evidence.pcCountsObserved = iceAll.map((x) => x.pcs);
+
+  success = true;
+  evidence.verdict = 'PASS';
+  log('done', 'PASS 4-way mixed media + concurrent files (' + evidence.mode + ')');
+} catch (e) {
+  evidence.verdict = 'FAIL';
+  const sideByPhase = {
+    'stage1-cameras': 'cameras/signaling-or-track',
+    'stage2-screens': 'screen-capture-or-track',
+    'stage3-files': 'file-transfer',
+    entry: 'entry/signaling',
+    launch: 'launch'
+  };
+  evidence.failure = { phase, side: sideByPhase[phase] || phase, message: sanitize(e.message || String(e)) };
+  console.log('[FAIL phase=' + phase + '] ' + sanitize(e.message || String(e)));
+} finally {
+  evidence.pageErrors = {
+    participants: parts.map((p, i) => ({
+      participant: 'P' + (i + 1),
+      pageErrorCount: p ? p.pageErrors.length : 0,
+      consoleErrorCount: p ? p.consoleErrors.length : 0,
+      samples: p ? p.pageErrors.slice(0, 3) : []
+    }))
+  };
+  await writeEvidence();
+  for (const p of parts) { try { if (p && p.browser) await p.browser.close(); } catch {} }
+  try { if (wssHandle) await new Promise((r) => wssHandle.close(() => r())); } catch {}
+  try { if (staticServer) await new Promise((r) => staticServer.close(() => r())); } catch {}
+  try { if (scratchDir) await fs.rm(scratchDir, { recursive: true, force: true }); } catch {}
+}
+process.exit(success ? 0 : 1);

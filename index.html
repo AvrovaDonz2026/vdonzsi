@@ -2435,6 +2435,7 @@
           offerId: null, // exchange id; trickle routing key (set by accept/apply paths)
           trickle: false, // negotiated early-SDP pair (this exchange only)
           filePc: null,
+          fileIceQueue: null, // lazy: early file-pc-ice candidates awaiting a remote description on filePc
           fileChannels: new Map(), // laneIdx (0..3) -> RTCDataChannel
           incomingFiles: new Map(), // fileSeq -> TransferObj
           connected: false,
@@ -2681,18 +2682,12 @@
             await handleFilePcOffer(session, msg.sdp);
           } else if (msg.type === 'file-pc-answer') {
             try {
-              if (session.filePc) {
-                await session.filePc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
-              }
+              await applyFilePcRemoteDescription(session, { type: 'answer', sdp: msg.sdp });
             } catch (err) {
               console.warn('file-pc-answer error:', err);
             }
           } else if (msg.type === 'file-pc-ice') {
-            try {
-              if (session.filePc && msg.candidate) {
-                await session.filePc.addIceCandidate(msg.candidate);
-              }
-            } catch (_) {}
+            queueFileIceCandidate(session, msg.candidate);
           } else if (msg.type === 'device-info') {
             session.deviceInfoReceived = true;
             session.device = sanitizeDeviceInfo(msg.device);
@@ -2890,16 +2885,52 @@
         }
       }
 
+      // Early file ICE can arrive before filePc exists or before its remote
+      // description is set; queue full candidates and drain once per pc.
+      function addFileIceCandidate(fpc, candidate) {
+        fpc.addIceCandidate(candidate).catch((err) => {
+          console.warn('file-pc-ice error:', err);
+        });
+      }
+
+      function queueFileIceCandidate(session, candidate) {
+        if (!candidate) return;
+        const fpc = session.filePc;
+        if (fpc && fpc.remoteDescription) addFileIceCandidate(fpc, candidate);
+        else (session.fileIceQueue ??= []).push(candidate);
+      }
+
+      async function drainQueuedFileIce(session, fpc) {
+        const queued = session.fileIceQueue || [];
+        session.fileIceQueue = null;
+        for (const candidate of queued) {
+          if (!isCurrentPeerSession(session) || session.filePc !== fpc) return;
+          addFileIceCandidate(fpc, candidate);
+        }
+      }
+
+      // Single SRD path for offer/answer: capture the pc, apply (throws to
+      // the caller warning path), drain queued candidates, return pc or null.
+      async function applyFilePcRemoteDescription(session, description) {
+        const fpc = session.filePc;
+        if (!fpc) return null;
+        await fpc.setRemoteDescription(description);
+        if (!isCurrentPeerSession(session) || session.filePc !== fpc) return null;
+        await drainQueuedFileIce(session, fpc);
+        return isCurrentPeerSession(session) && session.filePc === fpc ? fpc : null;
+      }
+
       async function handleFilePcOffer(session, sdp) {
         await initFilePeerConnection(session, false);
         try {
-          await session.filePc.setRemoteDescription({ type: 'offer', sdp });
-          const answer = await session.filePc.createAnswer();
-          await session.filePc.setLocalDescription(answer);
+          const fpc = await applyFilePcRemoteDescription(session, { type: 'offer', sdp });
+          if (!fpc) return;
+          const answer = await fpc.createAnswer();
+          await fpc.setLocalDescription(answer);
           if (session.dcCtrl && session.dcCtrl.readyState === 'open') {
             session.dcCtrl.send(JSON.stringify({
               type: 'file-pc-answer',
-              sdp: session.filePc.localDescription.sdp
+              sdp: fpc.localDescription.sdp
             }));
           }
         } catch (err) {
