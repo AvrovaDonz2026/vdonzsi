@@ -28,7 +28,7 @@ const runEpoch = Date.now();
 // Bounded phase budgets (ms). Local loopback is fast; live discovery gets more room.
 const BUDGET = ORIGIN_APP
   ? { room: 40000, tiles: 35000, frames: 12000, markers: 20000, lanes: 40000, files: 60000 }
-  : { room: 25000, tiles: 25000, frames: 10000, markers: 15000, lanes: 30000, files: 30000 };
+  : { room: 25000, tiles: 40000, frames: 10000, markers: 15000, lanes: 30000, files: 30000 }; // tiles 40s: covers one built-in 15s ICE watchdog + 25s presence cadence before a fresh pair (recovery probe measured ~36s incl. frame check); happy path unaffected
 const t0 = Date.now();
 const elapsed = () => Date.now() - t0;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -101,12 +101,40 @@ function startStaticServer() {
 function startRelay() {
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   const subs = new Set();
+  const trackerPeers = new Map(); // info_hash -> Map(peer_id -> ws)
   wss.on('connection', (ws) => {
-    const entry = { ws, subIds: new Map() };
-    subs.add(entry);
+    let entry = null;
+    const ensureEntry = () => {
+      if (!entry) { entry = { ws, subIds: new Map() }; subs.add(entry); }
+      return entry;
+    };
+    let myHash = null, myId = null;
     ws.on('message', (data) => {
       let msg; try { msg = JSON.parse(data.toString()); } catch { return; }
+      if (msg && !Array.isArray(msg) && msg.action === 'announce' && msg.info_hash && msg.peer_id) {
+        myHash = String(msg.info_hash); myId = String(msg.peer_id);
+        if (!trackerPeers.has(myHash)) trackerPeers.set(myHash, new Map());
+        const room = trackerPeers.get(myHash);
+        room.set(myId, ws);
+        const fwd = (targetId, payload) => {
+          const tws = room.get(targetId);
+          if (tws && tws.readyState === 1) { try { tws.send(JSON.stringify(payload)); } catch {} }
+        };
+        if (Array.isArray(msg.offers)) {
+          for (const [pid, pws] of room) {
+            if (pid === myId || pws.readyState !== 1) continue;
+            for (const offer of msg.offers) {
+              if (offer && offer.offer_id && offer.offer) fwd(pid, { action: 'announce', info_hash: myHash, peer_id: myId, offer_id: offer.offer_id, offer: offer.offer });
+            }
+          }
+        }
+        if (msg.to_peer_id && msg.offer_id && msg.answer) {
+          fwd(String(msg.to_peer_id), { action: 'announce', info_hash: myHash, peer_id: myId, to_peer_id: String(msg.to_peer_id), offer_id: msg.offer_id, answer: msg.answer });
+        }
+        return;
+      }
       if (!Array.isArray(msg)) return;
+      ensureEntry();
       if (msg[0] === 'REQ') {
         const subId = String(msg[1] || '');
         const filter = msg[2] || {};
@@ -129,7 +157,10 @@ function startRelay() {
         entry.subIds.delete(String(msg[1] || ''));
       }
     });
-    ws.on('close', () => subs.delete(entry));
+    ws.on('close', () => {
+      if (entry) subs.delete(entry);
+      if (myHash && myId && trackerPeers.has(myHash)) trackerPeers.get(myHash).delete(myId);
+    });
   });
   return new Promise((resolve) => wss.on('listening', () => resolve({ wss, port: wss.address().port })));
 }
@@ -227,6 +258,7 @@ async function createParticipant(idx, targetKey) {
     });
     await context.addInitScript((url) => {
       try { localStorage.setItem('v_donz_si_nostr_v1', JSON.stringify([url])); } catch {}
+      try { localStorage.setItem('v_donz_si_trackers_v2', JSON.stringify([url])); } catch {}
     }, relayUrl);
   }
   const p = { idx, label: 'P' + idx, browser, context, page: null, pageErrors: [], consoleErrors: [] };
@@ -522,6 +554,29 @@ async function stage1Snapshot(p) {
     }), 5000);
   } catch { return null; }
 }
+// Companion proof for tracker switching: the single stable media PC's video
+// sender must carry the SAME track object as the local preview <video>.
+// Publishes only {sameSource, videoSenders} — never track/peer IDs.
+async function mediaSenderSource(p) {
+  try {
+    return await p.page.evaluate(() => {
+      const tile = document.querySelector('#tile_local video');
+      const localTracks = tile && tile.srcObject ? tile.srcObject.getVideoTracks() : [];
+      const localId = localTracks.length ? localTracks[0].id : null;
+      let videoSenders = 0, sameSource = false;
+      for (const pc of ((window.__vds && window.__vds.pcs) || [])) {
+        if (pc.connectionState !== 'connected' || pc.signalingState !== 'stable') continue;
+        const vids = pc.getSenders().filter((sn) => sn.track && sn.track.kind === 'video');
+        if (!vids.length) continue;
+        const trx = pc.getTransceivers().filter((t) => t.sender.track && t.sender.track.kind === 'video');
+        if (trx.length && trx[0].direction === 'stopped') continue;
+        videoSenders++;
+        if (localId && vids.some((sn) => sn.track.id === localId)) sameSource = true;
+      }
+      return { sameSource, videoSenders, localLive: !!(localTracks.length && localTracks[0].readyState === 'live') };
+    });
+  } catch { return { sameSource: false, videoSenders: 0, localLive: false }; }
+}
 async function capturesOf(p) {
   try { return await p.page.evaluate(() => (window.__vds ? window.__vds.captures : [])); }
   catch { return []; }
@@ -810,6 +865,90 @@ try {
   for (const x of iceAll) for (const [k, v] of Object.entries(x.counts || {})) iceTotals[k] = (iceTotals[k] || 0) + v;
   evidence.icePairTypeCounts = iceTotals;
   evidence.pcCountsObserved = iceAll.map((x) => x.pcs);
+
+  // Appended regression (local only): two-peer Tracker camera->screen->camera
+  // switching in one room, reusing P1 (receiver) + P3 (sender, magenta tab).
+  if (!LIVE) {
+    phase = 'tracker-switch';
+    const sender = parts[2], receiver = parts[0];
+    const switchEvidence = { steps: {} };
+    evidence.phases.trackerSwitch = switchEvidence;
+    // Fresh navigations into a new tracker room (persistent contexts/pages).
+    await receiver.page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await receiver.page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+    try { await receiver.page.evaluate((url) => { try { localStorage.setItem('v_donz_si_trackers_v2', JSON.stringify([url])); } catch {} }, relayUrl); } catch {}
+    await receiver.page.selectOption('#signalSelect', 'tracker');
+    await receiver.page.click('#startPushBtn');
+    await receiver.page.waitForFunction(() => {
+      const el = document.querySelector('#meetingUrlInput');
+      return el && el.value && el.value.length > 10;
+    }, null, { timeout: 20000 });
+    const switchUrl = await receiver.page.inputValue('#meetingUrlInput');
+    await sender.page.goto(switchUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    for (const pp of [receiver, sender]) {
+      await pp.page.waitForSelector('#btnStartCam', { state: 'visible', timeout: 30000 });
+      await pp.page.selectOption('#selResolution', '1280x720');
+      await pp.page.selectOption('#selFps', '30');
+    }
+    const snapRemote = async (pp, markers) => (await snapshot(pp, markers)).remote[0] || null;
+    const waitAdvancing = async (pp, markers, label, fromFrames) => {
+      const endW = Date.now() + 25000; let last = null;
+      while (Date.now() < endW) {
+        last = await snapRemote(pp, markers);
+        if (last && last.w > 0 && last.frames >= (fromFrames || 0) + 8) return last;
+        await sleep(700);
+      }
+      throw new Error('trackerSwitch ' + label + ' advancing timeout; last=' + JSON.stringify(last));
+    };
+    const waitMarker = async (pp, key, label) => {
+      const endW = Date.now() + 25000; let last = null;
+      while (Date.now() < endW) {
+        last = await snapRemote(pp, true);
+        if (last && last[key] > 0.35) return last;
+        await sleep(700);
+      }
+      throw new Error('trackerSwitch ' + label + ' marker timeout; last=' + JSON.stringify(last));
+    };
+    const srcCheck = async (label) => {
+      const src = await mediaSenderSource(sender);
+      switchEvidence.steps[label] = src;
+      if (!src.sameSource || !src.localLive) throw new Error('trackerSwitch ' + label + ' sender track does not match local preview: ' + JSON.stringify(src));
+      return src;
+    };
+
+    await Promise.all([
+      receiver.page.click('#btnStartCam', { timeout: 20000 }),
+      sender.page.click('#btnStartCam', { timeout: 20000 })
+    ]);
+    const camRecv = await waitAdvancing(receiver, false, 'camera', 0);
+    switchEvidence.steps.camera = { dims: camRecv.w + 'x' + camRecv.h, presented: camRecv.frames };
+    switchEvidence.steps.cameraSource = await srcCheck('cameraSource');
+
+    await sender.page.click('#btnStartScreen', { timeout: 20000 });
+    let localMagenta = 0;
+    {
+      const endW = Date.now() + 20000;
+      while (Date.now() < endW) {
+        const lm = await snapshot(sender, true);
+        localMagenta = lm.local ? lm.local.magenta : 0;
+        if (localMagenta > 0.35) break;
+        await sleep(500);
+      }
+    }
+    const screen = switchEvidence.steps.screen = { capture: summarizeCap(await capturesOf(sender)), localMagenta };
+    if (!screen.capture.ok) throw new Error('trackerSwitch screen capture not native browser-surface: ' + JSON.stringify(screen.capture));
+    if (!(localMagenta > 0.35)) throw new Error('trackerSwitch local preview is not magenta before judging receiver (frac=' + localMagenta + ')');
+    await sender.page.bringToFront();
+    const screenRecv = await waitMarker(receiver, 'magenta', 'screen');
+    const screenAdv = await waitAdvancing(receiver, true, 'screen', screenRecv.frames);
+    Object.assign(screen, { receiverMagenta: screenAdv.magenta, dims: screenAdv.w + 'x' + screenAdv.h, frameDelta: screenAdv.frames - screenRecv.frames, source: await srcCheck('screenSource') });
+
+    await sender.page.click('#btnStartCam', { timeout: 20000 });
+    const camBack = await waitAdvancing(receiver, true, 'camera-return', screenAdv.frames);
+    if (!(camBack.magenta <= 0.35)) throw new Error('trackerSwitch camera return still shows stale magenta (frac=' + camBack.magenta + ')');
+    switchEvidence.steps.cameraBack = { dims: camBack.w + 'x' + camBack.h, magenta: camBack.magenta, frameDelta: camBack.frames - screenAdv.frames, source: await srcCheck('cameraBackSource') };
+    log('trackerSwitch PASS', JSON.stringify(switchEvidence.steps));
+  }
 
   success = true;
   evidence.verdict = 'PASS';
