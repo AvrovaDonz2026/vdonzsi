@@ -1337,9 +1337,10 @@ try {
   for (const d of deliveries) {
     const rec = parts[d.recipientIdx];
     const exp = expected[d.key];
-    const dlPromise = rec.page.waitForEvent('download', { timeout: 15000 });
+    const dlPromise = rec.page.waitForEvent('download', { predicate: (dl) => dl.suggestedFilename() === exp.name, timeout: 15000 });
     await rec.page.locator('.transfer-item', { hasText: exp.name }).locator('[data-dl]').first().click();
     const dl = await dlPromise;
+    if (dl.suggestedFilename() !== exp.name) throw new Error('stage3 download filename mismatch: expected ' + exp.name + ' got ' + dl.suggestedFilename());
     const savePath = path.join(dlDir, 'P' + (d.recipientIdx + 1) + '-' + exp.name);
     await dl.saveAs(savePath);
     const got = await fs.readFile(savePath);
