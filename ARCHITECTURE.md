@@ -43,7 +43,7 @@ flowchart LR
 
 运行时边界：
 
-- **页面本体**：`index.html` 同步加载 `i18n.js`（`window.VDonzI18n`，浏览器语言优先、手动选择只存本机）。界面字体经 Google Fonts 异步加载（`media=print` 切换手法），加载失败不影响功能。
+- **页面本体**：`index.html` 同步加载 `i18n.js`（`window.VDonzI18n`，浏览器语言优先、手动选择只存本机）。界面字体只使用系统回退栈，不请求任何第三方字体（见第 8 节 CSP）。
 - **旁路模块**：`signaling.js` 与 `vendor/`（MQTT 客户端、noble curves、二维码生成）只由自动并行 / MQTT / Nostr 与手动二维码**动态导入**。模块加载失败时对应模式报错并可重试，纯 Tracker 模式不受影响。
 - **没有构建步骤、没有后端状态**：房间状态只存在于各浏览器页面内；刷新页面即离开房间。
 
@@ -132,7 +132,7 @@ flowchart LR
 - **背压**：每条通道独立监控 `bufferedAmount`（>1 MiB 暂停、降至 256 KiB 恢复，也监听 `bufferedamountlow`）。SCTP 本身提供可靠有序投递，本节背压只限制发送端缓冲占用。
 - **收齐判定**：普通文件以收齐 `totalChunks` 后组装 `Blob` 自动下载为准；零字节文件走 `file-done` 控制消息完成。元信息用 ctrl 的 `file-meta`（`seq/id/name/size/mime/totalChunks`）。
 - **失败处理**：发送端任一接收方通道失败即对该接收方发 `file-abort` 并标记本文件失败；接收端在会话/filePc 拆除或收到 abort 时将未完成记录置失败并释放缓冲。**未收齐的文件不会触发下载**；已完成的记录与已触发的下载不受后续断开影响。没有断点续传，失败需重发。
-- **内存上限**：接收端在内存中保留全部分片再组装 Blob，文件大小受浏览器内存约束（数百 MB 一般无碍，GB 级需谨慎）；流式落盘/分片存储未实现。
+- **内存上限**：接收端在内存中保留全部分片再组装 Blob。入站上限为单个文件 512 MiB、同一房间保留记录合计 512 MiB、最多 64 条记录；但单个文件接收期间「分片数组 + 组装 Blob」两个副本并存，实际内存峰值可短暂高于 512 MiB 总额上限。流式落盘/分片存储未实现，超大文件仍受浏览器内存约束。
 
 ## 8. 安全与隐私边界
 
@@ -149,17 +149,21 @@ flowchart LR
 
 媒体与文件在已建立连接上走 DTLS-SRTP / SCTP 加密；信令节点的加密只覆盖 MQTT/Nostr 路径，Tracker 路径没有这层。没有 TURN 时，对端 IP 暴露给 ICE 双方是 WebRTC 的固有属性，本项目在 README 中已向用户声明。
 
+CSP 与字体隐私：页面不加载 Google Fonts 或任何第三方样式/字体。`<meta http-equiv="Content-Security-Policy">` 设置 `default-src 'none'`，`script-src` 只允许同源模块、固定的 `i18n.js` 以及与内嵌应用脚本逐字节哈希一致的 SHA-256（不得使用占位哈希；脚本每次改动都必须重算）；`style-src` 允许同源样式与既有内联样式属性；`img-src`/`media-src` 允许同源、`data:`/`blob:`（二维码与接收文件预览/下载）；`connect-src` 允许同源、任意 `wss:` 信令以及仅本地测试的 `ws://127.0.0.1`/`ws://localhost`。字体只用系统回退。
+
+接收端上限与离开清理：接收方在分配分片数组前校验 `seq`（非零 uint32）、`size`（安全整数且 ≤512 MiB）、`totalChunks === ceil(size/64KiB)`、文件名（基名、≤255 码点）与 MIME 形状，并限制同时保留的接收记录 ≤64、全部保留接收记录的 `size` 总和 ≤512 MiB（总额度，元信息阶段按 `sum(existing recv size)+size` 先行拒绝）。二进制分片先按原始帧长度（`byteLength-8`）校验范围/上限/期望长度，通过后才切片写入/计数。接收记录使用接收端本地生成的 ID，远端 `msg.id` 不进入 DOM 选择器。每次发送按入队时的 `runId` 标记；离开房间递增 `runId` 并同时撤销全部接收 `blob:` URL、清空传输记录与发送队列，旧房间队列/在途发送在新房间一律不再继续。
+
 本地存储只放非敏感偏好：界面语言、信令节点三组自定义、显示名称（上限 24 字）。房间密钥只出现在 URL 与页面内存中，不写入 storage。
 
 ## 9. 静态部署边界
 
 - 发布物：`index.html`、`i18n.js`（必需，同步加载）、`signaling.js` 与 `vendor/`（自动并行 / MQTT / Nostr / 手动二维码时动态导入；纯 Tracker 模式缺失时不受影响，但对应模式会明确报错）。四者相对路径必须保持（模块内部用相对路径导入 `vendor/`）。
 - 必须由支持安全上下文的来源提供（HTTPS，本地回环开发除外），否则摄像头/屏幕采集等设备 API 不可用。各托管平台步骤与 `CNAME` 细节见 [README](./README.md)。
-- 运行时不依赖自建服务；唯一的第三方请求是公共信令/STUN 节点与可选的 Google Fonts 样式。公共节点关停或被封时，正确路径是换节点或改走手动码，不是加中继。
+- 运行时不依赖自建服务；第三方请求只有公共信令/STUN 节点。页面通过 CSP `<meta>` 收紧来源（见第 8 节）。公共节点关停或被封时，正确路径是换节点或改走手动码，不是加中继。
 
 ## 10. 测试与验证边界
 
-- 本地端到端测试在 [`tests/meeting.e2e.mjs`](./tests/meeting.e2e.mjs)：默认在本机回环启动静态服务 + 一台本地中继替身（同一进程同时实现最小 Nostr 转发与最小 Tracker `announce` 转发），真实 Chromium（假摄像头、真实标签页屏幕捕获）。主剧本走 **Nostr 路径的四人房**：四人入房、屏幕共享、双文件并发与校验和比对六次下载、文件通道中断后接收记录显示失败。本地专属追加剧本（仅未设 `VDS_BASE_URL` 时）走 **Tracker 路径的双人房**：把 `v_donz_si_trackers_v2` 指向本地中继替身、新开 Tracker 房间，发送端依次摄像头 → 屏幕共享（品红标签页）→ 返回摄像头（`trackerSwitch`，接收端断言帧持续前进、品红标记出现后消失、发送端轨道与本地预览同源），同一会话续跑关闭首条文件通道的回归（`trackerClosedLane`：两端终局失败不假成功、恢复文件与零字节文件校验和）。本地外网被阻断且公共 STUN 被剥离，因此只验证回环主机候选，**不证明公共 Tracker / MQTT / Nostr 节点可用性或 NAT 穿透**。
+- 本地端到端测试在 [`tests/meeting.e2e.mjs`](./tests/meeting.e2e.mjs)：默认在本机回环启动静态服务 + 一台本地中继替身（同一进程同时实现最小 Nostr 转发与最小 Tracker `announce` 转发），真实 Chromium（假摄像头、真实标签页屏幕捕获）。主剧本走 **Nostr 路径的四人房**：四人入房、屏幕共享、双文件并发与校验和比对六次下载、文件通道中断后接收记录显示失败。本地专属追加剧本（仅未设 `VDS_BASE_URL` 时）走 **Tracker 路径的双人房**：把 `v_donz_si_trackers_v2` 指向本地中继替身、新开 Tracker 房间，发送端依次摄像头 → 屏幕共享（品红标签页）→ 返回摄像头（`trackerSwitch`，接收端断言帧持续前进、品红标记出现后消失、发送端轨道与本地预览同源），同一会话续跑关闭首条文件通道的回归（`trackerClosedLane`：两端终局失败不假成功、恢复文件与零字节文件校验和）。本地剧本还通过合成 `MessageEvent` 覆盖畸形 `file-meta`/分片拒绝、接收端本地 ID 与精确分片收齐，首页信令选择对三条分享链接的刷新，以及 CSP 内嵌脚本哈希的精确匹配；本地外网被阻断且公共 STUN 被剥离，因此只验证回环主机候选，**不证明公共 Tracker / MQTT / Nostr 节点可用性或 NAT 穿透**。
 - CI（[`.github/workflows/ci.yml`](./.github/workflows/ci.yml)）：PR 与推到 `main` 只跑这条本机回环 Browser E2E（Node 22），不依赖公网基础设施；「Production smoke」是独立检查，只能在 Actions 里手动触发或由每日定时运行，它把主剧本指向生产站 `https://v.donz.si/`（`trackerSwitch`/`trackerClosedLane` 仅 `!LIVE`，Production smoke 跳过），走公共自动信令——只证明当次生产流程能找到一条可用路径完成端到端握手，不逐一证明每个公共 Tracker / MQTT / Nostr 节点的健康；失败不会拦截合入，也不需要任何生产密钥。
 - 公共路径边界：本地剧本里的 Tracker 与 Nostr 都走回环替身，MQTT 与手动码流程不在本地自动化覆盖内；任何单个公共节点的可用性都不由 Production smoke 逐个背书，仍需按需人工确认；不做真实设备矩阵测试，实际采集分辨率/帧率与编解码器支持以运行时统计回读为准。
 

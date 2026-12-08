@@ -1,0 +1,296 @@
+// tests/late-join-name.e2e.mjs — targeted regression: A saves a custom ID
+// while already in the room; ONLY AFTERWARD B opens the shared meeting link.
+// B's remote tile for A must show A's ID promptly (no re-save by A, no ICE
+// reconnect), even when A's first real outbound ctrl `display-name` send is
+// dropped at the RTCDataChannel.send boundary (transport-level loss; no
+// synthetic app MessageEvents are dispatched).
+//
+// Local only: 127.0.0.1 static server + minimal local relay (Nostr forward),
+// public STUN stripped so only host candidates are used. Run from tests/:
+//   npm run test:late-join   (or: node late-join-name.e2e.mjs)
+
+import { chromium } from 'playwright';
+import { WebSocketServer } from 'ws';
+import http from 'node:http';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(TESTS_DIR, '..');
+const TOK = randomBytes(3).toString('hex');
+const A_NAME = `LateA-${TOK}`;
+const A_NAME2 = `LateB-${TOK}`;
+const t0 = Date.now();
+const elapsed = () => ((Date.now() - t0) / 1000).toFixed(1);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const log = (stage, msg) => console.log(`[${stage} +${elapsed()}s] ${msg}`);
+
+const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
+
+function startStaticServer() {
+  const server = http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const rel = url.pathname === '/' ? '/index.html' : url.pathname;
+      const allowed = rel === '/index.html' || rel === '/i18n.js' || rel === '/signaling.js' || rel.startsWith('/vendor/');
+      if (!allowed) { res.writeHead(404); return res.end(); }
+      const file = path.normalize(path.join(REPO_ROOT, rel));
+      if (!file.startsWith(REPO_ROOT)) { res.writeHead(403); return res.end(); }
+      const body = await fs.readFile(file);
+      res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream' });
+      res.end(body);
+    } catch { res.writeHead(404); res.end(); }
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port })));
+}
+
+function startRelay() {
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  const subs = new Set();
+  const trackerPeers = new Map();
+  wss.on('connection', (ws) => {
+    let entry = null;
+    const ensureEntry = () => {
+      if (!entry) { entry = { ws, subIds: new Map() }; subs.add(entry); }
+      return entry;
+    };
+    let myHash = null, myId = null;
+    ws.on('message', (data) => {
+      let msg; try { msg = JSON.parse(data.toString()); } catch { return; }
+      if (msg && !Array.isArray(msg) && msg.action === 'announce' && msg.info_hash && msg.peer_id) {
+        myHash = String(msg.info_hash); myId = String(msg.peer_id);
+        if (!trackerPeers.has(myHash)) trackerPeers.set(myHash, new Map());
+        const room = trackerPeers.get(myHash);
+        room.set(myId, ws);
+        const fwd = (targetId, payload) => {
+          const tws = room.get(targetId);
+          if (tws && tws.readyState === 1) { try { tws.send(JSON.stringify(payload)); } catch {} }
+        };
+        if (Array.isArray(msg.offers)) {
+          for (const [pid, pws] of room) {
+            if (pid === myId || pws.readyState !== 1) continue;
+            for (const offer of msg.offers) {
+              if (offer && offer.offer_id && offer.offer) fwd(pid, { action: 'announce', info_hash: myHash, peer_id: myId, offer_id: offer.offer_id, offer: offer.offer });
+            }
+          }
+        }
+        if (msg.to_peer_id && msg.offer_id && msg.answer) {
+          fwd(String(msg.to_peer_id), { action: 'announce', info_hash: myHash, peer_id: myId, to_peer_id: String(msg.to_peer_id), offer_id: msg.offer_id, answer: msg.answer });
+        }
+        return;
+      }
+      if (!Array.isArray(msg)) return;
+      ensureEntry();
+      if (msg[0] === 'REQ') {
+        const subId = String(msg[1] || '');
+        const filter = msg[2] || {};
+        const topics = Array.isArray(filter['#t']) ? filter['#t'].map(String) : [];
+        entry.subIds.set(subId, new Set(topics));
+        try { ws.send(JSON.stringify(['EOSE', subId])); } catch {}
+      } else if (msg[0] === 'EVENT') {
+        const ev = msg[1];
+        const tag = ev && Array.isArray(ev.tags) ? ev.tags.find((t) => Array.isArray(t) && t[0] === 't') : null;
+        const topic = tag ? String(tag[1]) : null;
+        for (const other of subs) {
+          if (other.ws.readyState !== 1) continue;
+          for (const [subId, topics] of other.subIds) {
+            if (!topic || topics.size === 0 || topics.has(topic)) {
+              try { other.ws.send(JSON.stringify(['EVENT', subId, ev])); } catch {}
+            }
+          }
+        }
+      } else if (msg[0] === 'CLOSE') {
+        entry.subIds.delete(String(msg[1] || ''));
+      }
+    });
+    ws.on('close', () => {
+      if (entry) subs.delete(entry);
+      if (myHash && myId && trackerPeers.has(myHash)) trackerPeers.get(myHash).delete(myId);
+    });
+  });
+  return new Promise((resolve) => wss.on('listening', () => resolve({ wss, port: wss.address().port })));
+}
+
+const browsers = [];
+let staticServer = null, wssHandle = null;
+
+async function createPage(relayUrl) {
+  const args = [
+    '--no-sandbox', '--disable-dev-shm-usage',
+    '--use-fake-device-for-media-stream',
+    '--autoplay-policy=no-user-gesture-required',
+    '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
+    '--window-size=1280,900'
+  ];
+  const launchOpts = { headless: !process.env.VDS_HEADED, args, ignoreDefaultArgs: ['--use-fake-ui-for-media-stream'] };
+  if (process.env.VDS_CHROME_PATH) launchOpts.executablePath = process.env.VDS_CHROME_PATH;
+  else launchOpts.channel = 'chromium';
+  const browser = await chromium.launch(launchOpts);
+  browsers.push(browser);
+  const context = await browser.newContext({
+    permissions: ['camera', 'microphone'], acceptDownloads: true,
+    viewport: { width: 1280, height: 900 }
+  });
+  // Host-only ICE locally: strip public STUN from every RTCPeerConnection.
+  await context.addInitScript(() => {
+    const OrigPC = window.RTCPeerConnection;
+    if (!OrigPC) return;
+    window.RTCPeerConnection = function (cfg, ...rest) {
+      const cleaned = cfg ? { ...cfg, iceServers: (cfg.iceServers || []).filter((s) => !s || !String((s && s.urls) || '').includes('stun')) } : cfg;
+      return new OrigPC(cleaned, ...rest);
+    };
+    window.RTCPeerConnection.prototype = OrigPC.prototype;
+  });
+  await context.addInitScript((url) => {
+    try { localStorage.setItem('v_donz_si_nostr_v1', JSON.stringify([url])); } catch {}
+    try { localStorage.setItem('v_donz_si_trackers_v2', JSON.stringify([url])); } catch {}
+  }, relayUrl);
+  // Isolate offsite HTTP(S); signaling goes to the local relay only.
+  await context.route('**/*', (route) => {
+    const u = route.request().url();
+    if (u.startsWith('http://127.0.0.1')) return route.continue();
+    return route.abort();
+  });
+  const page = await context.newPage();
+  page.on('pageerror', (e) => log('pageerror', String((e && e.message) || e)));
+  return page;
+}
+
+async function remoteLabels(page) {
+  try {
+    return await page.evaluate(() => Array.from(document.querySelectorAll('#videoGrid .video-tile:not(#tile_local) .tile-label')).map((el) => el.textContent || ''));
+  } catch { return null; }
+}
+
+let ok = false;
+try {
+  const stat = await startStaticServer();
+  staticServer = stat.server;
+  const relay = await startRelay();
+  wssHandle = relay.wss;
+  const relayUrl = `ws://127.0.0.1:${relay.port}`;
+  const baseUrl = `http://127.0.0.1:${stat.port}/`;
+
+  const pageA = await createPage(relayUrl);
+  log('setup', 'A browser launched');
+
+  // A enters the room first (nostr so the local relay carries signaling).
+  await pageA.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await pageA.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+  await pageA.selectOption('#signalSelect', 'nostr');
+  await pageA.click('#startPushBtn');
+  await pageA.waitForFunction(() => {
+    const el = document.querySelector('#meetingUrlInput');
+    return el && el.value && el.value.length > 10;
+  }, null, { timeout: 20000 });
+  const meetingUrl = await pageA.inputValue('#meetingUrlInput');
+  if (!meetingUrl) throw new Error('A: meetingUrlInput empty after #startPushBtn');
+  log('setup', 'A entered room; meeting link obtained');
+
+  // A starts camera, THEN saves its custom ID (nothing sent yet: no peers).
+  await pageA.waitForSelector('#btnStartCam', { state: 'visible', timeout: 30000 });
+  await pageA.click('#btnStartCam');
+  await pageA.fill('#displayNameInput', A_NAME);
+  await pageA.click('#displayNameSaveBtn');
+  // Sanity: the saved value persisted (input reflects the sanitized name).
+  const aSaved = await pageA.inputValue('#displayNameInput');
+  if (aSaved !== A_NAME) throw new Error('A: saved ID not reflected in input: ' + JSON.stringify(aSaved));
+  log('setup', 'A camera on and custom ID saved BEFORE B joins');
+
+  // Transport loss: drop ONLY the first real ctrl `display-name` send from A
+  // at the DataChannel.send boundary. Everything else passes through.
+  await pageA.evaluate(() => {
+    window.__dnSends = 0;
+    window.__dnDropped = 0;
+    const origSend = RTCDataChannel.prototype.send;
+    RTCDataChannel.prototype.send = function (data) {
+
+      try {
+        const m = JSON.parse(data);
+        if (this.label === 'ctrl' && m && m.type === 'display-name') {
+          window.__dnSends++;
+          if (!window.__dnDropped) { window.__dnDropped = 1; return; }
+        }
+      } catch {}
+      return origSend.call(this, data);
+    };
+  });
+  log('setup', 'first outbound display-name from A will be dropped at send boundary');
+
+  // ONLY NOW does B open the shared meeting link.
+  const pageB = await createPage(relayUrl);
+  await pageB.goto(meetingUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await pageB.waitForSelector('#btnStartCam', { state: 'visible', timeout: 30000 });
+  await pageB.click('#btnStartCam');
+  log('join', 'B opened meeting link after A saved ID; B camera on');
+
+  // B's remote tile for A must show A's ID promptly — A never re-saves and
+  // no ICE reconnect is forced; recovery must come from ctrl sync alone.
+  const waitLabel = async (page, expected, ms = 20000) => {
+    const deadline = Date.now() + ms;
+    let labels = null;
+    while (Date.now() < deadline) {
+      labels = await remoteLabels(page);
+      if (labels && labels.includes(expected)) return { ok: true, labels };
+      await sleep(500);
+    }
+    return { ok: false, labels };
+  };
+  const first = await waitLabel(pageB, A_NAME);
+  const dropState = await pageA.evaluate(() => ({ sends: window.__dnSends || 0, dropped: window.__dnDropped || 0 })).catch(() => null);
+  log('assert', `B remote labels include A ID: ${first.ok}; A display-name sends=${dropState ? dropState.sends : '?'} dropped=${dropState ? dropState.dropped : '?'}`);
+  if (!first.ok) throw new Error('late-join: B never saw A saved custom ID on remote tile; last labels=' + JSON.stringify(first.labels));
+  if (!dropState || dropState.dropped !== 1) throw new Error('late-join: expected exactly 1 dropped initial display-name, got ' + JSON.stringify(dropState));
+  if (dropState.sends < 2) throw new Error('late-join: expected a retry/request-driven resend after the drop, sends=' + dropState.sends);
+  log('PASS', 'late joiner B shows A pre-saved ID despite dropped first send (ctrl request/retry sync)');
+
+  // Rebind monotonicity: repeatedly save/clear from A so its per-peer rev
+  // climbs above 1, then force a full in-room signaling restart (every peer
+  // torn down and rediscovered — a REAL rebind through bindPeerSession).
+  // The new session must inherit localDisplayNameRev; a post-rebind save at
+  // rev 1 would otherwise be rejected by B as stale and never acked.
+  for (const nm of [A_NAME2, '', A_NAME]) {
+    await pageA.fill('#displayNameInput', nm);
+    await pageA.click('#displayNameSaveBtn');
+    await sleep(300);
+  }
+  const mid = await waitLabel(pageB, A_NAME);
+  if (!mid.ok) throw new Error('rebind-prep: B did not converge after rename/clear/rename; last=' + JSON.stringify(mid.labels));
+  log('rebind', 'A rev climbed via rename -> clear -> rename; B converged');
+
+  await pageA.click('#signalConfigBtn', { timeout: 10000 });
+  await pageA.waitForSelector('#signalApplyBtn:not(.hidden)', { state: 'visible', timeout: 10000 });
+  await pageA.click('#signalApplyBtn', { timeout: 10000 });
+  log('rebind', 'A clicked apply-saved-nodes (full signaling restart)');
+  await sleep(1000);
+  await pageA.fill('#displayNameInput', A_NAME2);
+  await pageA.click('#displayNameSaveBtn');
+  const after = await waitLabel(pageB, A_NAME2, 25000);
+  if (!after.ok) throw new Error('rebind: B never saw post-rebind renamed ID (stale rev rejected?); last=' + JSON.stringify(after.labels));
+  log('PASS', 'post-rebind rename at inherited rev accepted by B (no stale rejection)');
+
+  // Clear after rebind must also propagate (rev keeps climbing, never resets).
+  await pageA.fill('#displayNameInput', '');
+  await pageA.click('#displayNameSaveBtn');
+  {
+    const deadline = Date.now() + 15000;
+    let cleared = false;
+    while (Date.now() < deadline && !cleared) {
+      const labels = await remoteLabels(pageB);
+      cleared = !!(labels && labels.length > 0 && !labels.includes(A_NAME2) && !labels.includes(A_NAME));
+      if (!cleared) await sleep(500);
+    }
+    if (!cleared) throw new Error('rebind-clear: B still shows custom ID after A cleared it');
+  }
+  log('PASS', 'post-rebind clear propagates to B');
+  ok = true;
+} catch (e) {
+  console.log('[FAIL +' + elapsed() + 's] ' + String((e && e.message) || e));
+} finally {
+  for (const b of browsers) { try { await b.close(); } catch {} }
+  try { if (wssHandle) await new Promise((r) => wssHandle.close(() => r())); } catch {}
+  try { if (staticServer) await new Promise((r) => staticServer.close(() => r())); } catch {}
+}
+process.exit(ok ? 0 : 1);

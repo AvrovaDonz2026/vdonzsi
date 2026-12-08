@@ -4,12 +4,10 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#EDEAE0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-g2eaLIMT2YxpnrFTOvlcBNFLh16xrBu9eqOR4ADeLzA='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; worker-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'">
   <title>v.donz.si — 纯静态超高清 WebRTC 多人视频与并发文件传输</title>
   <script src="i18n.js"></script>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23110F0C'/%3E%3Cg fill='none' stroke='%239C3A24' stroke-width='2'%3E%3Ccircle cx='32' cy='32' r='21' opacity='.35'/%3E%3Ccircle cx='32' cy='32' r='13' opacity='.65'/%3E%3Ccircle cx='32' cy='32' r='5' opacity='.9'/%3E%3C/g%3E%3Ccircle cx='32' cy='32' r='2.5' fill='%23D2764F'/%3E%3C/svg%3E">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&display=swap" media="print" onload="this.media='all'">
   <style>
     /* Antiphon v2 inspired design tokens: warm paper, near-black ink, clay signal. no radius, no gloss. */
     :root {
@@ -49,7 +47,7 @@
       --radius: 0px;
       --ease: cubic-bezier(0.2, 0.6, 0.2, 1);
 
-      --font-latin: "Newsreader", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+      --font-latin: "Iowan Old Style", "Palatino Linotype", Georgia, serif; /* system fallback (no webfont request) */
       --font-cjk: "Songti SC", "Songti TC", "Noto Serif SC", "Noto Serif CJK SC", "Source Han Serif SC", STSong, serif;
       --font-serif: var(--font-latin), var(--font-cjk), serif;
       --font-ui: -apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
@@ -1038,6 +1036,78 @@
 
     .toast.ok { border-left-color: var(--success); }
     .toast.err { border-left-color: var(--danger); }
+    /* Chat & Voice (normal UI card in .side-col; never on OBS clean output) */
+    body.obs-clean #chatCard { display: none !important; }
+    .chat-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 320px;
+      overflow-y: auto;
+      padding: 4px 2px;
+    }
+    .chat-msg {
+      background: var(--panel-3);
+      border: 1px solid var(--rule);
+      padding: 7px 10px;
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
+    .chat-msg.chat-self { border-left: 3px solid var(--seal); }
+    .chat-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--muted);
+      margin-bottom: 2px;
+    }
+    .chat-name { color: var(--ink-2); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .chat-text { white-space: pre-wrap; color: var(--ink); }
+    .chat-file {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 4px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-2);
+    }
+    .chat-empty {
+      font-size: 11px;
+      color: var(--text-muted);
+      padding: 10px 2px;
+      text-align: center;
+    }
+    .chat-composer { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+    .chat-composer-row { display: flex; gap: 6px; }
+    .chat-input {
+      flex: 1;
+      min-width: 0;
+      background: var(--panel);
+      border: 1px solid var(--rule-2);
+      border-radius: 0;
+      padding: 7px 9px;
+      font-size: 12px;
+      color: var(--ink);
+      outline: none;
+      resize: vertical;
+      min-height: 34px;
+      max-height: 96px;
+    }
+    .chat-input:focus { border-color: var(--seal); }
+    .chat-input:disabled { opacity: 0.5; }
+    .chat-meta {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--text-muted);
+      min-height: 14px;
+    }
+    .chat-note { font-size: 10px; color: var(--text-muted); margin-top: 6px; }
+    .voice-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 12px; border-top: 1px solid var(--rule); padding-top: 10px; }
+    .voice-status { font-family: var(--font-mono); font-size: 10px; color: var(--text-muted); min-height: 14px; margin-top: 4px; }
   </style>
 </head>
 <body data-mode="day">
@@ -1159,7 +1229,7 @@
           <span style="font-family: var(--mono); font-weight: 500; color: var(--text-muted);" id="peerCountLabel">已连接节点: 0</span>
         </div>
         <div class="field" style="margin-bottom: 12px;">
-          <label for="displayNameInput" data-i18n="display.name.label">显示名称</label>
+          <label for="displayNameInput" data-i18n="display.name.label">自定义 ID（显示名称）</label>
           <div class="link-row" style="margin-bottom: 0;">
             <input type="text" class="input" id="displayNameInput" maxlength="24" data-i18n-placeholder="display.name.placeholder" placeholder="例：小明" spellcheck="false" autocomplete="off">
             <button class="btn btn-sm btn-primary" id="displayNameSaveBtn" data-i18n="display.name.save">保存</button>
@@ -1389,6 +1459,38 @@
 
         <div class="transfer-list" id="transferList"></div>
       </div>
+      <!-- Room Chat & Voice (normal UI only; hidden in OBS clean) -->
+      <div class="card" id="chatCard">
+        <div class="card-title">
+          <span data-i18n="chat.title">聊天</span>
+          <span style="font-family: var(--mono); font-size: 11px; color: var(--text-muted);" id="chatPeerStatus"></span>
+        </div>
+
+        <div class="chat-list" id="chatList" role="log" aria-live="polite" aria-label="chat">
+          <div class="chat-empty" id="chatEmpty" data-i18n="chat.empty">暂无消息。发送一条开始聊天。</div>
+        </div>
+
+        <form class="chat-composer" id="chatComposer">
+          <textarea class="chat-input" id="chatInput" rows="2" maxlength="2000" data-i18n-placeholder="chat.placeholder" placeholder="输入消息，Enter 发送" spellcheck="false" autocomplete="off"></textarea>
+          <div class="chat-composer-row">
+            <button class="btn btn-sm" type="button" id="chatAttachBtn" data-i18n="chat.attach">附加文件</button>
+            <input type="file" id="chatFileInput" multiple class="hidden">
+            <button class="btn btn-sm" type="button" id="chatClearBtn" data-i18n="chat.clear">清除历史</button>
+            <span style="flex:1"></span>
+            <button class="btn btn-sm btn-primary" type="submit" id="chatSendBtn" data-i18n="chat.send">发送</button>
+          </div>
+          <div class="chat-meta" id="chatStatus" role="status" aria-live="polite"></div>
+        </form>
+        <div class="chat-note" data-i18n="chat.storage.note">聊天仅保存在本浏览器此房间的 localStorage（200 条上限），不使用 Cookie、不上传服务器；新加入成员不会自动收到历史。清除仅清除本机。</div>
+
+        <div class="voice-row">
+          <button class="btn btn-sm btn-primary" id="btnVoiceJoin" data-i18n="voice.join">加入语音</button>
+          <button class="btn btn-sm hidden" id="btnVoiceMute" data-i18n="voice.mute">静音</button>
+          <button class="btn btn-sm btn-danger hidden" id="btnVoiceLeave" data-i18n="voice.leave">离开语音</button>
+        </div>
+        <div class="voice-status" id="voiceStatus" role="status" aria-live="polite"></div>
+        <div id="voiceAudioWrap" class="hidden" aria-hidden="true"></div>
+      </div>
 
       <!-- Multi-Tracker Signaling Status -->
       <div class="card" id="trackerStatusCard">
@@ -1492,7 +1594,9 @@
       ];
 
       const ICE_GATHER_TIMEOUT_MS = 2800;
-      const P2P_CONNECT_TIMEOUT_MS = 15000;
+      const P2P_CONNECT_TIMEOUT_MS = 15000; // Restored: 15s strict P2P watchdog (bind + manual-answer paths depend on it).
+      const ICE_DISCONNECT_GRACE_MS = 12000; // Sustained 'disconnected' longer than this is treated as a dead peer (transient blips recover inside the window).
+      const PEER_LEAVE_FLUSH_MS = 150; // Deliberate leave: brief window for the bounded peer-leave ctrl message to flush before teardown closes the channels.
       const TRACKER_CONNECT_TIMEOUT_MS = 10000; // Bounded per-attempt WS CONNECTING deadline
       const TRACKER_RETRY_BASE_MS = 2000; // Exponential backoff base on transport failure
       const TRACKER_RETRY_MAX_MS = 15000; // Backoff cap, plus 0~50% jitter
@@ -1504,11 +1608,27 @@
       const FILE_HEADER_SIZE = 8; // 4B fileSeq + 4B chunkIdx
       const FILE_HIGH_WATERMARK = 1024 * 1024; // 1MB backpressure pause per lane
       const FILE_LOW_WATERMARK = 256 * 1024; // 256KB resume threshold per lane
+      const FILE_RECEIVE_MAX_SIZE = 512 * 1024 * 1024; // Per-file receive cap: reject larger incoming files before allocating chunk storage.
+      const FILE_RECEIVE_MAX_COUNT = 64; // Max simultaneous/retained incoming receive records per room.
+      const FILE_RECEIVE_MAX_TOTAL = 512 * 1024 * 1024; // Aggregate per-room ceiling across all retained receive records (sum of item.size); metadata that would exceed it is rejected before allocation.
+      const FILE_NAME_MAX_CODEPOINTS = 255; // Basename cap for incoming file names.
       const STORAGE_KEY_TRACKERS = 'v_donz_si_trackers_v2';
       const STORAGE_KEY_MQTT = 'v_donz_si_mqtt_v1';
       const STORAGE_KEY_NOSTR = 'v_donz_si_nostr_v1';
       const DISPLAY_NAME_STORAGE_KEY = 'v_donz_si_display_name_v1';
+      const CHAT_STORAGE_PREFIX = 'v_donz_si_chat_v1:';
+      const CHAT_HISTORY_MAX_RECORDS = 200;
+      const CHAT_HISTORY_MAX_BYTES = 200 * 1024;
+      const CHAT_GLOBAL_MAX_RECORDS = 2000;
+      const CHAT_GLOBAL_MAX_BYTES = 1024 * 1024;
+      const CHAT_INDEX_KEY = 'v_donz_si_chat_index_v1';
+      const CHAT_TEXT_MAX_CODEPOINTS = 2000;
+      const CHAT_NAME_MAX_CODEPOINTS = 24;
+      const CHAT_CAPABILITY = 'chat-v1';
+      const VOICE_CAPABILITY = 'voice-v1';
       const DISPLAY_NAME_MAX_LENGTH = 24;
+      const DISPLAY_NAME_SYNC_RETRY_MS = 1500;
+      const DISPLAY_NAME_SYNC_MAX_ATTEMPTS = 8;
       const USER_AGENT_MAX_LENGTH = 200;
       // Manual code envelope: 'VD1' magic + version byte + flags byte + CRC32 + deflate-raw/base64 payload
       const MANUAL_CODE_PREFIX = 'VD1:';
@@ -1573,7 +1693,17 @@
         selectedViewPeerId: null,
         displayName: loadStoredDisplayName(),
         localSourceType: 'camera',
-        localAddress: null
+        localAddress: null,
+        chatRecords: [],
+        chatSeen: new Set(),
+        chatRoomKey: null,
+        chatStorageOk: true,
+        chatStorageWarned: false,
+        chatLastStatus: '',
+        voiceStream: null,
+        voiceJoined: false,
+        voiceMuted: false,
+        voiceJoining: false
       };
 
       // ============================================================
@@ -2451,6 +2581,7 @@
 
       function bindPeerSession(remotePeerId, pc, dcCtrl, direction, negotiated = false) {
         // Close existing session if replacing
+        const previousSession = state.peers.get(remotePeerId) || null;
         if (state.peers.has(remotePeerId)) {
           cleanupPeer(remotePeerId, state.peers.get(remotePeerId));
         }
@@ -2473,10 +2604,17 @@
           incomingFiles: new Map(), // fileSeq -> TransferObj
           connected: false,
           watchdog: null,
+          disconnectTimer: null, // Sustained-ICE-disconnected grace timer; armed on 'disconnected', cancelled on recovery/cleanup
           device: null, // Self-reported coarse receiver device: { os, browser, app }
           deviceSent: false, // env 'device-info' sent on this ctrl channel
           deviceInfoReceived: false,
-          remoteDisplayName: null,
+          remoteDisplayName: previousSession ? previousSession.remoteDisplayName || null : null,
+          remoteDisplayNameRev: previousSession ? (previousSession.remoteDisplayNameRev ?? null) : null,
+          remoteDisplayNameReceived: previousSession ? !!previousSession.remoteDisplayNameReceived : false,
+          localDisplayNameRev: previousSession ? Math.max(previousSession.localDisplayNameRev || 0, previousSession.remoteDisplayNameRev || 0) : 0,
+          displayNameAcked: false,
+          displayNameSyncTimer: null,
+          displayNameSyncAttempts: 0,
           remoteUA: null,
           remoteAddress: null,
           localAddress: null,
@@ -2510,21 +2648,55 @@
           if (st === 'connected' || st === 'completed') {
             session.connected = true;
             clearTimeout(session.watchdog);
+            clearTimeout(session.disconnectTimer);
+            session.disconnectTimer = null;
             els.p2pErrorOverlay.classList.add('hidden');
             setGlobalStatus('status.p2p.connected', 'live');
             applyLiveSenderBitrate(pc);
             updateFileChannelBadge();
             renderReceiverMonitors();
+            // Cover the race where the ctrl 'open' edge fired before this
+            // session's handlers existed (rebound/already-open channel): the
+            // latest saved display name is re-sent idempotently on every
+            // connect/recovery. No delivery is claimed beyond dcCtrl.send.
+            broadcastDisplayName();
+            scheduleDisplayNameSync(session);
           } else if (st === 'failed') {
             clearTimeout(session.watchdog);
+            clearTimeout(session.disconnectTimer);
+            session.disconnectTimer = null;
             triggerP2pFailure(session, t('p2p.fail.state'));
           } else if (st === 'disconnected') {
             setGlobalStatus('status.p2p.recovering', 'warn');
             session.monitor = null;
             session.statsSample = null;
             renderReceiverMonitors();
+            // Transient 'disconnected' usually recovers; only a SUSTAINED
+            // disconnect (grace window) is promoted to failure below. The
+            // timer is bound to this exact session object and re-checks both
+            // session identity and live ICE state before acting.
+            clearTimeout(session.disconnectTimer);
+            session.disconnectTimer = setTimeout(() => {
+              session.disconnectTimer = null;
+              if (!isCurrentPeerSession(session)) return;
+              if (pc.iceConnectionState !== 'disconnected' && pc.iceConnectionState !== 'failed') return;
+              triggerP2pFailure(session, t('p2p.fail.state'));
+            }, ICE_DISCONNECT_GRACE_MS);
           } else if (st === 'closed') {
             cleanupPeer(remotePeerId, session);
+          }
+        });
+        pc.addEventListener('connectionstatechange', () => {
+          if (!isCurrentPeerSession(session)) return;
+          const cst = pc.connectionState;
+          if (cst === 'failed' || cst === 'closed') {
+            // Abrupt transport death (tab killed, network dropped, PC closed
+            // underneath us) often lands here without a usable ICE 'failed'
+            // edge. Deliberate graceful leave arrives as peer-leave instead;
+            // this is only the backstop so the dead tile/session is removed.
+            // Grace is preserved: 'disconnected' connection state alone never
+            // expires a peer, and delayed public presence packets never do.
+            triggerP2pFailure(session, t('p2p.fail.state'));
           }
         });
 
@@ -2619,6 +2791,10 @@
           `ICE State: ${session.pc.iceConnectionState} | Signaling: ${session.pc.signalingState}\n` +
           t('diag.local', { types });
         els.p2pErrorOverlay.classList.remove('hidden');
+        // Diagnose first (status + overlay above stay visible for retry),
+        // then ALWAYS remove this dead session/tile — including single-peer
+        // rooms — so a failed peer never lingers as a frozen window.
+        cleanupPeer(session.remotePeerId, session);
       }
 
       function cleanupPeer(remotePeerId, expectedSession) {
@@ -2627,6 +2803,8 @@
         state.peers.delete(remotePeerId);
         clearTimeout(session.watchdog);
         clearTimeout(session.viewQualityTimer);
+        clearTimeout(session.disconnectTimer);
+        clearTimeout(session.displayNameSyncTimer);
         // Trickle ownership dies with the bound session: stop scheduled
         // flushes and queued applies so nothing lingers or replays.
         if (session.pc && session.pc._trickle) teardownTrickle(session.pc);
@@ -2798,11 +2976,17 @@
 
       function setupCtrlChannel(session) {
         const dc = session.dcCtrl;
-        dc.onopen = () => {
+        let ctrlOpenHandled = false;
+        const handleCtrlOpen = () => {
+          if (ctrlOpenHandled || dc.readyState !== 'open') return;
+          ctrlOpenHandled = true;
           if (!isCurrentPeerSession(session)) return;
           updateFileChannelBadge();
           sendDeviceInfo(session);
+          sendDisplayNameSyncRequest(session);
           sendDisplayName(session);
+          session.displayNameSyncAttempts = 0;
+          scheduleDisplayNameSync(session);
           if (state.mode === 'view') {
             renderViewQualityControls();
             if (state.selectedViewPeerId === session.remotePeerId) sendViewerQualityRequest(session);
@@ -2821,6 +3005,13 @@
             initFilePeerConnection(session, true);
           }
         };
+        dc.onopen = handleCtrlOpen;
+        // Race: a rebound channel (or one whose 'open' edge fired before
+        // these handlers were assigned) is already open — assigning onopen
+        // alone would miss the edge forever. Run the same idempotent open
+        // path once for an already-open channel so the latest saved display
+        // name (and device info) still propagates to this peer.
+        if (dc.readyState === 'open') handleCtrlOpen();
         dc.onclose = () => {
           if (!isCurrentPeerSession(session)) return;
           failIncomingFiles(session);
@@ -2852,11 +3043,18 @@
             }
           } else if (msg.type === 'file-pc-ice') {
             queueFileIceCandidate(session, msg.candidate);
+          } else if (msg.type === 'peer-leave') {
+            // Deliberate departure announced on the open ctrl channel before
+            // the sender tears down. Remove that session/tile now instead of
+            // waiting out the ICE disconnect grace. Session-bound: only the
+            // exact peer that shared this channel can trigger its own cleanup.
+            cleanupPeer(session.remotePeerId, session);
+          } else if (msg.type === 'display-name-request') {
+            sendDisplayNameSyncRequestReply(session);
+          } else if (msg.type === 'display-name-ack') {
+            handleDisplayNameAck(session, msg);
           } else if (msg.type === 'display-name') {
-            const name = sanitizeDisplayName(msg.name);
-            session.remoteDisplayName = name || null;
-            updateRemoteTileLabel(session);
-            if (state.mode === 'push' || state.mode === 'file') renderReceiverMonitors();
+            handleDisplayName(session, msg);
           } else if (msg.type === 'device-info') {
             session.deviceInfoReceived = true;
             session.device = sanitizeDeviceInfo(msg.device);
@@ -2877,22 +3075,43 @@
             }
             renderReceiverMonitors();
           } else if (msg.type === 'file-meta') {
+            // Harden peer-supplied metadata before ANY allocation: the sender
+            // is authenticated only as "some room peer", so seq/size/counts/
+            // name/mime are all untrusted until validated below. The remote
+            // msg.id is never adopted as a DOM id — a receiver-local id is
+            // generated instead.
+            const seq = msg.seq;
+            const size = msg.size;
+            const totalChunks = msg.totalChunks;
+            const name = sanitizeIncomingFileName(msg.name);
+            const mime = sanitizeIncomingMime(msg.mime);
+            const recvItems = Array.from(state.transfers.values()).filter((x) => x.dir === 'recv');
+            const recvCount = recvItems.length;
+            const recvTotalBytes = recvItems.reduce((sum, x) => sum + (Number.isSafeInteger(x.size) ? x.size : 0), 0);
+            if (!Number.isInteger(seq) || seq < 1 || seq > 0xffffffff ||
+              !Number.isSafeInteger(size) || size < 0 || size > FILE_RECEIVE_MAX_SIZE ||
+              !Number.isSafeInteger(totalChunks) || totalChunks < 0 ||
+              totalChunks !== Math.ceil(size / FILE_CHUNK_SIZE) ||
+              !name || session.incomingFiles.has(seq) || recvCount >= FILE_RECEIVE_MAX_COUNT ||
+              recvTotalBytes + size > FILE_RECEIVE_MAX_TOTAL) {
+              return;
+            }
             const tObj = {
-              id: msg.id,
-              seq: msg.seq,
-              name: msg.name,
-              size: msg.size,
-              mime: msg.mime || 'application/octet-stream',
-              totalChunks: msg.totalChunks,
+              id: 'r_' + randomString(10),
+              seq,
+              name,
+              size,
+              mime,
+              totalChunks,
               receivedChunks: 0,
               dir: 'recv',
               received: 0,
-              chunks: new Array(msg.totalChunks),
+              chunks: new Array(totalChunks),
               startedAt: performance.now(),
               done: false,
               blobUrl: null
             };
-            session.incomingFiles.set(msg.seq, tObj);
+            session.incomingFiles.set(seq, tObj);
             state.transfers.set(tObj.id, tObj);
             renderTransfers();
           } else if (msg.type === 'file-done') {
@@ -2984,6 +3203,22 @@
         const chars = Array.from(text);
         return chars.length <= max ? text : chars.slice(0, max).join('') + '…';
       }
+      function sanitizeIncomingFileName(raw) {
+        if (typeof raw !== 'string') return '';
+        const base = raw.split(/[\\/]/).pop() || '';
+        const cleaned = base.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+        return Array.from(cleaned).slice(0, FILE_NAME_MAX_CODEPOINTS).join('').trim();
+      }
+      function sanitizeIncomingMime(raw) {
+        if (typeof raw !== 'string') return 'application/octet-stream';
+        const mime = raw.trim().toLowerCase().slice(0, 128);
+        return /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/.test(mime) ? mime : 'application/octet-stream';
+      }
+      function expectedChunkLength(tObj, chunkIdx) {
+        if (tObj.size === 0) return 0;
+        const start = chunkIdx * FILE_CHUNK_SIZE;
+        return Math.min(FILE_CHUNK_SIZE, tObj.size - start);
+      }
       function formatCandidateAddress(candidate) {
         if (!candidate || typeof candidate.address !== 'string') return null;
         const address = candidate.address.trim().slice(0, 128);
@@ -3033,9 +3268,80 @@
         });
         state.peers.forEach((session) => updateRemoteTileLabel(session));
       }
+      // The editable persisted identity IS the user-visible custom ID. The
+      // generated state.peerId stays the private protocol/routing key and is
+      // never replaced by user input; only the shown label changes.
       function sendDisplayName(session) {
         if (!session || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
-        try { session.dcCtrl.send(JSON.stringify({ type: 'display-name', name: state.displayName || '' })); } catch (_) {}
+        const rev = session.localDisplayNameRev || 0;
+        try { session.dcCtrl.send(JSON.stringify({ type: 'display-name', name: state.displayName || '', rev })); } catch (_) {}
+      }
+      function sendDisplayNameSyncRequest(session) {
+        if (!session || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
+        try { session.dcCtrl.send(JSON.stringify({ type: 'display-name-request' })); } catch (_) {}
+      }
+      function sendDisplayNameSyncRequestReply(session) {
+        sendDisplayName(session);
+      }
+      function stopDisplayNameSync(session) {
+        if (session && session.displayNameSyncTimer) {
+          clearTimeout(session.displayNameSyncTimer);
+          session.displayNameSyncTimer = null;
+        }
+      }
+      function maybeFinishDisplayNameSync(session) {
+        if (session.displayNameAcked && session.remoteDisplayNameReceived) stopDisplayNameSync(session);
+      }
+      function handleDisplayNameAck(session, msg) {
+        const rev = (typeof msg.rev === 'number' && Number.isFinite(msg.rev)) ? msg.rev : null;
+        if (rev === null) return;
+        if (rev < (session.localDisplayNameRev || 0)) return;
+        session.displayNameAcked = true;
+        maybeFinishDisplayNameSync(session);
+      }
+      function handleDisplayName(session, msg) {
+        const rev = (typeof msg.rev === 'number' && Number.isFinite(msg.rev)) ? msg.rev : null;
+        if (rev !== null && session.remoteDisplayNameRev != null && rev < session.remoteDisplayNameRev) return;
+        if (rev !== null) session.remoteDisplayNameRev = rev;
+        session.remoteDisplayName = sanitizeDisplayName(msg.name) || null;
+        session.remoteDisplayNameReceived = true;
+        updateRemoteTileLabel(session);
+        if (state.mode === 'push' || state.mode === 'file') renderReceiverMonitors();
+        try {
+          session.dcCtrl.send(JSON.stringify({ type: 'display-name-ack', rev: rev !== null ? rev : (session.remoteDisplayNameRev || 0) }));
+        } catch (_) {}
+        maybeFinishDisplayNameSync(session);
+      }
+      function scheduleDisplayNameSync(session) {
+        if (!session || !isCurrentPeerSession(session)) return;
+        stopDisplayNameSync(session);
+        if (session.displayNameAcked && session.remoteDisplayNameReceived) return;
+        const attemptSync = () => {
+          session.displayNameSyncTimer = null;
+          if (!isCurrentPeerSession(session)) return;
+          if (session.displayNameAcked && session.remoteDisplayNameReceived) return;
+          if (!session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
+          session.displayNameSyncAttempts = (session.displayNameSyncAttempts || 0) + 1;
+          sendDisplayNameSyncRequest(session);
+          sendDisplayName(session);
+          if (session.displayNameSyncAttempts >= DISPLAY_NAME_SYNC_MAX_ATTEMPTS) return;
+          session.displayNameSyncTimer = setTimeout(attemptSync, DISPLAY_NAME_SYNC_RETRY_MS);
+        };
+        session.displayNameSyncTimer = setTimeout(attemptSync, DISPLAY_NAME_SYNC_RETRY_MS);
+      }
+      // Bounded deliberate-leave notice on every open ctrl channel. Sent
+      // synchronously inside leaveCurrentRoom BEFORE any teardown so the
+      // receiver can remove this peer's tile/session immediately. Returns
+      // true when at least one channel accepted the message and a short
+      // flush window is warranted before closing the channels.
+      function broadcastPeerLeave() {
+        const payload = JSON.stringify({ type: 'peer-leave' });
+        let sent = false;
+        state.peers.forEach((session) => {
+          if (!session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
+          try { session.dcCtrl.send(payload); sent = true; } catch (_) {}
+        });
+        return sent;
       }
       function broadcastDisplayName() {
         state.peers.forEach((session) => sendDisplayName(session));
@@ -3045,8 +3351,14 @@
         state.displayName = name;
         if (els.displayNameInput) els.displayNameInput.value = name;
         persistDisplayName(name);
+        state.peers.forEach((session) => {
+          session.localDisplayNameRev = (session.localDisplayNameRev || 0) + 1;
+          session.displayNameAcked = false;
+          session.displayNameSyncAttempts = 0;
+        });
         updateLocalTileLabel();
         broadcastDisplayName();
+        state.peers.forEach((session) => scheduleDisplayNameSync(session));
         renderSelfInfoLine();
       }
       function renderSelfInfoLine() {
@@ -3256,10 +3568,18 @@
           const dv = new DataView(ev.data);
           const seq = dv.getUint32(0, true);
           const chunkIdx = dv.getUint32(4, true);
-          const payload = ev.data.slice(FILE_HEADER_SIZE);
+          const rawPayloadLength = ev.data.byteLength - FILE_HEADER_SIZE;
 
           const tObj = session.incomingFiles.get(seq);
           if (!tObj || tObj.done || tObj.failed) return;
+          // Bound-check BEFORE slicing/copying: index in range, raw payload
+          // not over one chunk, and exact length for this chunk (the final
+          // chunk is short unless size is an exact multiple). Only then is
+          // the payload slice created.
+          if (!Number.isSafeInteger(chunkIdx) || chunkIdx < 0 || chunkIdx >= tObj.totalChunks ||
+            rawPayloadLength > FILE_CHUNK_SIZE ||
+            rawPayloadLength !== expectedChunkLength(tObj, chunkIdx)) return;
+          const payload = ev.data.slice(FILE_HEADER_SIZE);
 
           if (!tObj.chunks[chunkIdx]) {
             tObj.chunks[chunkIdx] = payload;
@@ -3350,7 +3670,8 @@
             sent: 0,
             startedAt: performance.now(),
             done: false,
-            file
+            file,
+            runId: state.runId
           };
           state.transfers.set(id, tObj);
           state.sendQueue.push(tObj);
@@ -3378,9 +3699,14 @@
         });
       }
 
+      // Room-scoped send lifecycle: every queued/active send is tagged with
+      // the run that enqueued it. leaveCurrentRoom bumps runId and clears
+      // the queue, so old-room work must never be picked up or continued in
+      // a new room (the dequeue loop and the worker both re-check).
       function processFileSendQueue() {
         while (state.activeFileSends < MAX_CONCURRENT_FILES && state.sendQueue.length > 0) {
           const tObj = state.sendQueue.shift();
+          if (!tObj || tObj.runId !== state.runId) continue;
           state.activeFileSends++;
           sendSingleFileParallel(tObj).finally(() => {
             state.activeFileSends--;
@@ -3390,6 +3716,7 @@
       }
 
       async function sendSingleFileParallel(tObj) {
+        if (tObj.runId !== state.runId) { tObj.file = null; return; }
         const ready = getReadyFileSessions();
         if (!ready.length) {
           tObj.failed = true;
@@ -4620,16 +4947,37 @@
         let total = 0;
         const reader = ds.readable.getReader();
         let inflateFailed = false;
-        reader.read().then(function pump({ done, value }) {
-          if (done) return;
-          total += value.byteLength;
-          if (total <= MANUAL_CODE_MAX_BYTES) chunks.push(value);
-          return reader.read().then(pump);
-        }).catch(() => { inflateFailed = true; });
-        writer.write(payload);
-        try { await writer.close(); } catch (_) { inflateFailed = true; }
-        await new Promise((r) => setTimeout(r, 0));
-        if (inflateFailed || total > MANUAL_CODE_MAX_BYTES) throw new Error('decompressed-too-large');
+        let overflow = false;
+        // Awaited read loop (no detached pump/timer race): on decompressed-
+        // byte overflow cancel the reader and abort the writer immediately,
+        // then await drain so the specific error below is deterministic.
+        const readLoop = (async () => {
+          try {
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              total += value.byteLength;
+              if (total > MANUAL_CODE_MAX_BYTES) {
+                overflow = true;
+                try { await reader.cancel(); } catch (_) {}
+                try { await writer.abort(); } catch (_) {}
+                break;
+              }
+              chunks.push(value);
+            }
+          } catch (_) { inflateFailed = true; }
+        })();
+        try {
+          await writer.write(payload);
+          await writer.close();
+        } catch (_) {
+          if (!overflow) inflateFailed = true;
+          try { await reader.cancel(); } catch (_) {}
+        }
+        await readLoop;
+        try { reader.releaseLock(); } catch (_) {}
+        if (overflow || total > MANUAL_CODE_MAX_BYTES) throw new Error('decompressed-too-large');
+        if (inflateFailed) throw new Error('decompressed-too-large');
         const out = new Uint8Array(total);
         let off = 0;
         for (const c of chunks) { out.set(c, off); off += c.byteLength; }
@@ -5933,6 +6281,15 @@
       }
 
       function leaveCurrentRoom(resetHash = true) {
+        // Deliberate leave: announce on open ctrl channels BEFORE teardown
+        // closes them. Receivers remove this peer's session/tile at once;
+        // anyone who never receives it (abrupt kill/refresh) still falls
+        // back to the sustained-ICE-disconnect grace + connectionstate
+        // backstop. Session teardown is deferred only for the bounded flush
+        // window and stays identity-guarded, so a room entered immediately
+        // afterwards can never be cleaned up by this stale pass.
+        const leaveSent = broadcastPeerLeave();
+        const leavingSessions = Array.from(state.peers.entries());
         stopLocalMedia();
         // One bump invalidates both socket families together, then a pure
         // close of every family runs — no partial-family stop race.
@@ -5942,7 +6299,23 @@
         manualDiscardInvite();
         stopStatsLoop();
         stopDiscoveryNotice();
-        Array.from(state.peers.keys()).forEach((id) => cleanupPeer(id));
+        const finishPeerCleanup = () => {
+          leavingSessions.forEach(([id, session]) => cleanupPeer(id, session));
+        };
+        if (leaveSent) setTimeout(finishPeerCleanup, PEER_LEAVE_FLUSH_MS);
+        else finishPeerCleanup();
+        // Room-scoped file lifecycle: revoke every received blob URL, drop
+        // transfer rows and queued sends. The runId bump above already
+        // invalidates queued work (see processFileSendQueue guards); clearing
+        // here also releases File handles and frees chunk buffers promptly.
+        state.transfers.forEach((item) => {
+          if (item.blobUrl) { try { URL.revokeObjectURL(item.blobUrl); } catch (_) {} item.blobUrl = null; }
+          item.chunks = [];
+          item.file = null;
+        });
+        state.transfers.clear();
+        state.sendQueue.length = 0;
+        if (els.transferList) els.transferList.innerHTML = '';
         state.viewQualityPreferences.clear();
         state.selectedViewPeerId = null;
         els.videoGrid.innerHTML = '';
@@ -5998,10 +6371,14 @@
       });
 
       els.signalSelect.addEventListener('change', () => {
-        const urls = buildShareUrls(state.roomId);
+        // Update method FIRST: buildShareUrls reads state.signalMethod for
+        // the suffix, so building before assignment emitted stale links.
+        state.signalMethod = els.signalSelect.value;
+        const room = normalizeRoomToken(els.roomInput.value) || state.roomId;
+        const urls = buildShareUrls(room);
         els.obsUrlInput.value = urls.obs;
         els.viewUrlInput.value = urls.view;
-        state.signalMethod = els.signalSelect.value;
+        els.meetingUrlInput.value = urls.push;
       });
 
       // ===== Shared signaling-nodes panel (native <dialog>) =====

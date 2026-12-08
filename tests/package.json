@@ -4,7 +4,8 @@
   "private": true,
   "description": "Browser end-to-end tests for v.donz.si (static app; no build step)",
   "scripts": {
-    "test": "node meeting.e2e.mjs"
+    "test": "node meeting.e2e.mjs",
+    "test:late-join": "node late-join-name.e2e.mjs"
   },
   "dependencies": {
     "playwright": "1.62.0",

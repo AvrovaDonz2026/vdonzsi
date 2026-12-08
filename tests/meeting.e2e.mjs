@@ -34,6 +34,10 @@ const elapsed = () => Date.now() - t0;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const hex = (n) => randomBytes(n).toString('hex');
 const sha256 = (b) => createHash('sha256').update(b).digest('hex');
+
+function normalizeRoomTokenForTest(raw) {
+  return String(raw || '').trim().toLowerCase().replace(/[\s_]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
+}
 const log = (stage, msg) => console.log(`[${stage} +${(elapsed() / 1000).toFixed(1)}s] ${msg}`);
 
 function sanitize(s) {
@@ -181,8 +185,15 @@ function startRelay() {
 
 // ---------------- instrumentation (pass-through; local mode strips public STUN) ----------------
 function vdsInstrument({ local, selfIp, ipByUfrag } = {}) {
-  const V = { pcs: [], captures: [], fileSend: null, fileIceReceived: 0, recvCandAt: new Map(), emitCandTrace: new Map() };
+  const V = { pcs: [], captures: [], fileSend: null, fileIceReceived: 0, recvCandAt: new Map(), emitCandTrace: new Map(), dataChannels: [], blobUrlsCreated: [], blobUrlsRevoked: [] };
   window.__vds = V;
+  // Track app blob URLs so room-leave revocation can be asserted exactly.
+  try {
+    const origCreate = URL.createObjectURL.bind(URL);
+    const origRevoke = URL.revokeObjectURL.bind(URL);
+    URL.createObjectURL = (obj) => { const u = origCreate(obj); try { V.blobUrlsCreated.push(u); } catch {} return u; };
+    URL.revokeObjectURL = (u) => { try { V.blobUrlsRevoked.push(String(u)); } catch {} return origRevoke(u); };
+  } catch {}
   try {
     const OrigPC = window.RTCPeerConnection;
     const ufragOf = (sdp) => {
@@ -247,6 +258,7 @@ function vdsInstrument({ local, selfIp, ipByUfrag } = {}) {
       try {
         if (!dc || dc.__vdsTraced) return;
         dc.__vdsTraced = true;
+        try { V.dataChannels.push(dc); } catch {}
         dc.addEventListener('message', (ev) => {
           try {
             if (typeof ev.data !== 'string' || !ev.data.includes('file-pc-ice')) return;
@@ -1023,7 +1035,37 @@ try {
   const p1 = parts[0];
   await p1.page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
   await p1.page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
-  if (!LIVE) await p1.page.selectOption('#signalSelect', 'nostr');
+  // Home-mode signal-link regression: while still on the landing page,
+  // setting a fixed room token and changing the method must refresh ALL
+  // three share-link inputs each time (stale-method suffix was the bug).
+  {
+    const fixedToken = 'vds-link-test-' + TOK;
+    await p1.page.fill('#roomInput', fixedToken);
+    const expectLinks = async (method) => {
+      await p1.page.selectOption('#signalSelect', method);
+      const links = await p1.page.evaluate(() => ({
+        obs: document.querySelector('#obsUrlInput')?.value || '',
+        view: document.querySelector('#viewUrlInput')?.value || '',
+        meeting: document.querySelector('#meetingUrlInput')?.value || '',
+      }));
+      const parse = (u) => { try { return new URLSearchParams(new URL(u).hash.replace(/^#/, '')); } catch { return null; } };
+      const po = parse(links.obs), pv = parse(links.view), pm = parse(links.meeting);
+      const ok = !!(po && pv && pm &&
+        po.get('view') === fixedToken && po.get('clean') === '1' && po.get('signal') === method &&
+        pv.get('view') === fixedToken && pv.get('signal') === method &&
+        pm.get('push') === fixedToken && pm.get('signal') === method);
+      return { ok, obsSignal: po?.get('signal'), viewSignal: pv?.get('signal'), meetingSignal: pm?.get('signal') };
+    };
+    const first = LIVE ? 'tracker' : 'mqtt';
+    const second = LIVE ? 'auto' : 'nostr';
+    const r1 = await expectLinks(first);
+    const r2 = await expectLinks(second);
+    evidence.phases.signalLinks = { ok: r1.ok && r2.ok, first, second };
+    if (!r1.ok || !r2.ok) {
+      throw new Error('signal-links: method change did not refresh obs/view/meeting inputs: ' + JSON.stringify({ r1, r2 }));
+    }
+    log('entry', 'PASS home signal selection refreshed all three links on each method change');
+  }
   await p1.page.click('#startPushBtn');
   await p1.page.waitForFunction(() => {
     const el = document.querySelector('#meetingUrlInput');
@@ -1032,6 +1074,18 @@ try {
   const meetingUrl = await p1.page.inputValue('#meetingUrlInput');
   if (!meetingUrl) throw new Error('entry: meetingUrlInput empty after #startPushBtn');
   log('entry', 'creator entered via #startPushBtn; meeting link obtained (not logged)');
+  // Regression: the user-editable custom ID (persisted display identity,
+  // labeled 自定义 ID（显示名称）/ Custom ID (display name); the generated
+  // peerId stays the private routing key) saved BEFORE peers join must
+  // still propagate to later joiners via ctrl-open/ICE-connected resend
+  // with the latest state.
+  const p1IdLabel = await p1.page.evaluate(() => {
+    const lab = document.querySelector('label[for="displayNameInput"]');
+    return lab ? (lab.textContent || '') : '';
+  });
+  if (!p1IdLabel.includes('ID')) throw new Error('entry: editable identity field is not labeled as a custom ID: ' + JSON.stringify(p1IdLabel));
+  await p1.page.fill('#displayNameInput', PARTICIPANT_NAMES[0]);
+  await p1.page.click('#displayNameSaveBtn');
   for (let i = 1; i < 4; i++) {
     const p = parts[i];
     await p.page.goto(meetingUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
@@ -1065,6 +1119,21 @@ try {
     capture: 'fake camera/mic device (TEST INPUT)'
   };
   log('stage1', 'PASS 12 directions with dims + advancing frames: ' + snapSummary(frames1.cur));
+  // Pre-join name regression: P1 saved its name before P2-P4 navigated;
+  // poll each later joiner until P1's remote tile label carries it.
+  {
+    const end = Date.now() + 30000;
+    let ok = false; let lastLabels = null;
+    while (Date.now() < end && !ok) {
+      const reads = await Promise.all(parts.slice(1).map((p) => readIdentity(p)));
+      lastLabels = reads.map((r) => (r ? r.remoteLabels.slice().sort() : null));
+      ok = reads.every((r) => r && r.remoteLabels.includes(PARTICIPANT_NAMES[0]));
+      if (!ok) await sleep(800);
+    }
+    evidence.phases.prejoinName = { p1NameSeenByP2P3P4: ok };
+    if (!ok) throw new Error('stage1-identity prejoin: P1 saved-before-join name not seen by P2-P4 labels=' + JSON.stringify(lastLabels));
+    log('stage1-identity', 'PASS pre-join saved name propagated to P2-P4');
+  }
   // Identity regression (local+live): names via real UI after ctrl channels are
   // open; per-peer IP via fixture stats rewrite; UA via per-context userAgent.
   // Runs before the screen switch clears sender monitor rows. Values only —
@@ -1370,6 +1439,195 @@ try {
   evidence.phases.stage3.fileFlowThisRun = flow;
   if (!flow.every((f) => f.sent + f.received > 0)) throw new Error('stage3 a participant saw no file-lane traffic this run');
 
+
+  // Malformed file-meta/chunk regression (receiver-side hardening): synthetic
+  // MessageEvents on the instrumented open ctrl channel must be rejected
+  // before allocation/slicing; valid metadata uses receiver-local IDs.
+  phase = 'file-hardening';
+  {
+    const recv = parts[1];
+    const res = await recv.page.evaluate(async () => {
+      const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+      const allChans = (window.__vds && window.__vds.dataChannels) || [];
+      const ctrlChans = allChans.filter((dc) => dc.label === 'ctrl' && dc.readyState === 'open');
+      const fileChans = allChans.filter((dc) => /^file-\d+$/.test(String(dc.label || '')) && dc.readyState === 'open');
+      if (!ctrlChans.length) return { ok: false, why: 'no-open-ctrl' };
+      if (!fileChans.length) return { ok: false, why: 'no-open-file-lane' };
+      const dc = ctrlChans[0];
+      // Metadata travels on ctrl (JSON); binary chunks ONLY on file-N lanes
+      // (setupFileLane). Dispatching chunks on ctrl would be vacuous.
+      const sendMeta = (m) => dc.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(m) }));
+      const sendChunk = (seq, idx, payloadBytes) => {
+        const buf = new ArrayBuffer(8 + payloadBytes.length);
+        const dv = new DataView(buf);
+        dv.setUint32(0, seq, true); dv.setUint32(4, idx, true);
+        new Uint8Array(buf, 8).set(payloadBytes);
+        // Broadcast to ALL open file lanes: labels cannot correlate a file-N
+        // channel to its ctrl session (separate PCs, several peers). Only the
+        // session whose incomingFiles holds this seq processes it; others
+        // miss the lookup and ignore the frame.
+        for (const lane of fileChans) lane.dispatchEvent(new MessageEvent('message', { data: buf }));
+      };
+      const rows = () => Array.from(document.querySelectorAll('#transferList .transfer-item'));
+      const rowFor = (name) => rows().find((el) => (el.querySelector('.transfer-name')?.textContent || '').includes(name));
+      const before = rows().length;
+      const forgedId = 'x"><img data-pwned="1" src=x><span data-from-id="';
+      // oversized: size above 512MiB aggregate/per-file expectation (use >512MiB with consistent chunks so only size cap rejects)
+      const bigSize = 512 * 1024 * 1024 + 1;
+      sendMeta({ type: 'file-meta', id: forgedId, seq: 910001, name: 'evil-big.bin', size: bigSize, mime: 'application/octet-stream', totalChunks: Math.ceil(bigSize / 65536) });
+      await sleepMs(60);
+      const bigRejected = !rowFor('evil-big.bin') && rows().length === before && !document.querySelector('#transferList [data-pwned]');
+      // valid metadata: receiver-local row id, remote id ignored
+      sendMeta({ type: 'file-meta', id: forgedId, seq: 910002, name: 'ok.bin', size: 5, mime: 'text/plain', totalChunks: 1 });
+      await sleepMs(60);
+      const okRow = rowFor('ok.bin');
+      const okRowId = okRow ? okRow.id : '';
+      const payloadInjected = !!document.querySelector('#transferList [data-pwned]') || !!document.querySelector('#transferList [data-from-id]');
+      const localIdOk = !!okRow && okRowId.startsWith('tx_r_') && !payloadInjected;
+      const pctOf = (el) => (el?.querySelector('[data-pct]')?.textContent || '').trim();
+      const pct0 = pctOf(okRow);
+      // out-of-range index, wrong exact length, oversized payload: no progress
+      sendChunk(910002, 7, new Uint8Array([1, 2, 3, 4, 5]));
+      sendChunk(910002, 0, new Uint8Array([1, 2, 3]));
+      sendChunk(910002, 0, new Uint8Array(70000));
+      await sleepMs(60);
+      const stillZero = pctOf(rowFor('ok.bin')) === pct0 && pct0 === '0%';
+      const noDownloadYet = !rowFor('ok.bin')?.querySelector('[data-dl]');
+      // exact chunk accepted and finalizes (download button appears)
+      sendChunk(910002, 0, new Uint8Array([104, 101, 108, 108, 111]));
+      await sleepMs(120);
+      const finalRow = rowFor('ok.bin');
+      const finalized = !!finalRow?.querySelector('[data-dl]');
+      // aggregate cap for real: ok.bin (5B) is retained, so a second file of
+      // exactly 512MiB passes the per-file cap but must exceed the 512MiB
+      // aggregate ceiling and be rejected without adding a row.
+      const rowsBeforeAgg = rows().length;
+      const aggSize = 512 * 1024 * 1024;
+      sendMeta({ type: 'file-meta', seq: 910003, name: 'agg.bin', size: aggSize, mime: 'application/octet-stream', totalChunks: Math.ceil(aggSize / 65536) });
+      await sleepMs(80);
+      const aggRejected = !rowFor('agg.bin') && rows().length === rowsBeforeAgg;
+      return { ok: true, before, bigRejected, localIdOk, okRowIdOk: okRowId.startsWith('tx_r_'), stillZero, noDownloadYet, finalized, aggRejected, rowsBeforeAgg, after: rows().length };
+    });
+    evidence.phases.fileHardening = res;
+    if (!res.ok || !res.bigRejected || !res.localIdOk || !res.stillZero || !res.noDownloadYet || !res.finalized || !res.aggRejected) {
+      throw new Error('file-hardening: malformed rejection/local-id/chunk validation failed: ' + JSON.stringify(res));
+    }
+    log('file-hardening', 'PASS oversized+forged meta rejected, local id used, bad chunks ignored, exact chunk finalized, aggregate cap rejected');
+  }
+
+  // Departure regression, two legs:
+  //  (a) deliberate leave: P4 clicks Leave Room, which sends peer-leave on
+  //      open ctrl channels before teardown; survivors must drop P4's tile
+  //      within 8s of the click — strictly inside the 12s ICE grace — so
+  //      this leg can only pass via the peer-leave message, never via grace
+  //      expiry. Elapsed ms from click to shrink is recorded in evidence.
+  //  (b) abrupt transport death: P3's browser is killed with no leave
+  //      message; survivors must still drop P3's tile via the sustained-
+  //      disconnect grace / connectionstate backstop (25s budget).
+  // exactActive is fixed-4 by design and must NOT be called after departure.
+  phase = 'departure';
+  {
+    const gone = parts[3];
+    const leaveClickAt = Date.now();
+    await gone.page.click('#leaveRoomBtn');
+    await gone.page.waitForFunction(() => {
+      const home = document.querySelector('#landingView');
+      return home && !home.classList.contains('hidden');
+    }, null, { timeout: 20000 });
+    const survivors = parts.slice(0, 3);
+    const endA = leaveClickAt + 8000;
+    let okA = false; let lastCounts = null; let shrunkAtMs = null;
+    while (Date.now() < endA && !okA) {
+      const snaps = await Promise.all(survivors.map((p) => snapshot(p, false)));
+      lastCounts = snaps.map((s) => (s && Array.isArray(s.remote) ? s.remote.length : null));
+      okA = lastCounts.every((n) => n === 2);
+      if (okA) shrunkAtMs = Date.now() - leaveClickAt;
+      if (!okA) await sleep(1000);
+    }
+    evidence.phases.departure = { closedParticipant: 'P4', survivorRemoteTileCounts: lastCounts, shrunkTo2WithinGrace: okA, deliberateLeave: true, shrunkWithinMs: shrunkAtMs, budgetMs: 8000 };
+    if (!okA) throw new Error('departure(deliberate peer-leave): survivors did not shrink to 2 remote tiles within 8s of P4 leave click (inside the 12s ICE grace); counts=' + JSON.stringify(lastCounts));
+    log('departure', 'PASS P1-P3 shrank to 2 remote tiles ' + shrunkAtMs + 'ms after P4 deliberate leave click (peer-leave, inside 12s grace)');
+    // Abrupt-death leg: kill P3's browser with no graceful leave.
+    const killed = parts[2];
+    try { await killed.page.close(); } catch {}
+    try { await killed.browser.close(); } catch {}
+    const survivorsB = parts.slice(0, 2);
+    const endB = Date.now() + 25000;
+    let okB = false; let lastCountsB = null;
+    while (Date.now() < endB && !okB) {
+      const snaps = await Promise.all(survivorsB.map((p) => snapshot(p, false)));
+      lastCountsB = snaps.map((s) => (s && Array.isArray(s.remote) ? s.remote.length : null));
+      okB = lastCountsB.every((n) => n === 1);
+      if (!okB) await sleep(1000);
+    }
+    evidence.phases.departure.abrupt = { killedParticipant: 'P3', survivorRemoteTileCounts: lastCountsB, shrunkTo1WithinGrace: okB };
+    if (!okB) throw new Error('departure(abrupt kill): survivors did not shrink to 1 remote tile within 25s after P3 kill; counts=' + JSON.stringify(lastCountsB));
+    log('departure', 'PASS P1-P2 shrank to 1 remote tile after P3 abrupt kill (grace/connectionstate backstop)');
+  }
+
+  // NOTE: stats/tracker stages below still iterate parts[3] (P4) in places;
+  // they tolerate a closed page via catch/null paths — departure already ran.
+
+
+  // Room-leave lifecycle: P2 leaves; its received blob URLs must be revoked,
+  // transfer rows cleared (added via file-hardening ok.bin on P2). P2 is not
+  // used by trackerSwitch later; downstream stats tolerate closed pages.
+  phase = 'leave-cleanup';
+  {
+    const leaver = parts[1];
+    const before = await leaver.page.evaluate(() => {
+      const V = window.__vds || {};
+      return {
+        created: (V.blobUrlsCreated || []).slice(),
+        revokedBefore: (V.blobUrlsRevoked || []).slice(),
+        rows: document.querySelectorAll('#transferList .transfer-item').length,
+      };
+    });
+    if (!before.created.length) throw new Error('leave-cleanup: no app blob URL recorded before leave (file-hardening ok.bin expected)');
+    await leaver.page.click('#leaveRoomBtn');
+    await leaver.page.waitForFunction(() => {
+      const home = document.querySelector('#landingView');
+      return home && !home.classList.contains('hidden');
+    }, null, { timeout: 20000 });
+    const after = await leaver.page.evaluate(() => {
+      const V = window.__vds || {};
+      return {
+        created: (V.blobUrlsCreated || []).slice(),
+        revoked: (V.blobUrlsRevoked || []).slice(),
+        rows: document.querySelectorAll('#transferList .transfer-item').length,
+      };
+    });
+    const revokedSet = new Set(after.revoked);
+    const allRevoked = before.created.every((u) => revokedSet.has(u));
+    evidence.phases.leaveCleanup = { blobUrlsCreated: before.created.length, rowsBefore: before.rows, rowsAfter: after.rows, allRevoked };
+    if (after.rows !== 0 || !allRevoked) {
+      throw new Error('leave-cleanup: rows not cleared or blob URLs not all revoked: ' + JSON.stringify({ rowsAfter: after.rows, created: before.created.length, revoked: after.revoked.length, allRevoked }));
+    }
+    log('leave-cleanup', 'PASS leave revoked all blob URLs and cleared transfer rows');
+  }
+
+  // CSP regression: no third-party font requests; inline-script hash enforced.
+  {
+    const cspOk = await parts[0].page.evaluate(() => {
+      const meta = document.querySelector('meta[http-equiv="Content-Security-Policy"]');
+      return {
+        hasMeta: !!meta,
+        content: meta ? meta.getAttribute('content') || '' : '',
+        fontLinks: document.querySelectorAll('link[href*="fonts.googleapis"], link[href*="fonts.gstatic"]').length,
+      };
+    });
+    const inlineScript = await parts[0].page.evaluate(() => {
+      const scripts = Array.from(document.querySelectorAll('script:not([src])'));
+      return scripts.length ? scripts[scripts.length - 1].textContent : '';
+    });
+    const expectedHash = 'sha256-' + createHash('sha256').update(inlineScript, 'utf8').digest('base64');
+    const hashOk = !!inlineScript && cspOk.content.includes(`'${expectedHash}'`);
+    evidence.phases.csp = { hasMeta: cspOk.hasMeta, fontLinks: cspOk.fontLinks, scriptHashPresent: hashOk, scriptHashExact: hashOk };
+    if (!cspOk.hasMeta || cspOk.fontLinks !== 0 || !hashOk) {
+      throw new Error('csp: missing policy / font links remain / hash missing: ' + JSON.stringify({ fontLinks: cspOk.fontLinks, hashOk }));
+    }
+    log('csp', 'PASS CSP meta present, zero font links, exact inline-script hash matches');
+  }
   phase = 'stats';
   const iceAll = await Promise.all(parts.map((p) => iceCounts(p)));
   const iceTotals = {};
