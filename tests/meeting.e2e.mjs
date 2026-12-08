@@ -69,6 +69,20 @@ async function writeEvidence() {
 // ---------------- local servers ----------------
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
 const TOK = hex(3);
+// Identity regression fixtures: distinct per-participant names/UAs/ICE addresses.
+// Browsers hide candidate addresses in getStats (address === ''), so the harness
+// instrumentation rewrites report addresses to these fixtures only after a real
+// selected/succeeded candidate-pair exists; app parsing/rendering stay untouched.
+const PARTICIPANT_NAMES = [1, 2, 3, 4].map((i) => `VdsName${i}-${TOK}`);
+const PARTICIPANT_UAS = [
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.6478.127 Safari/537.36',
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.6422.61 Safari/537.36',
+  'Mozilla/5.0 (X11; Linux x86_64; rv:127.0) Gecko/20100101 Firefox/127.0',
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36'
+];
+const PARTICIPANT_IPS = ['10.20.30.41:40100', '10.20.30.42:40200', '10.20.30.43:40300', '10.20.30.44:40400'];
+// Mirrors app truncateText(ua, 40): 40 code points + ellipsis when longer.
+const uaPrefix40 = (ua) => Array.from(ua).slice(0, 40).join('') + '…';
 const TARGETS = {
   magenta: { title: `VDS_SCREEN_MAGENTA_${TOK}`, color: '#ff00ff' },
   yellow: { title: `VDS_SCREEN_YELLOW_${TOK}`, color: '#ffff00' }
@@ -166,15 +180,63 @@ function startRelay() {
 }
 
 // ---------------- instrumentation (pass-through; local mode strips public STUN) ----------------
-function vdsInstrument({ local } = {}) {
+function vdsInstrument({ local, selfIp, ipByUfrag } = {}) {
   const V = { pcs: [], captures: [], fileSend: null };
   window.__vds = V;
   try {
     const OrigPC = window.RTCPeerConnection;
+    const ufragOf = (sdp) => {
+      const m = String(sdp || '').match(/a=ice-ufrag:([^\r\n]+)/);
+      return m ? m[1].trim() : null;
+    };
+    // Test-only stats rewrite: only on reports with a real selected/succeeded
+    // pair; clone entries and substitute fixture addresses (local = selfIp,
+    // remote = owner of this PC's remote ufrag). Real ICE/pair stays intact.
+    const rewriteStats = (pc, report) => {
+      try {
+        const ipMap = window.__vdsIpByUfrag || ipByUfrag;
+        if (!selfIp || !ipMap) return report;
+        const rd = pc.remoteDescription;
+        const ruf = rd && ufragOf(rd.sdp);
+        const remoteIp = ruf ? ipMap[ruf] : null;
+        const byId = new Map();
+        report.forEach((r) => byId.set(r.id, r));
+        let realPair = false;
+        report.forEach((r) => {
+          if (r.type !== 'candidate-pair') return;
+          if (r.selected === true || r.nominated === true || r.state === 'succeeded') realPair = true;
+        });
+        if (!realPair) return report;
+        const split = (fixture) => {
+          const i = fixture.lastIndexOf(':');
+          return i > 0 ? [fixture.slice(0, i), Number(fixture.slice(i + 1))] : [fixture, 0];
+        };
+        const rows = [];
+        report.forEach((r) => {
+          let row = r;
+          if (r.type === 'local-candidate' || r.type === 'remote-candidate') {
+            const fixture = r.type === 'local-candidate' ? selfIp : remoteIp;
+            if (fixture) {
+              const [addr, port] = split(fixture);
+              row = { ...r, address: addr, port };
+            }
+          }
+          rows.push(row);
+        });
+        // Preserve RTCStatsReport-like iteration (app uses forEach) + get().
+        const out = [...rows];
+        Object.defineProperty(out, 'get', { value: (id) => byId.get(id) });
+        return out;
+      } catch { return report; }
+    };
     function PCWrapper(cfg, ...rest) {
       let useCfg = cfg;
       if (local && cfg && typeof cfg === 'object') { useCfg = { ...cfg, iceServers: [] }; }
       const pc = new OrigPC(useCfg, ...rest);
+      try {
+        const origGetStats = pc.getStats.bind(pc);
+        pc.getStats = async (...a) => rewriteStats(pc, await origGetStats(...a));
+      } catch {}
       try { V.pcs.push(pc); } catch {}
       return pc;
     }
@@ -245,9 +307,10 @@ async function createParticipant(idx, targetKey) {
   if (!evidence.browserVersion) { try { evidence.browserVersion = browser.version(); } catch {} }
   const context = await browser.newContext({
     permissions: ['camera', 'microphone'], acceptDownloads: true,
-    viewport: { width: 1280, height: 900 }
+    viewport: { width: 1280, height: 900 },
+    userAgent: PARTICIPANT_UAS[idx - 1]
   });
-  await context.addInitScript(vdsInstrument, { local: !LIVE });
+  await context.addInitScript(vdsInstrument, { local: !LIVE, selfIp: PARTICIPANT_IPS[idx - 1] });
   if (!LIVE) {
     // Isolate offsite HTTP(S); WebSocket signaling to offsite is not used in
     // local mode (app is steered to the local relay via signal=nostr + storage).
@@ -638,6 +701,81 @@ async function capturesOf(p) {
   try { return await p.page.evaluate(() => (window.__vds ? window.__vds.captures : [])); }
   catch { return []; }
 }
+// Identity regression: read user-visible labels/monitor/self-line per observer.
+// Raw names/IPs/UAs stay in-process (asserted in Node); evidence gets counts only.
+async function readIdentity(p) {
+  try {
+    return await p.page.evaluate(() => {
+      const localTile = document.querySelector('#tile_local .tile-label');
+      const remoteTiles = Array.from(document.querySelectorAll('#videoGrid .video-tile:not(#tile_local)'));
+      const card = document.querySelector('#receiverMonitorCard');
+      const selfEl = document.querySelector('#selfInfoLine');
+      const rows = Array.from(document.querySelectorAll('#receiverList .rcv-item')).map((el) => ({
+        name: (el.querySelector('.tracker-url') || {}).textContent || '',
+        badge: (el.querySelector('.badge') || {}).textContent || '',
+        title: el.title || ''
+      }));
+      return {
+        ua: navigator.userAgent || '',
+        localLabel: localTile ? localTile.textContent : null,
+        remoteLabels: remoteTiles.map((t) => (t.querySelector('.tile-label') || {}).textContent || ''),
+        remoteTitles: remoteTiles.map((t) => t.title || ''),
+        selfLine: selfEl ? selfEl.textContent : '',
+        selfTitle: selfEl ? (selfEl.title || '') : '',
+        receiverVisible: !!card && !card.classList.contains('hidden'),
+        rows
+      };
+    });
+  } catch { return null; }
+}
+// Map each participant's local ICE usernameFragment (from its own PCs' local
+// descriptions) to its fixture address, then publish the shared map so every
+// page's stats rewrite can attribute remote candidates to the right peer.
+async function collectAndPropagateUfragMap() {
+  const map = {};
+  for (let i = 0; i < 4; i++) {
+    const ufrags = await parts[i].page.evaluate(() => {
+      const out = new Set();
+      for (const pc of ((window.__vds && window.__vds.pcs) || [])) {
+        try {
+          const sd = pc.localDescription && pc.localDescription.sdp;
+          const m = String(sd || '').match(/a=ice-ufrag:([^\r\n]+)/);
+          if (m) out.add(m[1].trim());
+        } catch {}
+      }
+      return [...out];
+    }).catch(() => []);
+    for (const u of ufrags) map[u] = PARTICIPANT_IPS[i];
+  }
+  for (const p of parts) {
+    await p.page.evaluate((m) => { window.__vdsIpByUfrag = m; }, map).catch(() => {});
+  }
+  return Object.keys(map).length;
+}
+function identitySnapshotOk(reads) {
+  if (!Array.isArray(reads) || reads.length !== 4 || reads.some((r) => !r)) return false;
+  for (let i = 0; i < 4; i++) {
+    const r = reads[i];
+    if (r.ua !== PARTICIPANT_UAS[i]) return false;
+    if (r.localLabel !== PARTICIPANT_NAMES[i]) return false;
+    const expectRemote = PARTICIPANT_NAMES.filter((_, j) => j !== i).slice().sort();
+    if (JSON.stringify(r.remoteLabels.slice().sort()) !== JSON.stringify(expectRemote)) return false;
+    if (!r.receiverVisible || r.rows.length !== 3) return false;
+    if (!String(r.selfLine).includes(PARTICIPANT_NAMES[i])) return false;
+    if (!String(r.selfLine).includes('IP: ' + PARTICIPANT_IPS[i])) return false;
+    if (!String(r.selfLine).includes(uaPrefix40(PARTICIPANT_UAS[i]))) return false;
+    if (!String(r.selfTitle).includes(PARTICIPANT_UAS[i])) return false;
+    for (let j = 0; j < 4; j++) {
+      if (j === i) continue;
+      const row = r.rows.find((x) => x.name === PARTICIPANT_NAMES[j]);
+      if (!row) return false;
+      if (!String(row.badge).includes('IP: ' + PARTICIPANT_IPS[j])) return false;
+      if (!String(row.badge).includes(uaPrefix40(PARTICIPANT_UAS[j]))) return false;
+      if (!String(row.title).includes(PARTICIPANT_UAS[j])) return false;
+    }
+  }
+  return true;
+}
 
 // ---------------- main ----------------
 let phase = 'init';
@@ -713,6 +851,57 @@ try {
     capture: 'fake camera/mic device (TEST INPUT)'
   };
   log('stage1', 'PASS 12 directions with dims + advancing frames: ' + snapSummary(frames1.cur));
+  // Identity regression (local+live): names via real UI after ctrl channels are
+  // open; per-peer IP via fixture stats rewrite; UA via per-context userAgent.
+  // Runs before the screen switch clears sender monitor rows. Values only —
+  // evidence records counts/booleans, never raw names/IPs/UAs/ufrags.
+  phase = 'stage1-identity';
+  for (let i = 0; i < 4; i++) {
+    await parts[i].page.fill('#displayNameInput', PARTICIPANT_NAMES[i]);
+    await parts[i].page.click('#displayNameSaveBtn');
+  }
+  log('stage1-identity', 'display names entered via #displayNameInput + #displayNameSaveBtn on all 4');
+  {
+    const end = Date.now() + 30000;
+    let reads = null;
+    let mapCount = 0;
+    while (Date.now() < end) {
+      mapCount = await collectAndPropagateUfragMap().catch(() => 0);
+      reads = await Promise.all(parts.map((p) => readIdentity(p)));
+      if (identitySnapshotOk(reads)) break;
+      reads = null;
+      await sleep(1200);
+    }
+    if (!reads) {
+      const last = await Promise.all(parts.map((p) => readIdentity(p))).catch(() => parts.map(() => null));
+      const diag = last.map((r, i) => ({
+        observer: 'P' + (i + 1),
+        uaMatchesContext: r ? r.ua === PARTICIPANT_UAS[i] : null,
+        localLabelIsOwnName: r ? r.localLabel === PARTICIPANT_NAMES[i] : null,
+        remoteLabelCount: r ? r.remoteLabels.length : null,
+        remoteLabelsAreOtherNames: r ? [0, 1, 2, 3].filter((j) => j !== i).every((j) => r.remoteLabels.includes(PARTICIPANT_NAMES[j])) : null,
+        receiverVisible: r ? r.receiverVisible : null,
+        rowCount: r ? r.rows.length : null,
+        rowsHaveAllPeerIps: r ? [0, 1, 2, 3].filter((j) => j !== i).every((j) => r.rows.some((x) => x.name === PARTICIPANT_NAMES[j] && String(x.badge).includes('IP: ' + PARTICIPANT_IPS[j]))) : null,
+        rowsHaveAllPeerUaPrefixes: r ? [0, 1, 2, 3].filter((j) => j !== i).every((j) => r.rows.some((x) => x.name === PARTICIPANT_NAMES[j] && String(x.badge).includes(uaPrefix40(PARTICIPANT_UAS[j])))) : null,
+        selfHasOwnIp: r ? String(r.selfLine).includes('IP: ' + PARTICIPANT_IPS[i]) : null,
+        selfHasOwnUaPrefix: r ? String(r.selfLine).includes(uaPrefix40(PARTICIPANT_UAS[i])) : null
+      }));
+      evidence.phases.stage1Identity = { ufragMapEntries: mapCount, ok: false, diag };
+      throw new Error('stage1-identity timeout (ufragEntries=' + mapCount + '); diag=' + JSON.stringify(diag));
+    }
+    evidence.phases.stage1Identity = {
+      ufragMapEntries: mapCount,
+      namesVerified: 4,
+      localTilesVerified: 4,
+      remoteLabelsVerified: 12,
+      receiverRowsVerified: 12,
+      selfLinesVerified: 4,
+      uasDistinct: new Set(PARTICIPANT_UAS).size === 4,
+      ipsDistinct: new Set(PARTICIPANT_IPS).size === 4
+    };
+    log('stage1-identity', 'PASS names/IPs/UAs verified on local+remote tiles, receiver rows, self lines (ufragEntries=' + mapCount + ')');
+  }
 
   // Stage 2: P3/P4 switch to native tab screens; P1/P2 keep cameras.
   phase = 'stage2-screens';
