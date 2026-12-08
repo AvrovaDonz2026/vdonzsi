@@ -1178,7 +1178,15 @@ try {
   await p1.page.click('#displayNameSaveBtn');
   for (let i = 1; i < 4; i++) {
     const p = parts[i];
-    await p.page.goto(meetingUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    // P4's first goto has flaked transiently; retry the SAME page in place
+    // up to 3 total attempts. P2/P3 keep the single-attempt path.
+    const attempts = i === 3 ? 3 : 1;
+    let lastErr = null;
+    for (let a = 1; a <= attempts; a++) {
+      try { await p.page.goto(meetingUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }); lastErr = null; break; }
+      catch (e) { lastErr = e; log('entry-retry', p.label + ' goto attempt ' + a + ' failed: ' + sanitize((e && e.message) || e)); }
+    }
+    if (lastErr) throw lastErr;
     log('entry', p.label + ' opened meeting link');
   }
   for (const p of parts) {
