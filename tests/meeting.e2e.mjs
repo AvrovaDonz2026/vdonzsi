@@ -1144,12 +1144,12 @@ try {
       throw new Error('camera-mirror: toggle did not mirror only the local preview: ' + JSON.stringify(mirrored));
     }
     await p1.page.click('#btnMirrorCam');
-    await p3.page.click('#btnMirrorCam');
+    await parts[2].page.click('#btnMirrorCam');
     const restored = await p1.page.evaluate(() => ({
       pressed: document.querySelector('#btnMirrorCam')?.getAttribute('aria-pressed'),
       transform: getComputedStyle(document.querySelector('#tile_local video')).transform
     }));
-    const retained = await p3.page.evaluate(() => document.querySelector('#btnMirrorCam')?.getAttribute('aria-pressed'));
+    const retained = await parts[2].page.evaluate(() => document.querySelector('#btnMirrorCam')?.getAttribute('aria-pressed'));
     if (restored.pressed !== 'false' || restored.transform !== 'none' || retained !== 'true') {
       throw new Error('camera-mirror: toggle did not restore / retain selected state: ' + JSON.stringify({ restored, retained }));
     }
