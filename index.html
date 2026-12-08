@@ -3141,7 +3141,7 @@
           failIncomingFiles(session);
           try { oldFilePc.close(); } catch (_) {}
         }
-        const fpc = new RTCPeerConnection({ iceServers: ICE_SERVERS, iceCandidatePoolSize: 4 });
+        const fpc = new RTCPeerConnection({ iceServers: ICE_SERVERS, iceCandidatePoolSize: 0 });
         session.filePc = fpc;
 
         fpc.addEventListener('icecandidate', (ev) => {
