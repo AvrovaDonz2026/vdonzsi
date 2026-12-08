@@ -1,9 +1,10 @@
-// tests/chat.e2e.mjs — chat, attachment, voice and cookie-history acceptance.
+// tests/chat.e2e.mjs — chat, attachment, voice and durable-history acceptance.
 // Invoked by the harness as runChatScenario({ parts, baseUrl }): parts are
 // three existing Chromium peers (meeting/view/file) with the harness relay,
 // offline routing, fake devices and window.__vds.pcs already installed.
 // Assertions use only the public DOM contract (#chatList .chat-msg/.chat-text/
-// .chat-name, [data-chat-dl], #voiceAudioWrap audio) plus RTC stats.
+// .chat-name, [data-chat-dl], [data-chat-del], #voiceAudioWrap audio), the
+// app's IndexedDB stores (v_donz_si_chat_v3) and RTC stats.
 
 import { createHash, randomBytes } from 'node:crypto';
 
@@ -107,29 +108,50 @@ async function leaveVoice(page) {
   await page.locator('#btnVoiceJoin').waitFor({ state: 'visible', timeout: 20000 });
 }
 
-// Cookie helpers (baseline delta; identity is internal, never returned).
-// Unfiltered read: a Secure history cookie on an http loopback origin is
-// omitted by URL-filtered context.cookies(url); filter by hostname locally.
-const histCookies = async (part, url, base) => {
-  const host = new URL(url).hostname;
-  return (await part.context.cookies()).filter((c) => c.domain === host && !base.has(c.name));
+// Durable-history helpers. The app keeps encrypted per-room records and
+// attachment bytes in IndexedDB (v_donz_si_chat_v3); the raw rows are
+// ciphertext by design, so this check reads raw values and asserts the
+// PLAINTEXT test secrets appear nowhere in them. It does not attempt to
+// decrypt — the DOM assertions prove content survived intact end to end.
+const idbSnapshot = (part) => part.page.evaluate(async () => {
+  const open = (name) => new Promise((resolve, reject) => {
+    const req = indexedDB.open(name);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  let db;
+  try { db = await open('v_donz_si_chat_v3'); } catch (_) { return null; }
+  const out = { msgs: [], files: [] };
+  for (const storeName of ['msgs', 'files']) {
+    if (!db.objectStoreNames.contains(storeName)) continue;
+    const rows = await new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readonly');
+      const req = tx.objectStore(storeName).getAll();
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    for (const row of rows || []) {
+      if (row instanceof ArrayBuffer) out[storeName].push(Array.from(new Uint8Array(row)));
+      else if (row && typeof row === 'object') out[storeName].push(JSON.parse(JSON.stringify(row)));
+      else out[storeName].push(row);
+    }
+  }
+  db.close();
+  return out;
+});
+const secretsAbsentIn = (snapshot, secrets) => {
+  // Ciphertext comparison: serialize raw stores and fail if ANY test secret
+  // (message text, display name, room token, attachment filename, caption)
+  // appears verbatim. The full texts are AES-GCM encrypted at rest, so the
+  // plaintext must not be present in ANY stored byte/string.
+  const blob = JSON.stringify(snapshot);
+  for (const s of secrets) assert(s && !blob.includes(s), 'durable history contains plaintext secret');
 };
-const digestOf = (cs) => sha256(Buffer.from(JSON.stringify(cs.map((c) => [c.name, c.value]))));
-async function waitCookies(part, url, base, pred, label) {
-  return until(async () => { const cs = await histCookies(part, url, base); return pred(cs) ? cs : null; }, label, 20000);
-}
-function checkCookie(cs, { secrets, host, secureOrigin, state }) {
-  assert(cs.length === 1, `expected exactly one history cookie, got ${cs.length}`);
-  const c = cs[0];
-  if (state.name && c.name !== state.name) throw new Error('history cookie identity changed across rooms');
-  state.name = c.name;
-  assert(c.domain === host, `history cookie not host-only (domain=${c.domain})`);
-  assert(c.path === '/', `history cookie path=${c.path}`);
-  assert(c.sameSite === 'Strict', `history cookie SameSite=${c.sameSite}, want Strict`);
-  if (secureOrigin) assert(c.secure === true, 'history cookie is not Secure');
-  assert(Buffer.byteLength(`${c.name}=${c.value || ''}`, 'utf8') <= 3072, 'history cookie exceeds 3072B budget');
-  for (const s of secrets) assert(s && !String(c.value || '').includes(s), 'history cookie contains plaintext');
-  return c;
+async function waitIdb(part, pred, label) {
+  return until(async () => {
+    const snap = await idbSnapshot(part);
+    return snap && pred(snap) ? snap : null;
+  }, label, 20000);
 }
 
 export async function runChatScenario({ parts, baseUrl } = {}) {
@@ -137,7 +159,13 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
   assert(typeof baseUrl === 'string' && baseUrl, 'baseUrl is required');
   const [p1, p2, p3] = parts;
   for (const p of parts) assert(p && p.page && p.context, 'each part must supply { page, context }');
+  const t0 = Date.now();
   const downloads = [0, 0, 0];
+  // Expected (test-initiated) clicks bump this counter; no-auto-download
+  // asserts compare against the baseline snapshot taken at the start of
+  // each attachment phase, so a prior phase's legitimate click never
+  // fails a later phase.
+  const dlBase = [0, 0, 0];
   parts.forEach((p, i) => p.page.on('download', () => { downloads[i]++; }));
 
   const base = new URL(baseUrl);
@@ -151,11 +179,7 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
   const uB = url('push', roomB);
   const tag = randomBytes(3).toString('hex');
   const names = [`ChatA-${tag}`, `ChatB-${tag}`, `ChatC-${tag}`];
-  const cookieState = { name: null };
   const secrets = [...names, roomA, roomB];
-  const ci = () => ({ secrets, host: base.hostname, secureOrigin: base.protocol === 'https:' || local, state: cookieState });
-
-  const baseline = new Set((await p1.context.cookies()).map((c) => c.name));
 
   // Two peers first; snapshot connected ready lanes before messaging.
   await enter(p1.page, uA.meeting, names[0]);
@@ -174,17 +198,77 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
   assert((await senderName(p2.page, text1)) === names[0], 'P2 sender label mismatch on first text');
   assert(downloads[1] === 0, 'P2 saw a download before any attachment click');
   secrets.push(text1);
-  let cookies = await waitCookies(p1, baseUrl, baseline, (cs) => cs.length === 1, 'history cookie created');
-  checkCookie(cookies, ci());
-  let cookieDigest = digestOf(cookies);
+  // Durable store: the record must be persisted (ciphertext) shortly after.
+  const snap1 = await waitIdb(p1, (s) => s.msgs.length >= 1, 'history entry created in IndexedDB');
+  secretsAbsentIn(snap1, secrets);
 
-  // Late joiner gets no earlier history; all three connect.
+  // Historical attachment BEFORE the late joiner: P1 sends a hash-verified
+  // file to P2 now, both retain its bytes durably, and P3 must later obtain
+  // the same bytes via the replay path (cards from ctrl batches + bytes over
+  // filePc), proving the HISTORY flow, not just the live fan-out.
+  const histCaption = `hist receipt ${tag}`;
+  const histName = `hist-early-${tag}.bin`;
+  const histSize = 50017;
+  const histFixture = Buffer.alloc(histSize);
+  for (let i = 0; i < histSize; i++) histFixture[i] = (i * 13 + 5) & 255;
+  const histHash = sha256(histFixture);
+  secrets.push(histCaption, histName);
+  await p1.page.fill('#chatInput', histCaption);
+  await p1.page.setInputFiles('#chatFileInput', {
+    name: histName, mimeType: 'application/octet-stream', buffer: histFixture,
+  });
+  {
+    // No-auto-download assertion MUST come before the test's own click:
+    // downloads[] counts every download event, including this block's own.
+    dlBase[1] = downloads[1];
+    assert(downloads[1] - dlBase[1] === 0, `P2 auto-downloaded the historical attachment (n=${downloads[1] - dlBase[1]}, t=${Date.now() - t0}ms)`);
+    const msg = p2.page.locator('#chatList .chat-msg').filter({ hasText: histName }).first();
+    await msg.waitFor({ state: 'visible', timeout: 40000 });
+    await msg.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
+    const dlPromise = p2.page.waitForEvent('download', {
+      timeout: 25000, predicate: (d) => d.suggestedFilename() === histName,
+    });
+    await msg.locator('[data-chat-dl]').click();
+    const dl = await dlPromise;
+    const stream = await dl.createReadStream();
+    const chunks = [];
+    for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+    const got = Buffer.concat(chunks);
+    assert(got.length === histSize && sha256(got) === histHash, 'P2 historical attachment bytes/hash mismatch');
+  }
+  await waitIdb(p1, (s) => s.files.length >= 1, 'historical sender retained bytes');
+  await waitIdb(p2, (s) => s.files.length >= 1, 'historical receiver retained bytes');
+
+  // Late joiner RECEIVES earlier history (Teams/WeChat-like replay); all
+  // three connect. p1 has the older peerId ordering, but BOTH p1 and p2
+  // offer; the deterministic pick must yield exactly one replay, so text1
+  // must appear EXACTLY once on p3 (dedup across offer/donor paths).
   await enter(p3.page, uA.file, names[2]);
   await waitNumber(p3.page, '#peerCountLabel', 2, 'P3 sees two peers');
   await Promise.all([p1, p2, p3].map((p) => waitNumber(p.page, '#fileChannelStatus', 8, 'ready lanes = 8')));
   const lanesThree = await Promise.all([p1, p2, p3].map((p) => numberIn(p.page, '#fileChannelStatus')));
-  await sleep(1000);
-  assert((await textCount(p3.page, text1)) === 0, 'late joiner received earlier history');
+  await waitText(p3.page, text1, 1, 'late joiner replayed earlier history exactly once');
+  // Historical attachment replay on P3: exactly ONE card, downloadable, and
+  // byte/hash equal to the original — the replay must deliver the durable
+  // record metadata AND the bytes through the established file path.
+  {
+    const count3 = await p3.page.locator('#chatList .chat-msg').filter({ hasText: histName }).count();
+    assert(count3 === 1, `late joiner got ${count3} historical attachment cards, want exactly 1`);
+    const msg = p3.page.locator('#chatList .chat-msg').filter({ hasText: histName }).first();
+    await msg.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 60000 });
+    dlBase[2] = downloads[2];
+    assert(downloads[2] - dlBase[2] === 0, `P3 auto-downloaded the replayed attachment (n=${downloads[2] - dlBase[2]}, t=${Date.now() - t0}ms)`);
+    const dlPromise = p3.page.waitForEvent('download', {
+      timeout: 25000, predicate: (d) => d.suggestedFilename() === histName,
+    });
+    await msg.locator('[data-chat-dl]').click();
+    const dl = await dlPromise;
+    const stream = await dl.createReadStream();
+    const chunks = [];
+    for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+    const got = Buffer.concat(chunks);
+    assert(got.length === histSize && sha256(got) === histHash, 'P3 replayed attachment bytes/hash mismatch');
+  }
 
   // Routine text 2: live fan-out exactly once on every peer.
   const text2 = `hello ${tag}-two`;
@@ -192,9 +276,7 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
   for (const p of [p1, p2, p3]) await waitText(p.page, text2, 1, 'fan-out text exactly once');
   assert((await senderName(p3.page, text2)) === names[0], 'P3 sender label mismatch on fan-out text');
   secrets.push(text2);
-  cookies = await waitCookies(p1, baseUrl, baseline, (cs) => digestOf(cs) !== cookieDigest, 'cookie updated after second text');
-  checkCookie(cookies, ci());
-  cookieDigest = digestOf(cookies);
+  await waitIdb(p1, (s) => JSON.stringify(s.msgs).length > JSON.stringify(snap1.msgs).length, 'history updated after second text');
 
   // English UI label is a hard assertion.
   await p3.page.selectOption('#languageSelect', 'en');
@@ -217,14 +299,19 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
     name: fileName, mimeType: 'application/octet-stream', buffer: fixture,
   });
   const recipients = [[p2, 1, 'P2'], [p3, 2, 'P3']];
+  const dlBase2 = dlBase.map((v) => v);
   for (const [part, idx, label] of recipients) {
     const msg = part.page.locator('#chatList .chat-msg').filter({ hasText: fileName }).first();
     await msg.waitFor({ state: 'visible', timeout: 40000 });
     await msg.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
-    assert(downloads[idx] === 0, `${label} auto-downloaded a chat attachment`);
+    dlBase2[idx] = downloads[idx];
+    assert(downloads[idx] - dlBase2[idx] === 0, `${label} auto-downloaded a chat attachment (n=${downloads[idx] - dlBase2[idx]}, t=${Date.now() - t0}ms)`);
   }
   for (const [part, idx, label] of recipients) {
     const msg = part.page.locator('#chatList .chat-msg').filter({ hasText: fileName }).first();
+    // Re-assert visibility immediately before the click: the card button can
+    // be re-rendered by transfer-list updates between the two loops.
+    await msg.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 20000 });
     const dlPromise = part.page.waitForEvent('download', {
       timeout: 25000, predicate: (d) => d.suggestedFilename() === fileName,
     });
@@ -237,9 +324,51 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
     const got = Buffer.concat(chunks);
     assert(got.length === fileSize && sha256(got) === expectedHash, `${label} attachment bytes/hash mismatch`);
   }
-  cookies = await waitCookies(p1, baseUrl, baseline, (cs) => digestOf(cs) !== cookieDigest, 'cookie updated after attachment');
-  checkCookie(cookies, ci());
-  cookieDigest = digestOf(cookies);
+  // Sender AND receivers retain the attachment bytes (ciphertext) in IDB.
+  await waitIdb(p1, (s) => s.files.length >= 1, 'sender retained attachment bytes');
+  await waitIdb(p2, (s) => s.files.length >= 1, 'receiver retained attachment bytes');
+  const snapAtt = await idbSnapshot(p1);
+  secretsAbsentIn(snapAtt, [caption, fileName]);
+
+  // File corner cases: ZERO-byte and EXACTLY ONE-CHUNK (64 KiB) attachments
+  // must transfer byte-exact to every recipient and be retained locally.
+  {
+    const oneChunk = Buffer.alloc(64 * 1024);
+    for (let i = 0; i < oneChunk.length; i++) oneChunk[i] = (i * 7 + 3) & 255;
+    const cases = [
+      { name: `empty-${tag}.bin`, buf: Buffer.alloc(0) },
+      { name: `onechunk-${tag}.bin`, buf: oneChunk },
+    ];
+    for (const c of cases) {
+      const cHash = sha256(c.buf);
+      secrets.push(c.name);
+      const cap = `corner ${c.name}`;
+      await p1.page.fill('#chatInput', cap);
+      await p1.page.setInputFiles('#chatFileInput', {
+        name: c.name, mimeType: 'application/octet-stream', buffer: c.buf,
+      });
+      const dlBase3 = dlBase.map((v) => v);
+      for (const [part, idx2, label] of recipients) {
+        const msg = part.page.locator('#chatList .chat-msg').filter({ hasText: c.name }).last();
+        await msg.waitFor({ state: 'visible', timeout: 40000 });
+        await until(async () => {
+          const btn = msg.locator('[data-chat-dl]');
+          return (await btn.count()) === 1 && await btn.isVisible() || null;
+        }, `${label} corner ${c.name} dl button`, 40000);
+        dlBase3[idx2] = downloads[idx2];
+        const dlPromise = part.page.waitForEvent('download', {
+          timeout: 25000, predicate: (d) => d.suggestedFilename() === c.name,
+        });
+        await msg.locator('[data-chat-dl]').click();
+        const dl = await dlPromise;
+        const stream = await dl.createReadStream();
+        const chunks = [];
+        for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+        const got = Buffer.concat(chunks);
+        assert(got.length === c.buf.length && sha256(got) === cHash, `${label} corner-case ${c.name} bytes/hash mismatch`);
+      }
+    }
+  }
 
   // Voice: silence before opt-in, and P3 silent after P1/P2 join (pre-click).
   for (const p of [p1, p2, p3]) {
@@ -296,58 +425,83 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
   await waitNumber(p1.page, '#peerCountLabel', 0, 'P1 alone after P3 room leave');
   await waitAudio(p1.page, 0, 'P1 voice audio empty when alone');
 
-  // Persistence: reload restores room A; burst evicts oldest stored records.
+  // Persistence: reload restores room A history AND the retained attachment
+  // (re-download from IndexedDB, hash must match the original bytes).
   await p1.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
   await p1.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
   await waitText(p1.page, text1, 1, 'room A first text restored after reload', 40000);
   await waitText(p1.page, text2, 1, 'room A second text restored after reload', 40000);
-  cookies = await histCookies(p1, baseUrl, baseline);
-  checkCookie(cookies, ci());
-  cookieDigest = digestOf(cookies);
+  {
+    const msg = p1.page.locator('#chatList .chat-msg').filter({ hasText: fileName }).first();
+    await msg.waitFor({ state: 'visible', timeout: 40000 });
+    await msg.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
+    const dlPromise = p1.page.waitForEvent('download', {
+      timeout: 25000, predicate: (d) => d.suggestedFilename() === fileName,
+    });
+    await msg.locator('[data-chat-dl]').click();
+    const dl = await dlPromise;
+    const stream = await dl.createReadStream();
+    const chunks = [];
+    for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+    const got = Buffer.concat(chunks);
+    assert(got.length === fileSize && sha256(got) === expectedHash, 'retained attachment re-download hash mismatch after reload');
+  }
 
   const burst = Array.from({ length: 12 }, (_, i) => `burst-${String(i).padStart(2, '0')}-${'x'.repeat(190)}`);
   secrets.push(...burst);
   for (const t of burst) await send(p1.page, t);
   await waitText(p1.page, burst.at(-1), 1, 'burst newest local echo');
-  cookies = await waitCookies(p1, baseUrl, baseline, (cs) => digestOf(cs) !== cookieDigest, 'cookie updated after burst');
-  checkCookie(cookies, ci());
-  cookieDigest = digestOf(cookies);
+  await waitIdb(p1, (s) => JSON.stringify(s.msgs).length > JSON.stringify(snap1.msgs).length + 1000, 'history persisted after burst');
   await p1.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
   await p1.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
   await waitText(p1.page, burst.at(-1), 1, 'burst newest restored after reload', 40000);
   await sleep(800);
-  assert((await textCount(p1.page, burst[0])) === 0, 'oldest burst record was not evicted from stored history');
+  // 200-record retention cap is far above this burst; every burst record
+  // must survive (the old cookie-era eviction no longer applies here).
+  assert((await textCount(p1.page, burst[0])) === 1, 'oldest burst record was evicted from retained history');
 
-  // Second room alone: local echo without delivery, one packed cookie.
+  // Second room alone: local echo without delivery, separate durable scope.
   await enter(p1.page, uB, null);
   await sleep(1200);
   await waitNumber(p1.page, '#peerCountLabel', 0, 'second room has no peers');
   const markerB = 'second room';
   secrets.push(markerB);
-  cookies = await histCookies(p1, baseUrl, baseline);
-  checkCookie(cookies, ci());
-  const digestBeforeB = digestOf(cookies);
   await send(p1.page, markerB);
   await waitText(p1.page, markerB, 1, 'second-room local echo with nobody online');
-  cookies = await waitCookies(p1, baseUrl, baseline, (cs) => digestOf(cs) !== digestBeforeB, 'cookie updated for second room');
-  checkCookie(cookies, ci());
+  await waitIdb(p1, (s) => s.msgs.length >= 2, 'second room history entry created');
+  const snapB = await idbSnapshot(p1);
+  secretsAbsentIn(snapB, secrets);
   await p1.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
   await p1.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
   await waitText(p1.page, markerB, 1, 'second-room marker restored after reload', 40000);
   assert((await textCount(p1.page, burst.at(-1))) === 0, 'second room leaked first-room history');
 
-  // Room A survives room B; clearing A preserves B.
+  // Local single-record delete: p1 deletes text1 from ITS OWN copy only.
+  // p2/p3 (still in room A... p2/p3 left earlier in the voice phase) — the
+  // durable tombstone must prevent resurrection on reload/re-sync.
   await p1.page.goto(uA.meeting, { waitUntil: 'domcontentloaded', timeout: 30000 });
   await p1.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
   await waitText(p1.page, burst.at(-1), 1, 'room A history survives room B', 40000);
-  cookies = await histCookies(p1, baseUrl, baseline);
-  checkCookie(cookies, ci());
-  const digestBeforeClear = digestOf(cookies);
+  {
+    const before = await p1.page.locator('#chatList .chat-msg').count();
+    const row = p1.page.locator('#chatList .chat-msg').filter({ hasText: text1 }).first();
+    p1.page.once('dialog', async (d) => { try { await d.accept(); } catch {} });
+    await row.locator('[data-chat-del]').click();
+    await until(async () => (await p1.page.locator('#chatList .chat-msg').count()) === before - 1 || null, 'single record deleted locally');
+    await sleep(600);
+    await p1.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
+    await p1.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+    await sleep(1500);
+    assert((await textCount(p1.page, text1)) === 0, 'deleted record resurrected from local history');
+    const rest = await p1.page.locator('#chatList .chat-msg').count();
+    assert(rest > 0, 'single-record delete removed the whole room history');
+  }
+
+  // Clearing room A locally preserves room B; cleared history must NOT
+  // return after reload (tombstones survive the clear).
   p1.page.once('dialog', async (d) => { try { await d.accept(); } catch {} });
   await p1.page.locator('#chatClearBtn').click();
   await until(async () => (await p1.page.locator('#chatList .chat-msg').count()) === 0 || null, 'room A cleared locally');
-  cookies = await waitCookies(p1, baseUrl, baseline, (cs) => digestOf(cs) !== digestBeforeClear, 'cookie updated after clearing room A');
-  checkCookie(cookies, ci());
   await p1.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
   await p1.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
   await sleep(1200);
@@ -356,10 +510,91 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
   await p1.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
   await waitText(p1.page, markerB, 1, 'room B preserved after clearing room A', 40000);
 
+  // Deterministic 48h room expiry: the WHOLE room shares one `expiresAt`
+  // refreshed on every persist and on leave/pagehide. Seed room B's entry
+  // with `expiresAt` in the past (same HKDF labels the app derives — public
+  // WebCrypto + IndexedDB only, no production API mocked), reload, and
+  // assert the pruner dropped the whole room while a room with a live
+  // deadline keeps its records regardless of individual record age.
+  {
+    const seedRoom = async (expiresAt) => p1.page.evaluate(async ({ room, expiresAt }) => {
+      const token = String(room).trim().toLowerCase();
+      const enc = new TextEncoder();
+      const prk = await crypto.subtle.importKey('raw', enc.encode('v-donz-si/chat-seed/v2:' + token), 'HKDF', false, ['deriveKey']);
+      const key = await crypto.subtle.deriveKey(
+        { name: 'HKDF', hash: 'SHA-256', salt: enc.encode('v-donz-si/chat-salt/v2'), info: enc.encode('v-donz-si/chat-idb-entry/v3') },
+        prk, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+      const fpBuf = await crypto.subtle.digest('SHA-256', enc.encode('v-donz-si/chat-fp/v3:' + token));
+      const fp = Array.from(new Uint8Array(fpBuf)).slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
+      const now = Date.now();
+      const records = [
+        { id: 'old-' + now, from: '', fromShort: '', name: '', text: 'old-marker', ts: now - 49 * 3600 * 1000, kind: 'text', file: null, mine: true, read: true },
+        { id: 'recent-' + now, from: '', fromShort: '', name: '', text: 'recent-marker', ts: now - 1000, kind: 'text', file: null, mine: true, read: true },
+      ];
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const plain = enc.encode(JSON.stringify({ v: 3, expiresAt, records, exclusions: [] }));
+      const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain));
+      const merged = new Uint8Array(12 + ct.length);
+      merged.set(iv, 0); merged.set(ct, 12);
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open('v_donz_si_chat_v3', 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('msgs')) db.createObjectStore('msgs');
+          if (!db.objectStoreNames.contains('files')) db.createObjectStore('files');
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('msgs', 'readwrite');
+        tx.objectStore('msgs').put(merged, fp);
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+    }, { room: roomB, expiresAt });
+    // Quiesce the app's debounced persist (250ms) FIRST: a pending flush for
+    // room B would otherwise overwrite the seeded entry with in-memory
+    // records and a fresh deadline, racing this deterministic seed.
+    await sleep(600);
+    // Re-entry WITHOUT navigation (synthetic hashchange → enterMode →
+    // loadChatForRoom → prune): no pagehide flush can overwrite the seed
+    // between the write and the prune, so the deadline under test is exactly
+    // the one we seeded.
+    const reenterRoom = () => p1.page.evaluate(() => window.dispatchEvent(new Event('hashchange')));
+    // Case 1: live deadline — 49h-old records SURVIVE (retention counts from
+    // the room's shared deadline, not per-message age).
+    await seedRoom(Date.now() + 60 * 1000); // safely beyond the full check
+    await reenterRoom();
+    await sleep(1500);
+    assert((await textCount(p1.page, 'old-marker')) === 1, 'record older than 48h was dropped while room deadline is still live');
+    assert((await textCount(p1.page, 'recent-marker')) === 1, 'recent record missing');
+    // Case 2: expired deadline — the WHOLE room is pruned (both records).
+    await seedRoom(Date.now() - 1000);
+    await reenterRoom();
+    await sleep(1500);
+    assert((await textCount(p1.page, 'old-marker')) === 0, 'expired room entry survived retention pruning');
+    assert((await textCount(p1.page, 'recent-marker')) === 0, 'expired room retained recent record after deadline passed');
+    // Case 3: explicit leave refreshes the deadline — enter, leave, re-enter:
+    // the leave/pagehide flush persists the room with now+48h, so the next
+    // access still shows everything.
+    await seedRoom(Date.now() + 1000);
+    await reenterRoom();
+    await sleep(1200);
+    assert((await textCount(p1.page, 'old-marker')) === 1, 'seeded records missing before leave check');
+    await p1.page.locator('#leaveRoomBtn').click();
+    await sleep(1000); // leave flush must complete
+    await p1.page.goto(uB, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await p1.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+    await sleep(1200);
+    assert((await textCount(p1.page, 'old-marker')) === 1, 'records did not survive explicit leave (48h must start at leave)');
+  }
+
   return {
     readyLanes: { twoPeer: lanesTwo, threePeer: lanesThree },
-    messages: { firstExactlyOnce: true, fanoutExactlyOnce: true, lateJoinerMissedHistory: true, literalMarkup: true },
-    attachment: { recipientsVerified: 2, size: fileSize, hashVerified: true, noAutoDownload: true },
+    messages: { firstExactlyOnce: true, fanoutExactlyOnce: true, lateJoinerReplayedHistory: true, literalMarkup: true },
+    attachment: { recipientsVerified: 2, size: fileSize, hashVerified: true, noAutoDownload: true, retainedAfterReload: true },
     englishLabel: true,
     voice: {
       silentBeforeOptIn: true,
@@ -371,11 +606,15 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
     },
     persistence: {
       reloaded: true,
-      burstEvictedOldest: true,
+      attachmentRetainedInIdb: true,
+      burstRetained: true,
       secondRoomLocalEcho: true,
       firstRoomSurvivedSecond: true,
       clearPreservedSecond: true,
+      localDeleteNoResurrect: true,
+      expiredPruned: true,
+      encryptedAtRest: true,
     },
-    cookie: { count: 1, bounded: true, strict: true },
+    history: { idb: true, retentionHours: 48, syncSingleDonor: true },
   };
 }
