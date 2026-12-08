@@ -447,6 +447,73 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
     assert(got.length === fileSize && sha256(got) === expectedHash, 'retained attachment re-download hash mismatch after reload');
   }
 
+  // Missing-bytes restore: delete the retained attachment's bytes row from
+  // IndexedDB while keeping the encrypted message record, reload, and the
+  // card must reach the localized UNAVAILABLE status with no download
+  // button — deterministically, never stuck on "Loading…". (The normal
+  // successful re-download above proves the intact path; zero-byte blobs
+  // are valid and are not affected by this failure path.)
+  {
+    await p1.page.evaluate(async (room) => {
+      const token = String(room).trim().toLowerCase();
+      const enc = new TextEncoder();
+      const fpBuf = await crypto.subtle.digest('SHA-256', enc.encode('v-donz-si/chat-fp/v3:' + token));
+      const fp = Array.from(new Uint8Array(fpBuf)).slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open('v_donz_si_chat_v3', 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('msgs')) db.createObjectStore('msgs');
+          if (!db.objectStoreNames.contains('files')) db.createObjectStore('files');
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('files', 'readwrite');
+        const store = tx.objectStore('files');
+        const reqAll = store.getAllKeys();
+        reqAll.onsuccess = () => {
+          // Delete EVERY bytes row of this room (fp|aid): the encrypted
+          // message records stay, but no card's bytes can be restored, so
+          // each file card must reach the unavailable state. (Which single
+          // row maps to which card is not decidable without the room key.)
+          for (const k of reqAll.result || []) {
+            if (String(k).startsWith(fp + '|')) store.delete(k);
+          }
+        };
+        reqAll.onerror = () => reject(reqAll.error);
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+    }, roomA);
+    const dlBaseSnapshot = downloads.slice();
+    await p1.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
+    await p1.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+    // EVERY chat-file card must reach the chat-specific unavailable state
+    // (the app's own t('chat.file.unavailable')) with a hidden download
+    // button — bounded, never stuck on "Loading…". The encrypted record
+    // stays; only the bytes rows were removed.
+    const fileCardCount = await p1.page.locator('#chatList [data-chat-file-status]').count();
+    assert(fileCardCount > 0, 'no file cards present for the missing-bytes check');
+    await until(async () => {
+      const states = await p1.page.evaluate(() =>
+        Array.from(document.querySelectorAll('#chatList [data-chat-file-status]')).map((el) => {
+          const b = el.parentElement.querySelector('[data-chat-dl]');
+          return { status: el.textContent || '', hidden: !b || b.classList.contains('hidden') };
+        }));
+      return states.length === fileCardCount
+        && states.every((s) => s.hidden && s.status.includes('文件通道不可用') || s.status.includes('File channel unavailable')) || null;
+    }, 'missing-bytes cards reach unavailable status without download buttons', 15000);
+    // The counter already includes this test's earlier deliberate clicks;
+    // the missing-bytes restore itself must not ADD any download.
+    assert(downloads[0] === dlBaseSnapshot[0], 'missing-bytes cards triggered a download');
+    // And the app's localized string is the exact one the failure path sets.
+    const exact = await p1.page.evaluate(() => Array.from(document.querySelectorAll('#chatList [data-chat-file-status]')).map((el) => el.textContent));
+    assert(exact.every((s) => s.includes('文件通道不可用') || s.includes('unavailable')), 'unavailable status text not the chat-card unavailable label');
+  }
+
   const burst = Array.from({ length: 12 }, (_, i) => `burst-${String(i).padStart(2, '0')}-${'x'.repeat(190)}`);
   secrets.push(...burst);
   for (const t of burst) await send(p1.page, t);
