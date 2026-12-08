@@ -225,7 +225,7 @@
       'file.send.done': '文件发送完成 ({n}路): {name}',
       'file.send.aborted': '发送中断：{name}',
       'file.not.ready': '并发文件通道尚未就绪，请等待 P2P 连接完成',
-      // Chat (local-only history: not cookies, not shared with late joiners)
+      // Chat (encrypted on-device cookie history; live-only fan-out)
       'chat.title': '房间聊天',
       'chat.empty': '暂无消息。发送第一条消息吧。',
       'chat.placeholder': '输入消息，Enter 发送',
@@ -233,7 +233,7 @@
       'chat.attach': '添加附件',
       'chat.you': '你',
       'chat.clear': '清空本机记录',
-      'chat.storage.note': '历史仅保存在本浏览器（不使用 Cookie），不会分享给后来加入的人；清除记录只影响本机。',
+      'chat.storage.note': '历史仅加密保存在本机 Cookie（约 3 KiB，只留最近几条），密钥由房间口令派生；附件与文件内容不进 Cookie、只在此次会话中传输，离开后不可再下载。清除仅清本机。',
       'chat.cleared': '本机聊天记录已清空',
       'chat.no.peers': '尚无在线对端，消息将无法送达',
       'chat.file.unavailable': '文件通道不可用，附件无法发送',
@@ -304,6 +304,7 @@
       'nodes.need.one': '至少需要一个有效节点；要回到默认列表请用「恢复默认」。',
       'nodes.err.hash': '第 {n} 行不应包含 # 片段：{line}',
       'nodes.err.scheme': '第 {n} 行只支持 ws:// 或 wss:// 地址：{line}',
+      'nodes.err.wsRemote': '第 {n} 行的 ws:// 仅本机回环地址（127.0.0.1 / localhost）可用，远程节点必须用 wss://：{line}',
       'nodes.err.url': '第 {n} 行不是有效的 URL：{line}',
       'nodes.err.creds': '第 {n} 行不应包含用户名/密码：{line}',
       'nodes.err.host': '第 {n} 行缺少主机名：{line}',
@@ -585,7 +586,7 @@
       'file.send.done': 'File sent ({n} lanes): {name}',
       'file.send.aborted': 'Send interrupted: {name}',
       'file.not.ready': 'File lanes are not ready yet; wait for the P2P connection',
-      // Chat (local-only history: not cookies, not shared with late joiners)
+      // Chat (encrypted on-device cookie history; live-only fan-out)
       'chat.title': 'Room chat',
       'chat.empty': 'No messages yet. Send the first one.',
       'chat.placeholder': 'Type a message, Enter to send',
@@ -593,7 +594,7 @@
       'chat.attach': 'Attach file',
       'chat.you': 'You',
       'chat.clear': 'Clear local history',
-      'chat.storage.note': 'History is stored only in this browser (not cookies) and is not shared with people who join later; clearing affects only this device.',
+      'chat.storage.note': 'History is kept only as an encrypted cookie on this device (~3 KiB, newest few), keyed from the room secret. Attachments are not stored in the cookie — they exist only for this session and cannot be downloaded after you leave. Clearing affects this device only.',
       'chat.cleared': 'Local chat history cleared',
       'chat.no.peers': 'No peers online — messages cannot be delivered',
       'chat.file.unavailable': 'File channel unavailable — attachment cannot be sent',
@@ -664,6 +665,7 @@
       'nodes.need.one': 'At least one valid node is required; use "Restore defaults" to go back.',
       'nodes.err.hash': 'Line {n} must not contain a # fragment: {line}',
       'nodes.err.scheme': 'Line {n} only accepts ws:// or wss:// addresses: {line}',
+      'nodes.err.wsRemote': 'Line {n} uses ws:// away from loopback (127.0.0.1 / localhost); remote nodes must use wss://: {line}',
       'nodes.err.url': 'Line {n} is not a valid URL: {line}',
       'nodes.err.creds': 'Line {n} must not contain username/password: {line}',
       'nodes.err.host': 'Line {n} is missing a hostname: {line}',

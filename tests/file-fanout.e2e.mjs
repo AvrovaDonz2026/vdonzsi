@@ -1,0 +1,416 @@
+// tests/file-fanout.e2e.mjs — one real P1 file fanned out to P2/P3/P4, plus
+// isolated pressure / reject / lane-drop arms against P4.
+// Harness contract: meeting.e2e.mjs owns browsers/relay/instrumentation
+// (window.__vds pcs+traces, dataChannels, fileSend) and calls
+// runFileFanout({ parts, baseUrl, relayUrl, scratchDir }) with four real
+// { page, context, label } parts. Failure arms use the real transport:
+// ctrl messages held/transformed at the RTCDataChannel.send seam,
+// pressure via an explicitly simulated bufferedAmount getter, drop via
+// one real receiver-lane close.
+// App contract (fa1): per-recipient file-accept on ctrl gates payload,
+// file-done-ack completes the sender, file-reject {seq,id} fails that
+// recipient; a forced lane closure must fail sender + affected receiver.
+
+import { createHash, randomBytes } from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sha256 = (b) => createHash('sha256').update(b).digest('hex');
+const HIGH = 1024 * 1024; // app FILE_HIGH_WATERMARK
+const FAILED = /Failed|传输失败/;
+const DONE = /完成|Done/;
+const ok = (c, m) => { if (!c) throw new Error(m); };
+
+async function waitFor(probe, { timeout = 30000, interval = 400, label = 'condition' } = {}) {
+  const end = Date.now() + timeout;
+  for (;;) {
+    try { const v = await probe(); if (v) return v; } catch {}
+    if (Date.now() >= end) break;
+    await sleep(interval);
+  }
+  throw new Error('timed out waiting for ' + label);
+}
+
+function makeBuf(size, seed) {
+  const b = Buffer.alloc(size);
+  for (let i = 0; i < size; i++) b[i] = (i * 31 + seed + ((i >> 12) & 31)) & 255;
+  return b;
+}
+
+// Tag each channel with its owning PC index in window.__vds.pcs, so arms
+// below can scope operations to the P1<->P4 file pair. Added per context
+// before navigation; wraps the harness-instrumented constructor.
+function tagInit() {
+  const Orig = window.RTCPeerConnection;
+  if (!Orig || Orig.__vdsFanoutTag) return;
+  function Tagged(...args) {
+    const pc = new Orig(...args);
+    const idx = (window.__vds && window.__vds.pcs || []).indexOf(pc);
+    const add = pc.addEventListener.bind(pc);
+    pc.addEventListener = (type, fn, opt) => {
+      if (type !== 'datachannel' || typeof fn !== 'function') return add(type, fn, opt);
+      return add(type, (ev) => { try { ev.channel.__ffPc = idx; } catch {} fn(ev); }, opt);
+    };
+    const create = pc.createDataChannel.bind(pc);
+    pc.createDataChannel = (...a) => { const dc = create(...a); dc.__ffPc = idx; return dc; };
+    return pc;
+  }
+  Tagged.prototype = Orig.prototype;
+  Tagged.__vdsFanoutTag = true;
+  window.RTCPeerConnection = Tagged;
+}
+
+async function laneCount(page) {
+  try {
+    return await page.evaluate(() => {
+      const m = String(document.querySelector('#fileChannelStatus')?.textContent || '').match(/\d+/);
+      return m ? Number.parseInt(m[0], 10) : -1;
+    });
+  } catch { return -1; }
+}
+
+async function row(page, name) {
+  try {
+    return await page.evaluate((fname) => {
+      const el = Array.from(document.querySelectorAll('.transfer-item')).find((x) =>
+        x.querySelector('.transfer-name')?.textContent.includes(fname));
+      if (!el) return { found: false, bytes: 0, hasDl: false, speed: '' };
+      const m = (el.querySelector('[data-bytes]')?.textContent || '').match(/^\s*([\d.]+)\s*(B|KB|MB|GB)/);
+      const mult = { B: 1, KB: 1024, MB: 1048576, GB: 1073741824 };
+      return {
+        found: true,
+        bytes: m ? Math.round(parseFloat(m[1]) * mult[m[2]]) : 0,
+        hasDl: !!el.querySelector('[data-dl]'),
+        speed: el.querySelector('[data-speed]')?.textContent || '',
+      };
+    }, name);
+  } catch { return { found: false, bytes: 0, hasDl: false, speed: '' }; }
+}
+
+const packets = (page) => page.evaluate(() => window.__vds?.fileSend?.packets || 0).catch(() => 0);
+const traces = (page) => page.evaluate(() =>
+  (window.__vds?.pcs || []).map((pc, idx) => ({
+    idx,
+    file: !!pc.__vdsTrace?.hasFileChannel,
+    local: pc.__vdsTrace?.localUfragHash || null,
+    remote: pc.__vdsTrace?.remoteUfragHash || null,
+  })).filter((x) => x.file));
+
+async function waitRowReady(part, name) {
+  await part.page.locator('.transfer-item', { hasText: name })
+    .locator('[data-dl]').first()
+    .waitFor({ state: 'attached', timeout: 30000 });
+}
+
+async function downloadOk(part, fx, to, dir) {
+  const page = part.page;
+  const pending = page.waitForEvent('download', {
+    predicate: (dl) => dl.suggestedFilename() === fx.name, timeout: 20000,
+  });
+  await page.locator('.transfer-item', { hasText: fx.name }).locator('[data-dl]').first().click();
+  const dl = await pending;
+  const savePath = path.join(dir, `${to}-${fx.name}`);
+  await dl.saveAs(savePath);
+  const got = await fs.readFile(savePath);
+  ok(got.length === fx.size && sha256(got) === fx.sha256, `${to}: download size/hash mismatch`);
+  return { to, size: fx.size, hashMatch: true };
+}
+
+// One ctrl seam for both arms: held sends keep (channel, data) and are later
+// re-sent through the real channel; reject mode rewrites the real accept
+// payload's type before sending. restore() releases anything still held.
+async function ctrlSeam(page, action) {
+  return page.evaluate((act) => {
+    if (act === 'install') {
+      if (window.__ffCtrl) return true;
+      const orig = RTCDataChannel.prototype.send;
+      const st = { orig, holdAccept: true, holdAck: false, reject: false, heldAccept: null, heldAck: null, rejected: 0 };
+      window.__ffCtrl = st;
+      RTCDataChannel.prototype.send = function (data) {
+        try {
+          if (this.label === 'ctrl' && typeof data === 'string') {
+            const msg = JSON.parse(data);
+            if (st.reject && msg?.type === 'file-accept') {
+              msg.type = 'file-reject'; // seq/id preserved from the real accept
+              st.rejected++;
+              return orig.call(this, JSON.stringify(msg));
+            }
+            const holdType = st.holdAccept && msg?.type === 'file-accept' ? 'heldAccept'
+              : st.holdAck && msg?.type === 'file-done-ack' ? 'heldAck' : null;
+            if (holdType && !st[holdType]) {
+              st[holdType] = { dc: this, data };
+              return undefined;
+            }
+          }
+        } catch {}
+        return orig.call(this, data);
+      };
+      return true;
+    }
+    const st = window.__ffCtrl;
+    if (!st) return null;
+    if (act === 'releaseAccept') {
+      st.holdAccept = false;
+      st.holdAck = true; // arm the ack hold before payload can complete
+      const h = st.heldAccept; st.heldAccept = null;
+      if (h) st.orig.call(h.dc, h.data);
+    } else if (act === 'releaseAck') {
+      st.holdAck = false;
+      const h = st.heldAck; st.heldAck = null;
+      if (h) st.orig.call(h.dc, h.data);
+    } else if (act === 'reject') {
+      st.holdAccept = false;
+      st.reject = true;
+    } else if (act === 'restore') {
+      for (const h of [st.heldAccept, st.heldAck]) if (h) { try { st.orig.call(h.dc, h.data); } catch {} }
+      RTCDataChannel.prototype.send = st.orig;
+      delete window.__ffCtrl;
+    }
+    return { acceptHeld: !!st.heldAccept, ackHeld: !!st.heldAck, rejected: st.rejected };
+  }, action);
+}
+
+// Simulated pressure: instance getter on the sender lanes of one PC reports
+// above the high watermark until released. Not natural congestion.
+async function pressure(page, action, pcIdx) {
+  return page.evaluate((arg) => {
+    const chans = window.__vds?.dataChannels || [];
+    if (arg.act === 'install') {
+      const lanes = chans.filter((dc) => dc.__ffPc === arg.idx && /^file-\d+$/.test(dc.label || '') && dc.readyState === 'open');
+      window.__ffPress = { lanes, reads: 0, released: false };
+      for (const dc of lanes) {
+        Object.defineProperty(dc, 'bufferedAmount', {
+          configurable: true,
+          get() {
+            const s = window.__ffPress;
+            if (!s || s.released) return 0;
+            s.reads++;
+            return arg.high;
+          },
+        });
+      }
+      return lanes.length;
+    }
+    const s = window.__ffPress;
+    if (!s) return 0;
+    s.released = true;
+    for (const dc of s.lanes) { try { delete dc.bufferedAmount; } catch {} }
+    // Native queue sample after release (real getter again): max buffered.
+    return Math.max(0, ...s.lanes.map((dc) => dc.bufferedAmount || 0));
+  }, { act: action, idx: pcIdx, high: 2 * HIGH });
+}
+
+async function findP1P4(p1Page, p4Page) {
+  const [a, b] = await Promise.all([traces(p1Page), traces(p4Page)]);
+  for (const x of a) for (const y of b) {
+    if (x.remote && x.remote === y.local && y.remote === x.local) return { p1: x.idx, p4: y.idx };
+  }
+  return null;
+}
+
+async function pressureDiag(page) {
+  return page.evaluate(() => {
+    const counts = {};
+    for (const dc of window.__vds?.dataChannels || []) {
+      if (!/^file-\d+$/.test(dc.label || '') || dc.readyState !== 'open') continue;
+      const key = String(dc.__ffPc);
+      counts[key] = (counts[key] || 0) + 1;
+    }
+    return Object.entries(counts)
+      .map(([pcIdx, open]) => ({ pcIdx: Number(pcIdx), open }))
+      .sort((x, y) => x.pcIdx - y.pcIdx)
+      .slice(0, 16);
+  }).catch(() => []);
+}
+
+// Gate sender slice reads above 256 KiB so a transfer pauses mid-flight.
+async function sliceGate(page, action) {
+  await page.evaluate((act) => {
+    if (act === 'install') {
+      if (window.__ffSlice) return;
+      const orig = File.prototype.slice;
+      const gate = Promise.withResolvers();
+      window.__ffSlice = { orig, gate, released: false };
+      File.prototype.slice = function (start, end, type) {
+        const blob = orig.call(this, start, end, type);
+        if (!window.__ffSlice.released && start >= 256 * 1024) {
+          const read = blob.arrayBuffer.bind(blob);
+          blob.arrayBuffer = () => gate.promise.then(read);
+        }
+        return blob;
+      };
+    } else {
+      const s = window.__ffSlice;
+      if (!s) return;
+      s.released = true;
+      s.gate.resolve();
+      if (act === 'restore') { File.prototype.slice = s.orig; delete window.__ffSlice; }
+    }
+  }, action);
+}
+
+export async function runFileFanout({ parts, baseUrl, relayUrl, scratchDir } = {}) {
+  ok(Array.isArray(parts) && parts.length === 4, 'runFileFanout: need four parts');
+  ok(baseUrl && scratchDir, 'runFileFanout: need baseUrl and scratchDir');
+  ok(typeof relayUrl === 'string' || relayUrl == null, 'runFileFanout: relayUrl must be a string');
+  for (let i = 0; i < 4; i++) ok(parts[i]?.page && parts[i]?.context, `runFileFanout: parts[${i}] needs page+context`);
+  await fs.mkdir(scratchDir, { recursive: true });
+
+  const [p1, p2, p3, p4] = parts;
+  const tok = randomBytes(3).toString('hex');
+  const room = `fanout-${randomBytes(6).toString('hex')}`;
+  const fx = {
+    receipt: { name: `vdsFan-rec-${tok}.bin`, size: 384 * 1024 + 123, seed: 41 },
+    pressure: { name: `vdsFan-press-${tok}.bin`, size: 768 * 1024 + 4567, seed: 53 },
+    reject: { name: `vdsFan-rej-${tok}.bin`, size: 200 * 1024 + 777, seed: 67 },
+    drop: { name: `vdsFan-drop-${tok}.bin`, size: 1536 * 1024 + 8901, seed: 79 },
+  };
+  for (const f of Object.values(fx)) { f.buf = makeBuf(f.size, f.seed); f.sha256 = sha256(f.buf); }
+  const cases = {};
+
+  for (const p of parts) await p.context.addInitScript(tagInit);
+  // tagInit must run on a fresh document: pages already sit in a room, and
+  // the goto below only swaps the hash, which would leave lanes untagged.
+  await Promise.all(parts.map((p) => p.page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 15000 })));
+  const base = new URL(baseUrl);
+  base.hash = '';
+  base.search = '';
+  if (!base.pathname.endsWith('/')) base.pathname += '/';
+  const url = `${base}#file=${encodeURIComponent(room)}&signal=nostr`;
+  await Promise.all(parts.map((p) => p.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 })));
+  const lanes = await Promise.all(parts.map((p) => waitFor(
+    async () => ((await laneCount(p.page)) === 12 ? 12 : null),
+    { timeout: 60000, interval: 700, label: '12 file lanes' })));
+  cases.lanesPerPeer = lanes;
+
+  const p1p4 = await waitFor(async () => {
+    const [a, b] = await Promise.all([traces(p1.page), traces(p4.page)]);
+    for (const x of a) for (const y of b) {
+      if (x.remote && x.remote === y.local && y.remote === x.local) return { p1: x.idx, p4: y.idx };
+    }
+    return null;
+  }, { timeout: 20000, interval: 500, label: 'P1<->P4 file PC pair' });
+
+  // Receipt: P4 accept held -> no payload moves; ack held -> sender pending.
+  {
+    const f = fx.receipt;
+    const before = await packets(p1.page);
+    await ctrlSeam(p4.page, 'install');
+    try {
+      await p1.page.setInputFiles('#fileInput', { name: f.name, mimeType: 'application/octet-stream', buffer: f.buf });
+      await p4.page.waitForFunction(() => !!window.__ffCtrl?.heldAccept, null, { polling: 200, timeout: 20000 });
+      await sleep(800);
+      ok((await packets(p1.page)) === before, 'receipt: payload moved while accept held');
+      await ctrlSeam(p4.page, 'releaseAccept');
+      await p4.page.waitForFunction(() => !!window.__ffCtrl?.heldAck, null, { polling: 200, timeout: 30000 });
+      await Promise.all([p2, p3, p4].map((p) => waitRowReady(p, f.name)));
+      await sleep(600);
+      const s = await row(p1.page, f.name);
+      ok(s.found && !DONE.test(s.speed) && !FAILED.test(s.speed), 'receipt: sender finished while ack held');
+      await ctrlSeam(p4.page, 'releaseAck');
+      await waitFor(async () => { const r = await row(p1.page, f.name); return DONE.test(r.speed) ? r : null; },
+        { timeout: 20000, interval: 500, label: 'sender done after ack release' });
+    } finally {
+      await ctrlSeam(p4.page, 'restore').catch(() => {});
+    }
+    cases.receipt = { downloads: [
+      await downloadOk(p2, f, 'P2', scratchDir), await downloadOk(p3, f, 'P3', scratchDir), await downloadOk(p4, f, 'P4', scratchDir),
+    ] };
+  }
+
+  // Pressure (simulated): app parks at the fake watermark, packets freeze;
+  // after release the native sender queue is sampled (no WAN claim).
+  {
+    const f = fx.pressure;
+    const freshP1P4 = await waitFor(() => findP1P4(p1.page, p4.page), { timeout: 20000, interval: 500, label: 'P1<->P4 file PC pair (pressure rediscovery)' });
+    const scoped = await pressure(p1.page, 'install', freshP1P4.p1);
+    if (scoped !== 4) {
+      const diag = await pressureDiag(p1.page);
+      throw new Error(`pressure: expected 4 scoped lanes, got ${scoped} pcIdx=${freshP1P4.p1} openByPc=${JSON.stringify(diag)}`);
+    }
+    const before = await packets(p1.page);
+    try {
+      await p1.page.setInputFiles('#fileInput', { name: f.name, mimeType: 'application/octet-stream', buffer: f.buf });
+      await waitFor(async () => {
+        const r = await p1.page.evaluate(() => window.__ffPress?.reads || 0).catch(() => 0);
+        return r >= 4 ? r : null;
+      }, { timeout: 20000, interval: 200, label: 'workers parked on simulated watermark' });
+      const mid = await packets(p1.page);
+      await sleep(600);
+      ok((await packets(p1.page)) === mid, 'pressure: packets moved while simulated drain blocked');
+      cases.pressure = { simulated: true, heldPacketDelta: mid - before };
+    } finally {
+      cases.pressure.nativeMaxAfterRelease = await pressure(p1.page, 'release', freshP1P4.p1).catch(() => null);
+    }
+    await Promise.all([p2, p3, p4].map((p) => waitRowReady(p, f.name)));
+    cases.pressure.downloads = [
+      await downloadOk(p2, f, 'P2', scratchDir), await downloadOk(p3, f, 'P3', scratchDir), await downloadOk(p4, f, 'P4', scratchDir),
+    ];
+  }
+
+  // Reject: P4's real accept becomes file-reject; sender fails, P2/P3 match.
+  {
+    const f = fx.reject;
+    await ctrlSeam(p4.page, 'install');
+    try {
+      await ctrlSeam(p4.page, 'reject');
+      await p1.page.setInputFiles('#fileInput', { name: f.name, mimeType: 'application/octet-stream', buffer: f.buf });
+      await p4.page.waitForFunction(() => (window.__ffCtrl?.rejected || 0) >= 1, null, { polling: 200, timeout: 20000 });
+      await Promise.all([p2, p3].map((p) => waitRowReady(p, f.name)));
+      await waitFor(async () => { const r = await row(p1.page, f.name); return FAILED.test(r.speed) ? r : null; },
+        { timeout: 20000, interval: 500, label: 'sender failed after reject' });
+      const blocked = await row(p4.page, f.name);
+      const rejectedCount = await p4.page.evaluate(() => window.__ffCtrl?.rejected || 0).catch(() => 0);
+      cases.reject = { senderFailed: true, rejectTransformed: rejectedCount === 1, blockedHasDownload: blocked.hasDl, downloads: [
+        await downloadOk(p2, f, 'P2', scratchDir), await downloadOk(p3, f, 'P3', scratchDir),
+      ] };
+      ok(!blocked.hasDl, 'reject: P4 has a download after rejecting');
+    } finally {
+      await ctrlSeam(p4.page, 'restore').catch(() => {});
+    }
+  }
+
+  // Drop: close ONE P4 receiver lane mid-flight; sender must observe the
+  // close while still gated, then P4 fails terminally while P2/P3 match.
+  {
+    const f = fx.drop;
+    await sliceGate(p1.page, 'install');
+    try {
+      await p1.page.setInputFiles('#fileInput', { name: f.name, mimeType: 'application/octet-stream', buffer: f.buf });
+      const partial = await waitFor(async () => {
+        const r = await row(p4.page, f.name);
+        return r.found && r.bytes > 0 && r.bytes < f.size ? r : null;
+      }, { timeout: 30000, interval: 400, label: 'P4 partial row' });
+      cases.drop = { partialBytesBeforeClose: partial.bytes, size: f.size, lanesClosed: 0 };
+      const closed = await p4.page.evaluate((idx) => {
+        const lane = (window.__vds?.dataChannels || []).find((dc) =>
+          dc.__ffPc === idx && /^file-\d+$/.test(dc.label || '') && dc.readyState === 'open');
+        if (!lane) return 0;
+        lane.close();
+        return 1;
+      }, p1p4.p4);
+      ok(closed === 1, 'drop: no open P4 lane to close');
+      cases.drop.lanesClosed = closed;
+      // Sender (still gated) observes its matched lane leaving open.
+      await p1.page.waitForFunction((idx) =>
+        (window.__vds?.dataChannels || []).some((dc) =>
+          dc.__ffPc === idx && /^file-\d+$/.test(dc.label || '') && dc.readyState !== 'open'),
+      p1p4.p1, { polling: 200, timeout: 15000 });
+      cases.drop.senderObservedClose = true;
+    } finally {
+      await sliceGate(p1.page, 'restore').catch(() => {});
+    }
+    await Promise.all([p2, p3].map((p) => waitRowReady(p, f.name)));
+    await waitFor(async () => {
+      const r = await row(p4.page, f.name);
+      return r.found && FAILED.test(r.speed) && !r.hasDl ? r : null;
+    }, { timeout: 25000, interval: 500, label: 'P4 failed terminal row' });
+    await waitFor(async () => { const r = await row(p1.page, f.name); return FAILED.test(r.speed) ? r : null; },
+      { timeout: 25000, interval: 500, label: 'sender failed after lane drop' });
+    cases.drop.senderFailed = true;
+    cases.drop.downloads = [await downloadOk(p2, f, 'P2', scratchDir), await downloadOk(p3, f, 'P3', scratchDir)];
+  }
+
+  return cases;
+}

@@ -9,6 +9,9 @@
 //                  unchanged ICE config / public nodes.
 //
 // Run from tests/:  npm test        (or: node meeting.e2e.mjs)
+// Narrow local scenarios: node meeting.e2e.mjs --chat (3 participants, no capture targets),
+//   node meeting.e2e.mjs --fanout (4 participants, no capture targets, helper joins a new Nostr room).
+// Default local npm test also runs chat + fanout after the meeting/tracker stages (reused pages).
 // Optional env:     VDS_BASE_URL, VDS_EVIDENCE_PATH, VDS_CHROME_PATH (dev convenience only).
 
 import { chromium } from 'playwright';
@@ -21,6 +24,10 @@ import { fileURLToPath } from 'node:url';
 
 const ORIGIN_APP = process.env.VDS_BASE_URL || '';
 const LIVE = !!ORIGIN_APP;
+const ARGV = process.argv.slice(2);
+const ONLY_CHAT = ARGV.includes('--chat');
+const ONLY_FANOUT = ARGV.includes('--fanout');
+if (ONLY_CHAT && ONLY_FANOUT) { console.error('[args] --chat and --fanout are mutually exclusive'); process.exit(2); }
 const EVIDENCE_PATH = process.env.VDS_EVIDENCE_PATH || null; // optional sanitized JSON destination (CI diagnostics upload)
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TESTS_DIR, '..');
@@ -28,7 +35,7 @@ const runEpoch = Date.now();
 // Bounded phase budgets (ms). Local loopback is fast; live discovery gets more room.
 const BUDGET = ORIGIN_APP
   ? { room: 40000, tiles: 35000, frames: 12000, markers: 20000, lanes: 40000, files: 60000 }
-  : { room: 25000, tiles: 40000, frames: 10000, markers: 15000, lanes: 30000, files: 30000 }; // tiles 40s: covers one built-in 15s ICE watchdog + 25s presence cadence before a fresh pair (recovery probe measured ~36s incl. frame check); happy path unaffected
+  : { room: 25000, tiles: 40000, frames: 20000, markers: 15000, lanes: 30000, files: 30000 }; // local frames 20s (low-resource 4-browser decode varies; per-direction need stays 8); tiles 40s: covers one built-in 15s ICE watchdog + 25s presence cadence before a fresh pair (recovery probe measured ~36s incl. frame check); happy path unaffected
 const t0 = Date.now();
 const elapsed = () => Date.now() - t0;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -674,6 +681,47 @@ async function fileFlow(p) {
     });
   } catch { return { sent: 0, received: 0 }; }
 }
+// Per-PC transport security probe. All data channels on one PC share its
+// single RTCSctpTransport, so the public API pc.sctp.transport.state is the
+// channel->transport mapping (Chromium getStats data-channel entries carry
+// no transportId). For every live PC with data-channel stats we require:
+// an SCTP transport exists, its state is 'connected', the getStats transport
+// reports dtlsState 'connected' with a negotiated cipher, and every counted
+// channel is open. A missing/non-connected SCTP or DTLS transport on a PC
+// with data channels, a missing cipher, or a non-open channel fails.
+// Counts only -- no SDP, fingerprints, certs, or peer IDs.
+async function dtlsProbe(p) {
+  try {
+    return await p.page.evaluate(async () => {
+      const list = (window.__vds && window.__vds.pcs) || [];
+      let pcs = 0, dtlsConnected = 0, dtlsOther = 0, channels = 0, channelsConnected = 0, channelsNotOpen = 0, insecurePcs = 0;
+      for (const pc of list) {
+        if (!pc || pc.connectionState === 'closed') continue;
+        let rep;
+        try { rep = await pc.getStats(); } catch { continue; }
+        let pcChannels = 0;
+        rep.forEach((r) => { if (r.type === 'data-channel') pcChannels++; });
+        if (!pcChannels) continue; // media-only PC: no SCTP surface to secure
+        pcs++;
+        let dtlsOk = false;
+        rep.forEach((r) => {
+          if (r.type === 'transport' && r.dtlsState === 'connected' && r.dtlsCipher) dtlsOk = true;
+        });
+        let sctpOk = false;
+        try { sctpOk = !!pc.sctp && !!pc.sctp.transport && pc.sctp.transport.state === 'connected'; } catch (_) {}
+        if (dtlsOk) dtlsConnected++; else dtlsOther++;
+        if (!dtlsOk || !sctpOk) insecurePcs++; // missing/non-connected SCTP or DTLS on an active data PC
+        rep.forEach((r) => {
+          if (r.type === 'data-channel') {
+            channels++;
+            if (String(r.state || '') === 'open') channelsConnected++; else channelsNotOpen++;
+          }
+        });
+      }
+      return { pcs, dtlsConnected, dtlsOther, channels, channelsConnected, channelsNotOpen, insecurePcs };
+    });
+  } catch { return { pcs: 0, dtlsConnected: 0, dtlsOther: 0, channels: 0, channelsConnected: 0, channelsNotOpen: 0, insecurePcs: 0 }; }
+}
 // Pace only the fixture File's reads: gate slice(start>0) reads until both
 // senders' first packets are accepted natively. Real setInputFiles + real
 // sockets; send semantics (bufferedAmount etc.) untouched.
@@ -1005,6 +1053,7 @@ function identitySnapshotOk(reads) {
 
 // ---------------- main ----------------
 let phase = 'init';
+let doneLabel = 'PASS 4-way mixed media + concurrent files';
 let success = false;
 let staticServer = null, wssHandle = null, scratchDir = null;
 
@@ -1024,13 +1073,43 @@ try {
   const baseUrl = LIVE ? ORIGIN_APP : `${fixtureBase}/`;
 
   phase = 'launch';
-  log('launch', `starting 4 separate Chrome processes (${LIVE ? 'live app' : 'local workspace'}; fake camera TEST INPUT; native tab capture for screens)`);
-  await createParticipant(1, null);
-  await createParticipant(2, null);
-  await createParticipant(3, 'magenta');
-  await createParticipant(4, 'yellow');
+  if (ONLY_FANOUT && LIVE) throw new Error('--fanout is local-only; unset VDS_BASE_URL');
+  if (ONLY_CHAT) {
+    log('launch', 'starting 3 separate Chrome processes (chat only; no capture targets)');
+    await createParticipant(1, null);
+    await createParticipant(2, null);
+    await createParticipant(3, null);
+  } else if (ONLY_FANOUT) {
+    log('launch', 'starting 4 separate Chrome processes (fanout only; no capture targets, no camera/screen stages)');
+    await createParticipant(1, null);
+    await createParticipant(2, null);
+    await createParticipant(3, null);
+    await createParticipant(4, null);
+  } else {
+    log('launch', `starting 4 separate Chrome processes (${LIVE ? 'live app' : 'local workspace'}; fake camera TEST INPUT; native tab capture for screens)`);
+    await createParticipant(1, null);
+    await createParticipant(2, null);
+    await createParticipant(3, 'magenta');
+    await createParticipant(4, 'yellow');
+  }
   log('launch', 'browserVersion=' + (evidence.browserVersion || '?'));
 
+  if (ONLY_CHAT || ONLY_FANOUT) {
+    evidence.participants = parts.length;
+    if (ONLY_CHAT) {
+      phase = 'chat';
+      doneLabel = 'PASS chat scenario';
+      const { runChatScenario } = await import('./chat.e2e.mjs');
+      evidence.phases.chat = (await runChatScenario({ parts, baseUrl })) || { ok: true };
+      log('chat', 'PASS chat scenario');
+    } else {
+      phase = 'file-fanout';
+      doneLabel = 'PASS file fanout scenario';
+      const { runFileFanout } = await import('./file-fanout.e2e.mjs');
+      evidence.phases.fileFanout = (await runFileFanout({ parts, baseUrl, relayUrl, scratchDir })) || { ok: true };
+      log('file-fanout', 'PASS file fanout scenario');
+    }
+  } else {
   phase = 'entry';
   const p1 = parts[0];
   await p1.page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
@@ -1050,10 +1129,11 @@ try {
       }));
       const parse = (u) => { try { return new URLSearchParams(new URL(u).hash.replace(/^#/, '')); } catch { return null; } };
       const po = parse(links.obs), pv = parse(links.view), pm = parse(links.meeting);
+      const expectedSignal = method === 'tracker' ? null : method;
       const ok = !!(po && pv && pm &&
-        po.get('view') === fixedToken && po.get('clean') === '1' && po.get('signal') === method &&
-        pv.get('view') === fixedToken && pv.get('signal') === method &&
-        pm.get('push') === fixedToken && pm.get('signal') === method);
+        po.get('view') === fixedToken && po.get('clean') === '1' && po.get('signal') === expectedSignal &&
+        pv.get('view') === fixedToken && pv.get('signal') === expectedSignal &&
+        pm.get('push') === fixedToken && pm.get('signal') === expectedSignal);
       return { ok, obsSignal: po?.get('signal'), viewSignal: pv?.get('signal'), meetingSignal: pm?.get('signal') };
     };
     const first = LIVE ? 'tracker' : 'mqtt';
@@ -1489,6 +1569,16 @@ try {
   const flow = await Promise.all(parts.map((p) => fileFlow(p)));
   evidence.phases.stage3.fileFlowThisRun = flow;
   if (!flow.every((f) => f.sent + f.received > 0)) throw new Error('stage3 a participant saw no file-lane traffic this run');
+  // Transport-security gate: with 4 participants each page holds 3 media
+  // PCs (ctrl + A/V) + 3 file PCs (4 lanes each) = 6 PCs / 15 data-channels.
+  // Every one must report DTLS 'connected' before its bytes are trusted;
+  // a single non-connected transport fails the run.
+  const dtls = await Promise.all(parts.map((p) => dtlsProbe(p)));
+  evidence.phases.stage3.dtls = dtls;
+  const dtlsOk = dtls.every((d) => d.pcs >= 6 && d.dtlsOther === 0 && d.dtlsConnected >= d.pcs && d.insecurePcs === 0
+    && d.channels >= 15 && d.channelsConnected === d.channels && d.channelsNotOpen === 0);
+  log('stage3-dtls', 'per-participant DTLS: ' + JSON.stringify(dtls) + ' ok=' + dtlsOk);
+  if (!dtlsOk) throw new Error('stage3-dtls: a live PC lacks a connected ciphered DTLS transport or a data-channel is not open over it: ' + JSON.stringify(dtls));
 
 
   // Malformed file-meta/chunk regression (receiver-side hardening): synthetic
@@ -1930,10 +2020,22 @@ try {
       log('trackerClosedLane PASS', JSON.stringify(closedEvidence));
     }
   }
+  if (!LIVE) {
+    phase = 'chat';
+    const { runChatScenario } = await import('./chat.e2e.mjs');
+    evidence.phases.chat = (await runChatScenario({ parts: parts.slice(0, 3), baseUrl })) || { ok: true };
+    log('chat', 'PASS chat scenario (default local, reused pages)');
+    phase = 'file-fanout';
+    const { runFileFanout } = await import('./file-fanout.e2e.mjs');
+    evidence.phases.fileFanout = (await runFileFanout({ parts, baseUrl, relayUrl, scratchDir })) || { ok: true };
+    doneLabel = 'PASS 4-way mixed media + concurrent files + chat + file fanout';
+    log('file-fanout', 'PASS file fanout scenario (default local, reused pages)');
+  }
+  } // end full meeting flow (else branch)
 
   success = true;
   evidence.verdict = 'PASS';
-  log('done', 'PASS 4-way mixed media + concurrent files (' + evidence.mode + ')');
+  log('done', doneLabel + ' (' + evidence.mode + ')');
 } catch (e) {
   evidence.verdict = 'FAIL';
   const sideByPhase = {

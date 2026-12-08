@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#EDEAE0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-O7VTbN05JwGAa9JvfO0Tvw6icKQC+9qjASFiNlQPMq4='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; worker-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-eRKfGtuNpYzqvyplG2KHHTwkNVVu0Gdubgse94tckxY='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; worker-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'">
   <title>v.donz.si — 纯静态超高清 WebRTC 多人视频与并发文件传输</title>
   <script src="i18n.js"></script>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23110F0C'/%3E%3Cg fill='none' stroke='%239C3A24' stroke-width='2'%3E%3Ccircle cx='32' cy='32' r='21' opacity='.35'/%3E%3Ccircle cx='32' cy='32' r='13' opacity='.65'/%3E%3Ccircle cx='32' cy='32' r='5' opacity='.9'/%3E%3C/g%3E%3Ccircle cx='32' cy='32' r='2.5' fill='%23D2764F'/%3E%3C/svg%3E">
@@ -1488,7 +1488,7 @@
           </div>
           <div class="chat-meta" id="chatStatus" role="status" aria-live="polite"></div>
         </form>
-        <div class="chat-note" data-i18n="chat.storage.note">聊天仅保存在本浏览器此房间的 localStorage（200 条上限），不使用 Cookie、不上传服务器；新加入成员不会自动收到历史。清除仅清除本机。</div>
+        <div class="chat-note" data-i18n="chat.storage.note">历史以加密形式保存在本浏览器 Cookie（约 3 KiB 上限，仅最近数条），密钥由房间口令派生，不含明文；Cookie 会随同源请求发往静态主机。清除仅清本机。</div>
 
         <div class="voice-row">
           <button class="btn btn-sm btn-primary" id="btnVoiceJoin" data-i18n="voice.join">加入语音</button>
@@ -1619,6 +1619,9 @@
       const FILE_RECEIVE_MAX_COUNT = 64; // Max simultaneous/retained incoming receive records per room.
       const FILE_RECEIVE_MAX_TOTAL = 512 * 1024 * 1024; // Aggregate per-room ceiling across all retained receive records (sum of item.size); metadata that would exceed it is rejected before allocation.
       const FILE_NAME_MAX_CODEPOINTS = 255; // Basename cap for incoming file names.
+      const FILE_ACCEPT_SUP = 'fa1'; // filePc negotiation bit: this build can file-accept/-reject/-done-ack on ctrl.
+      const FILE_ACCEPT_TIMEOUT_MS = 5000; // Bounded wait for a capable receiver to accept file-meta before any binary is sent.
+      const FILE_DONE_TIMEOUT_MS = 30000; // Bounded wait, from file-done dispatch, for a capable receiver to confirm assembly. Early acks are captured, so fast receivers never wait on slower workers.
       const STORAGE_KEY_TRACKERS = 'v_donz_si_trackers_v2';
       const STORAGE_KEY_MQTT = 'v_donz_si_mqtt_v1';
       const STORAGE_KEY_NOSTR = 'v_donz_si_nostr_v1';
@@ -1633,6 +1636,8 @@
       const CHAT_NAME_MAX_CODEPOINTS = 24;
       const CHAT_CAPABILITY = 'chat-v1';
       const VOICE_CAPABILITY = 'voice-v1';
+      const CHAT_COOKIE_MAX_BYTES = 3072; // Strict cookie budget (name + value): history ciphertext is trimmed oldest-first to fit.
+      const CHAT_COOKIE_MAX_AGE_S = 90 * 24 * 60 * 60; // 90 days, then the browser drops the cookie.
       const DISPLAY_NAME_MAX_LENGTH = 24;
       const DISPLAY_NAME_SYNC_RETRY_MS = 1500;
       const DISPLAY_NAME_SYNC_MAX_ATTEMPTS = 8;
@@ -1713,7 +1718,10 @@
         voiceStream: null,
         voiceJoined: false,
         voiceMuted: false,
-        voiceJoining: false
+        voiceJoining: false,
+        chatRoomCookie: null,
+        chatCookieWriteGen: 0,
+        chatCookieFlushTimer: null
       };
 
       // ============================================================
@@ -1811,6 +1819,22 @@
         fileDropZone: $('fileDropZone'),
         fileInput: $('fileInput'),
         transferList: $('transferList'),
+        chatCard: $('chatCard'),
+        chatList: $('chatList'),
+        chatEmpty: $('chatEmpty'),
+        chatComposer: $('chatComposer'),
+        chatInput: $('chatInput'),
+        chatSendBtn: $('chatSendBtn'),
+        chatAttachBtn: $('chatAttachBtn'),
+        chatFileInput: $('chatFileInput'),
+        chatClearBtn: $('chatClearBtn'),
+        chatStatus: $('chatStatus'),
+        chatPeerStatus: $('chatPeerStatus'),
+        btnVoiceJoin: $('btnVoiceJoin'),
+        btnVoiceMute: $('btnVoiceMute'),
+        btnVoiceLeave: $('btnVoiceLeave'),
+        voiceStatus: $('voiceStatus'),
+        voiceAudioWrap: $('voiceAudioWrap'),
         trackerSummary: $('trackerSummary'),
         trackerStatusList: $('trackerStatusList'),
         signalSelect: $('signalSelect'),
@@ -1884,12 +1908,33 @@
         return bin;
       }
 
+      // Stored signaling endpoints are re-validated at load time, not only
+      // when saved through the panel: a tampered or legacy localStorage entry
+      // must never downgrade signaling to plaintext. Only wss:// survives,
+      // plus ws:// to loopback for local testing; anything else is dropped
+      // (and the built-in defaults take over when nothing valid remains).
+      function isUsableStoredEndpoint(u) {
+        if (typeof u !== 'string' || !u) return false;
+        try {
+          const parsed = new URL(u);
+          if (parsed.protocol === 'wss:') return !!parsed.hostname;
+          if (parsed.protocol === 'ws:') {
+            return parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
+          }
+        } catch (_) {}
+        return false;
+      }
+
+      function usableStoredEndpoints(list) {
+        return Array.isArray(list) ? list.filter(isUsableStoredEndpoint) : [];
+      }
+
       function loadTrackers() {
         try {
           const raw = localStorage.getItem(STORAGE_KEY_TRACKERS);
           if (raw) {
-            const parsed = JSON.parse(raw);
-            if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+            const parsed = usableStoredEndpoints(JSON.parse(raw));
+            if (parsed.length > 0) return parsed;
           }
         } catch (_) {}
         return [...DEFAULT_TRACKERS];
@@ -1976,6 +2021,9 @@
         renderSignalList('mqtt');
         renderSignalList('nostr');
         renderTransfers();
+        renderChatMessages();
+        updateChatStatus();
+        updateVoiceUI();
         renderCaptureReadout();
         renderModeTexts(state.mode);
         refreshAllTileLabels();
@@ -2420,8 +2468,21 @@
       // ============================================================
       // 6. WebRTC Peer Connection & Strict P2P Failure Watchdog
       // ============================================================
+      // Shared WebRTC options for EVERY peer connection (media PCs and
+      // per-peer file PCs alike). Encryption itself does not come from these
+      // options: WebRTC media is DTLS-SRTP and data channels are DTLS-SCTP,
+      // with no plaintext mode. These settings only pin the bundled/muxed
+      // transport profile. There is no TURN server in ICE_SERVERS (STUN
+      // only), so no relay path is configured. Peer authentication still
+      // depends on how the SDP fingerprint was delivered (ARCHITECTURE.md §8).
+      const PC_SECURITY_OPTIONS = {
+        bundlePolicy: 'max-bundle',
+        rtcpMuxPolicy: 'require'
+      };
+
       function createPeerConnection(remotePeerId = null) {
         const pc = new RTCPeerConnection({
+          ...PC_SECURITY_OPTIONS,
           iceServers: ICE_SERVERS,
           iceCandidatePoolSize: 4
         });
@@ -2614,12 +2675,21 @@
           trickle: false, // negotiated early-SDP pair (this exchange only)
           filePc: null,
           fileIceQueue: null, // lazy: early file-pc-ice candidates awaiting a remote description on filePc
+          voicePc: null,
+          voiceAttemptId: null,
+          voiceAudioEl: null,
+          remoteVoiceStream: null,
+          chatCapable: false,
+          voiceCapable: false,
+          remoteVoiceState: 'off',
           renegotiationChain: Promise.resolve(), // serialized legacy renegotiation ops
           renegotiationPending: false, // track change not yet conveyed by an offer/answer
           renegotiationQueued: false, // a drain op is already queued on the chain
           renegotiationRev: 0, // bumped on every mark; detects marks during an op
           fileChannels: new Map(), // laneIdx (0..3) -> RTCDataChannel
           incomingFiles: new Map(), // fileSeq -> TransferObj
+          fileAckCapable: false, // negotiated on this session's filePc via sup:'fa1'; reset on every filePc re-init
+          fileReceipts: new Map(), // fileSeq -> one receipt per in-flight capable send (stage + resolvers); settled on teardown
           connected: false,
           watchdog: null,
           disconnectTimer: null, // Sustained-ICE-disconnected grace timer; armed on 'disconnected', cancelled on recovery/cleanup
@@ -2684,6 +2754,8 @@
             broadcastDeviceInfo();
             scheduleDisplayNameSync(session);
             scheduleDeviceInfoSync(session);
+            sendChatHello(session);
+            sendVoiceState(session);
           } else if (st === 'failed') {
             clearTimeout(session.watchdog);
             clearTimeout(session.disconnectTimer);
@@ -2820,6 +2892,50 @@
         cleanupPeer(session.remotePeerId, session);
       }
 
+      // One receipt per capable in-flight send, keyed by seq on the sender
+      // session. The record itself persists across stages (accepted /
+      // confirmed are sticky); only the single active waiter is stage-scoped.
+      // Installing a waiter clears any previous one, and every resolution
+      // path (reply, timeout, cancel) goes through resolveFileWaiter, so a
+      // stale promise can never be awaited in a later stage.
+      function resolveFileWaiter(entry, ok) {
+        if (!entry || !entry.waiter) return;
+        const waiter = entry.waiter;
+        entry.waiter = null;
+        if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
+        waiter.resolve(!!ok);
+      }
+
+      function installFileWaiter(session, entry, ms) {
+        resolveFileWaiter(entry, false);
+        let resolve;
+        const promise = new Promise((res) => { resolve = res; });
+        entry.waiter = { promise, resolve };
+        if (entry.timer) clearTimeout(entry.timer);
+        entry.timer = setTimeout(() => {
+          entry.timer = null;
+          deleteFileReceipt(session, entry.seq, entry);
+          resolveFileWaiter(entry, false);
+        }, ms);
+        return promise;
+      }
+
+      function deleteFileReceipt(session, seq, entry) {
+        if (session && session.fileReceipts && session.fileReceipts.get(seq) === entry) session.fileReceipts.delete(seq);
+      }
+
+      function cancelFileReceipt(session, entry) {
+        if (!entry || entry.canceled) return;
+        entry.canceled = true;
+        resolveFileWaiter(entry, false);
+      }
+
+      function settleAllFileReceipts(session) {
+        if (!session || !session.fileReceipts) return;
+        session.fileReceipts.forEach((entry) => cancelFileReceipt(session, entry));
+        session.fileReceipts.clear();
+      }
+
       function cleanupPeer(remotePeerId, expectedSession) {
         const session = state.peers.get(remotePeerId);
         if (!session || (expectedSession && session !== expectedSession)) return;
@@ -2829,6 +2945,7 @@
         clearTimeout(session.disconnectTimer);
         clearTimeout(session.displayNameSyncTimer);
         clearTimeout(session.deviceInfoSyncTimer);
+        teardownVoicePeer(session);
         // Trickle ownership dies with the bound session: stop scheduled
         // flushes and queued applies so nothing lingers or replays.
         if (session.pc && session.pc._trickle) teardownTrickle(session.pc);
@@ -2836,6 +2953,7 @@
         session.fileChannels.forEach((dc) => { try { dc.close(); } catch (_) {} });
         session.fileChannels.clear();
         try { session.filePc && session.filePc.close(); } catch (_) {}
+        settleAllFileReceipts(session);
         failIncomingFiles(session); // Unfinished receives die with the session; finalized rows keep their blob/download.
         try { session.pc && session.pc.close(); } catch (_) {}
         removeVideoTile('peer_' + remotePeerId);
@@ -3032,6 +3150,12 @@
           if (state.peerId > session.remotePeerId && !session.filePc) {
             initFilePeerConnection(session, true);
           }
+          // Capability + voice-state sync for this (possibly new) pair.
+          // No message backlog is ever pushed — live fan-out only.
+          sendChatHello(session);
+          sendVoiceState(session);
+          updateChatStatus();
+          updateVoiceUI();
         };
         dc.onopen = handleCtrlOpen;
         // Race: a rebound channel (or one whose 'open' edge fired before
@@ -3042,6 +3166,7 @@
         if (dc.readyState === 'open') handleCtrlOpen();
         dc.onclose = () => {
           if (!isCurrentPeerSession(session)) return;
+          settleAllFileReceipts(session);
           failIncomingFiles(session);
           updateFileChannelBadge();
         };
@@ -3062,8 +3187,11 @@
           } else if (msg.type === 'renegotiate-answer') {
             enqueueLegacyRenegotiationOp(session, () => handleLegacyRenegotiateAnswer(session, msg.sdp));
           } else if (msg.type === 'file-pc-offer') {
-            await handleFilePcOffer(session, msg.sdp);
+            await handleFilePcOffer(session, msg.sdp, msg.sup);
           } else if (msg.type === 'file-pc-answer') {
+            // Record the negotiated capability before the answer is applied,
+            // so a file send can never race ahead of the flag on this session.
+            if (msg.sup === FILE_ACCEPT_SUP) session.fileAckCapable = true;
             try {
               await applyFilePcRemoteDescription(session, { type: 'answer', sdp: msg.sdp });
             } catch (err) {
@@ -3089,6 +3217,31 @@
             handleDeviceInfoAck(session);
           } else if (msg.type === 'device-info') {
             handleDeviceInfoReceived(session, msg);
+          } else if (msg.type === 'chat-hello') {
+            session.chatCapable = true;
+            session.voiceCapable = msg.voice === true;
+            if (session.voiceCapable) session.remoteVoiceState = msg.voiceState === 'live' || msg.voiceState === 'muted' ? msg.voiceState : 'off';
+            updateChatStatus();
+            updateVoiceUI();
+            // If we are already in voice, offer initiation for this pair now.
+            maybeInitVoice(session);
+          } else if (msg.type === 'chat-message') {
+            handleChatMessage(session, msg);
+          } else if (msg.type === 'voice-state') {
+            session.voiceCapable = true;
+            session.remoteVoiceState = msg.state === 'live' || msg.state === 'muted' ? msg.state : 'off';
+            updateVoiceUI();
+            maybeInitVoice(session);
+          } else if (msg.type === 'voice-offer') {
+            handleVoiceOffer(session, msg);
+          } else if (msg.type === 'voice-answer') {
+            handleVoiceAnswer(session, msg);
+          } else if (msg.type === 'voice-ice') {
+            // voice uses full pre-gathered SDP; stray voice-ice is ignored
+          } else if (msg.type === 'voice-stop') {
+            teardownVoicePeer(session);
+            session.remoteVoiceState = 'off';
+            updateVoiceUI();
           } else if (msg.type === 'file-meta') {
             // Harden peer-supplied metadata before ANY allocation: the sender
             // is authenticated only as "some room peer", so seq/size/counts/
@@ -3109,26 +3262,79 @@
               totalChunks !== Math.ceil(size / FILE_CHUNK_SIZE) ||
               !name || session.incomingFiles.has(seq) || recvCount >= FILE_RECEIVE_MAX_COUNT ||
               recvTotalBytes + size > FILE_RECEIVE_MAX_TOTAL) {
+              // A capable sender is waiting on this seq: say no explicitly
+              // instead of going silent, so it never mistakes rejection for
+              // a slow receiver that accepted. Echo seq only when it is a
+              // usable key; anything else leaves the sender to its timeout.
+              if (session.fileAckCapable && Number.isInteger(seq) && seq >= 1 && seq <= 0xffffffff &&
+                session.dcCtrl && session.dcCtrl.readyState === 'open') {
+                try { session.dcCtrl.send(JSON.stringify({ type: 'file-reject', seq })); } catch (_) {}
+              }
               return;
             }
-            const tObj = {
-              id: 'r_' + randomString(10),
-              seq,
-              name,
-              size,
-              mime,
-              totalChunks,
-              receivedChunks: 0,
-              dir: 'recv',
-              received: 0,
-              chunks: new Array(totalChunks),
-              startedAt: performance.now(),
-              done: false,
-              blobUrl: null
-            };
-            session.incomingFiles.set(seq, tObj);
-            state.transfers.set(tObj.id, tObj);
-            renderTransfers();
+            if (msg.chat === true) {
+              // Chat attachments reuse this same seq-keyed transfer: the
+              // caption is optional text, the file itself is required. Any
+              // chat-level rejection is explicit when the sender is waiting
+              // on this seq, never a silent drop that stalls it to timeout.
+              const rejectChat = () => {
+                if (session.fileAckCapable && session.dcCtrl && session.dcCtrl.readyState === 'open') {
+                  try { session.dcCtrl.send(JSON.stringify({ type: 'file-reject', seq })); } catch (_) {}
+                }
+              };
+              if (session.chatCapable !== true) { rejectChat(); return; }
+              const caption = sanitizeChatText(msg.caption);
+              if (!tObjForChatFile(session, msg, seq, size, totalChunks, name, mime, caption)) { rejectChat(); return; }
+            } else {
+              const tObj = {
+                id: 'r_' + randomString(10),
+                seq,
+                name,
+                size,
+                mime,
+                totalChunks,
+                receivedChunks: 0,
+                dir: 'recv',
+                received: 0,
+                chunks: new Array(totalChunks),
+                startedAt: performance.now(),
+                done: false,
+                blobUrl: null,
+                chat: false
+              };
+              session.incomingFiles.set(seq, tObj);
+              state.transfers.set(tObj.id, tObj);
+              renderTransfers();
+            }
+            // One acceptance for every valid setup, ordinary and chat alike:
+            // the receiver record now exists (chat records ride the same
+            // seq-keyed transfer), so chunks have somewhere to land. Tell
+            // the sender before any binary can arrive; a capable sender
+            // holds its chunks until now.
+            if (session.fileAckCapable && session.dcCtrl && session.dcCtrl.readyState === 'open') {
+              try { session.dcCtrl.send(JSON.stringify({ type: 'file-accept', seq })); } catch (_) {}
+            }
+          } else if (msg.type === 'file-accept' || msg.type === 'file-reject' || msg.type === 'file-done-ack') {
+            // Replies update the persistent receipt first, then resolve only
+            // the waiter for the stage they belong to. A done-ack requires a
+            // prior accept on this ordered ctrl channel: a capable sender
+            // sent no binary before accepting, so a legitimate receiver's
+            // done-ack always follows its accept. It may still arrive before
+            // the completion waiter installs and is cached as confirmed.
+            const entry = session.fileReceipts && session.fileReceipts.get(msg.seq);
+            if (entry && !entry.canceled) {
+              if (msg.type === 'file-done-ack') {
+                if (entry.accepted) {
+                  entry.confirmed = true;
+                  resolveFileWaiter(entry, true);
+                }
+              } else if (msg.type === 'file-accept') {
+                entry.accepted = true;
+                if (entry.stage === 'accept') resolveFileWaiter(entry, true);
+              } else if (entry.stage === 'accept') {
+                resolveFileWaiter(entry, false);
+              }
+            }
           } else if (msg.type === 'file-done') {
             const tObj = session.incomingFiles.get(msg.seq);
             if (tObj && !tObj.done && tObj.totalChunks === 0) {
@@ -3177,8 +3383,7 @@
           os: pick(raw.os, DEVICE_OS),
           browser: pick(raw.browser, DEVICE_BROWSER),
           app: pick(raw.app, DEVICE_APP),
-          capabilities: Array.isArray(raw.capabilities) && raw.capabilities[0] === VIEWER_QUALITY_CAPABILITY
-            ? [VIEWER_QUALITY_CAPABILITY] : [],
+          capabilities: (Array.isArray(raw.capabilities) ? raw.capabilities : []).filter((c) => c === VIEWER_QUALITY_CAPABILITY || c === CHAT_CAPABILITY || c === VOICE_CAPABILITY),
           ua: sanitizeUserAgent(raw.ua)
         };
         return (device.os || device.browser || device.app || device.ua) ? device : null;
@@ -3189,7 +3394,7 @@
         try {
           const device = localDeviceInfo();
           device.ua = sanitizeUserAgent(navigator.userAgent || '') || undefined;
-          if (state.mode === 'push' || state.mode === 'file') device.capabilities = [VIEWER_QUALITY_CAPABILITY];
+          device.capabilities = [...(state.mode === 'push' || state.mode === 'file' ? [VIEWER_QUALITY_CAPABILITY] : []), CHAT_CAPABILITY, VOICE_CAPABILITY];
           session.dcCtrl.send(JSON.stringify({ type: 'device-info', device }));
           session.deviceSent = true;
           return true;
@@ -3534,15 +3739,21 @@
       // 7. Multi-Concurrent P2P File Transfer Engine
       //    Dedicated filePc (isolated from Media PC) + 4 parallel binary lanes
       // ============================================================
-      async function initFilePeerConnection(session, isInitiator) {
+      async function initFilePeerConnection(session, isInitiator, negotiatedAccept = false) {
         if (session.filePc) {
           const oldFilePc = session.filePc;
           session.filePc = null;
           session.fileChannels.clear();
+          settleAllFileReceipts(session);
           failIncomingFiles(session);
           try { oldFilePc.close(); } catch (_) {}
         }
-        const fpc = new RTCPeerConnection({ iceServers: ICE_SERVERS, iceCandidatePoolSize: 0 });
+        // Capability is per filePc negotiation. The answerer installs it
+        // through this argument so the reset below cannot erase a capability
+        // the peer already offered; the initiator leaves it false until the
+        // file-pc-answer echoes sup back (handled on ctrl, before SRD).
+        session.fileAckCapable = negotiatedAccept === true;
+        const fpc = new RTCPeerConnection({ ...PC_SECURITY_OPTIONS, iceServers: ICE_SERVERS, iceCandidatePoolSize: 0 });
         session.filePc = fpc;
 
         fpc.addEventListener('icecandidate', (ev) => {
@@ -3575,7 +3786,8 @@
             if (session.dcCtrl && session.dcCtrl.readyState === 'open') {
               session.dcCtrl.send(JSON.stringify({
                 type: 'file-pc-offer',
-                sdp: fpc.localDescription.sdp
+                sdp: fpc.localDescription.sdp,
+                sup: FILE_ACCEPT_SUP
               }));
             }
           } catch (err) {
@@ -3619,8 +3831,8 @@
         return isCurrentPeerSession(session) && session.filePc === fpc ? fpc : null;
       }
 
-      async function handleFilePcOffer(session, sdp) {
-        await initFilePeerConnection(session, false);
+      async function handleFilePcOffer(session, sdp, sup) {
+        await initFilePeerConnection(session, false, sup === FILE_ACCEPT_SUP);
         try {
           const fpc = await applyFilePcRemoteDescription(session, { type: 'offer', sdp });
           if (!fpc) return;
@@ -3629,7 +3841,8 @@
           if (session.dcCtrl && session.dcCtrl.readyState === 'open') {
             session.dcCtrl.send(JSON.stringify({
               type: 'file-pc-answer',
-              sdp: fpc.localDescription.sdp
+              sdp: fpc.localDescription.sdp,
+              ...(session.fileAckCapable ? { sup: FILE_ACCEPT_SUP } : {})
             }));
           }
         } catch (err) {
@@ -3682,6 +3895,60 @@
         };
       }
 
+      // Receiver side of a chat attachment: one ordinary transfer record
+      // (receiver-local id only; the peer-supplied id is never adopted as
+      // state or DOM id) plus exactly one chat card keyed by that local id.
+      // Returns false without registering anything when the chat metadata
+      // is unusable, so the caller can reject the seq explicitly.
+      function tObjForChatFile(session, msg, seq, size, totalChunks, name, mime, caption) {
+        try {
+          if (!session || !msg || !session.incomingFiles || !state.transfers) return false;
+          if (!Number.isInteger(seq) || seq < 1 || seq > 0xffffffff) return false;
+          if (!Number.isSafeInteger(size) || size < 0 || size > FILE_RECEIVE_MAX_SIZE) return false;
+          if (!Number.isSafeInteger(totalChunks) || totalChunks < 0 || totalChunks !== Math.ceil(size / FILE_CHUNK_SIZE)) return false;
+          if (!name || session.incomingFiles.has(seq)) return false;
+          const senderName = sanitizeChatName(msg.senderName);
+          const ts = Number.isSafeInteger(msg.ts) && msg.ts > 0 ? msg.ts : Date.now();
+          const tObj = {
+            id: 'r_' + randomString(10),
+            seq,
+            name,
+            size,
+            mime,
+            totalChunks,
+            receivedChunks: 0,
+            dir: 'recv',
+            received: 0,
+            chunks: new Array(totalChunks),
+            startedAt: performance.now(),
+            done: false,
+            blobUrl: null,
+            chat: true,
+            chatCaption: caption || '',
+            chatSenderName: senderName,
+            chatTs: ts
+          };
+          session.incomingFiles.set(seq, tObj);
+          state.transfers.set(tObj.id, tObj);
+          renderTransfers();
+          appendChatRecord({
+            id: 'c_' + randomString(20),
+            from: session.remotePeerId,
+            fromShort: chatPeerShort(session.remotePeerId),
+            name: senderName,
+            text: caption || '',
+            ts,
+            kind: 'file',
+            file: { transferId: tObj.id, name: tObj.name, size: tObj.size, mime: tObj.mime },
+            mine: false,
+            read: false,
+          });
+          return true;
+        } catch (_) {
+          return false;
+        }
+      }
+
       function finalizeIncomingFile(session, tObj) {
         if (tObj.done || tObj.failed) return;
         const blob = new Blob(tObj.chunks, { type: tObj.mime });
@@ -3691,8 +3958,17 @@
         tObj.blobUrl = URL.createObjectURL(blob);
         session.incomingFiles.delete(tObj.seq);
         renderTransfers();
-        triggerDownload(tObj.blobUrl, tObj.name);
-        showToast(t('file.saved.toast', { name: tObj.name }), 'ok');
+        refreshChatFileCards();
+        if (!tObj.chat) {
+          triggerDownload(tObj.blobUrl, tObj.name);
+          showToast(t('file.saved.toast', { name: tObj.name }), 'ok');
+        }
+        // Completion means the bytes are assembled and the download has been
+        // triggered here; it does not promise the user saved them to disk.
+        // A capable sender is waiting on exactly this confirmation.
+        if (session.fileAckCapable && session.dcCtrl && session.dcCtrl.readyState === 'open') {
+          try { session.dcCtrl.send(JSON.stringify({ type: 'file-done-ack', seq: tObj.seq })); } catch (_) {}
+        }
       }
 
       // Abort one unfinished receive: free its buffered chunks, drop it from
@@ -3703,6 +3979,7 @@
         tObj.failed = true;
         tObj.chunks = [];
         session.incomingFiles.delete(tObj.seq);
+        refreshChatFileCards();
         return true;
       }
 
@@ -3738,12 +4015,13 @@
         return ready;
       }
 
-      function enqueueFilesForSend(fileList) {
+      function enqueueFilesForSend(fileList, opts) {
         const ready = getReadyFileSessions();
         if (!ready.length) {
           showToast(t('file.not.ready'), 'err');
-          return;
+          return [];
         }
+        const created = [];
         Array.from(fileList).forEach((file) => {
           const id = 'f_' + randomString(10);
           const seq = state.nextFileSeq++;
@@ -3760,13 +4038,16 @@
             startedAt: performance.now(),
             done: false,
             file,
-            runId: state.runId
+            runId: state.runId,
+            ...(opts && opts.chat ? { chat: true, chatCaption: opts.caption || '', chatSenderName: opts.senderName || '', chatTs: Date.now() } : {})
           };
           state.transfers.set(id, tObj);
           state.sendQueue.push(tObj);
+          created.push(tObj);
         });
         renderTransfers();
         processFileSendQueue();
+        return created;
       }
 
       function waitForBufferDrain(dc) {
@@ -3823,7 +4104,8 @@
           name: tObj.name,
           size: tObj.size,
           mime: tObj.mime,
-          totalChunks: tObj.totalChunks
+          totalChunks: tObj.totalChunks,
+          ...(tObj.chat ? { chat: true, caption: tObj.chatCaption, senderName: tObj.chatSenderName || '', ts: tObj.chatTs || Date.now() } : {})
         });
         const abortMsg = JSON.stringify({ type: 'file-abort', seq: tObj.seq, id: tObj.id });
 
@@ -3832,21 +4114,61 @@
         // recipient; the abort goes out once, on ctrl, while ctrl can carry it.
         ready.forEach((r) => { r.failed = false; });
         let activeRecipients = ready.length;
+        const sendRunId = tObj.runId;
         const failRecipient = (r) => {
           if (r.failed) return;
           r.failed = true;
           activeRecipients--;
+          // Cancel this recipient's receipt so its current stage wait wakes
+          // as failed instead of timing out on its own.
+          const entry0 = r.session.fileReceipts && r.session.fileReceipts.get(tObj.seq);
+          if (entry0) cancelFileReceipt(r.session, entry0);
           const ctrl = r.session.dcCtrl;
           if (ctrl && ctrl.readyState === 'open') {
             try { ctrl.send(abortMsg); } catch (_) {}
           }
         };
 
+        // Capable recipients get one receipt each, registered before their
+        // meta goes out. Early replies (including a done-ack from a fast
+        // receiver that finishes while other workers are still sending) are
+        // recorded on the receipt, so no ordering between binary chunks,
+        // file-done, and ctrl replies can lose a confirmation.
+        ready.forEach((r) => {
+          r.receipt = null;
+          r.acceptPromise = null;
+          r.donePromise = null;
+          if (r.session.fileAckCapable) {
+            if (!r.session.fileReceipts) r.session.fileReceipts = new Map();
+            r.receipt = {
+              seq: tObj.seq, stage: 'accept', accepted: false, confirmed: false,
+              canceled: false, waiter: null, timer: null, runId: sendRunId
+            };
+            r.session.fileReceipts.set(tObj.seq, r.receipt);
+          }
+        });
+
         ready.forEach((r) => {
           const ctrl = r.session.dcCtrl;
           if (!ctrl || ctrl.readyState !== 'open') { failRecipient(r); return; }
+          // Install the bounded accept waiter before sending, so a silent
+          // or rejecting receiver fails this recipient instead of stalling
+          // the send or accepting a false completion later.
+          if (r.receipt) r.acceptPromise = installFileWaiter(r.session, r.receipt, FILE_ACCEPT_TIMEOUT_MS);
           try { ctrl.send(metaMsg); } catch (_) { failRecipient(r); }
         });
+
+        // Hold binary until every capable recipient has accepted or failed.
+        // Legacy recipients skip this entirely and keep today's semantics.
+        {
+          const waits = ready.filter((r) => r.receipt && !r.failed).map(async (r) => {
+            const ok = await r.acceptPromise;
+            if (sendRunId !== state.runId) return;
+            if (ok || r.receipt.accepted || r.receipt.confirmed) r.accepted = true;
+            else if (!r.failed) failRecipient(r);
+          });
+          if (waits.length) await Promise.all(waits);
+        }
 
         const file = tObj.file;
         const laneCount = Math.min(...ready.map((r) => r.lanes.length));
@@ -3919,10 +4241,33 @@
         const doneMsg = JSON.stringify({ type: 'file-done', seq: tObj.seq, id: tObj.id });
         ready.forEach((r) => {
           if (r.failed) return;
+          // Advance the receipt to its completion stage before dispatching
+          // file-done. A receiver that already assembled the bytes has its
+          // done-ack cached as confirmed (accepted first, on this ordered
+          // ctrl channel); it needs no new wait at all, and no acceptance
+          // promise is ever reused as completion evidence.
+          if (r.receipt && !r.receipt.canceled && !r.receipt.confirmed && r.receipt.runId === sendRunId) {
+            r.receipt.stage = 'done';
+            r.donePromise = installFileWaiter(r.session, r.receipt, FILE_DONE_TIMEOUT_MS);
+          }
           const ctrl = r.session.dcCtrl;
           if (!ctrl || ctrl.readyState !== 'open') { failRecipient(r); return; }
           try { ctrl.send(doneMsg); } catch (_) { failRecipient(r); }
         });
+
+        // Capable recipients must confirm assembly; silence past the bound
+        // fails only that recipient through the existing abort path.
+        {
+          const waits = ready.filter((r) => r.receipt && !r.failed && r.donePromise).map(async (r) => {
+            const ok = await r.donePromise;
+            if (sendRunId !== state.runId) return;
+            if (!ok && !r.receipt.confirmed && !r.failed) failRecipient(r);
+          });
+          if (waits.length) await Promise.all(waits);
+          ready.forEach((r) => {
+            if (r.receipt) deleteFileReceipt(r.session, tObj.seq, r.receipt);
+          });
+        }
 
         tObj.file = null;
         if (ready.some((r) => r.failed)) {
@@ -3934,6 +4279,761 @@
         tObj.done = true;
         renderTransfers();
         showToast(t('file.send.done', { n: laneCount, name: tObj.name }), 'ok');
+      }
+
+
+      // ============================================================
+      // 7a. Room chat + voice (live fan-out on ctrl; lazy per-pair voice PCs)
+      // ============================================================
+      // Protocol (ctrl JSON, per-pair, no backlog replay to late joiners):
+      //   chat-hello     {type, voice:true, voiceState:'live'|'muted'|'off'}
+      //   chat-message   {type, v:1, id, from, name, text, ts, kind:'text'|'file',
+      //                   file:{name,size,mime}|null}   (transferId is receiver-local, never sent)
+      //   voice-state    {type, state:'live'|'muted'|'off'}
+      //   voice-offer/-answer/-ice {type, sdp|candidate}  (voicePc negotiation)
+      //   voice-stop     {type}  (peer left voice; receiver tears down its voicePc)
+      // Chat files reuse the existing filePc transfer: sender tags the
+      // transfer tObj.chat=true + tObj.chatCaption before the queue drains, so
+      // its file-meta carries {chat:true, caption}; the receiver creates ONE
+      // chat record keyed by the receiver-local transfer id (never remote id)
+      // and suppresses auto-download for it.
+      const CHAT_COOKIE_NAME = 'v_donz_si_chat_v2';
+
+      function sanitizeChatText(raw) {
+        if (typeof raw !== 'string') return '';
+        const normalized = raw.replace(/\r\n?/g, '\n');
+        const cleaned = normalized.replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, '').trim();
+        return Array.from(cleaned).slice(0, CHAT_TEXT_MAX_CODEPOINTS).join('').trim();
+      }
+      function sanitizeChatName(raw) {
+        if (typeof raw !== 'string') return '';
+        const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+        return Array.from(cleaned).slice(0, CHAT_NAME_MAX_CODEPOINTS).join('').trim();
+      }
+      function chatPeerShort(peerId) { return String(peerId || '').slice(-5); }
+      function openCtrlSessions() {
+        return Array.from(state.peers.values()).filter((se) => se.dcCtrl && se.dcCtrl.readyState === 'open');
+      }
+      function sendChatHello(session) {
+        if (!session || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
+        try {
+          session.dcCtrl.send(JSON.stringify({
+            type: 'chat-hello', voice: true,
+            voiceState: state.voiceJoined ? (state.voiceMuted ? 'muted' : 'live') : 'off',
+          }));
+        } catch (_) {}
+      }
+      function sendVoiceState(session) {
+        if (!session || !session.dcCtrl || session.dcCtrl.readyState !== 'open' || session.voiceCapable !== true) return;
+        try {
+          session.dcCtrl.send(JSON.stringify({
+            type: 'voice-state',
+            state: state.voiceJoined ? (state.voiceMuted ? 'muted' : 'live') : 'off',
+          }));
+        } catch (_) {}
+      }
+      function broadcastVoiceState() { state.peers.forEach((se) => sendVoiceState(se)); }
+      function updateChatStatus() {
+        if (!els.chatStatus) return;
+        const open = openCtrlSessions().length;
+        els.chatPeerStatus.textContent = open ? t('peers.count', { n: open }) : '';
+        els.chatStatus.textContent = state.chatStorageOk
+          ? (state.chatLastStatus || (open ? '' : t('chat.no.peers')))
+          : t('chat.history.unavailable');
+      }
+      function setChatStatus(key, args) {
+        state.chatLastStatus = key ? t(key, args || {}) : '';
+        updateChatStatus();
+      }
+
+      // ---------- rendering (textContent only; no innerHTML on peer data) ----------
+      function renderChatMessages() {
+        const list = els.chatList;
+        if (!list) return;
+        list.replaceChildren();
+        const empty = document.createElement('div');
+        empty.className = 'chat-empty';
+        empty.id = 'chatEmpty';
+        empty.setAttribute('data-i18n', 'chat.empty');
+        empty.textContent = t('chat.empty');
+        if (!state.chatRecords.length) { list.appendChild(empty); }
+        for (const rec of state.chatRecords) list.appendChild(chatRecordElement(rec));
+        list.scrollTop = list.scrollHeight;
+        updateChatEmptyState();
+        refreshChatFileCards();
+      }
+      function updateChatEmptyState() {
+        const e = document.getElementById('chatEmpty');
+        if (e) e.classList.toggle('hidden', state.chatRecords.length > 0);
+      }
+      function chatRecordElement(rec) {
+        const wrap = document.createElement('div');
+        wrap.className = 'chat-msg' + (rec.mine ? ' chat-self' : '');
+        wrap.dataset.chatId = rec.id;
+        const head = document.createElement('div');
+        head.className = 'chat-head';
+        const nameEl = document.createElement('span');
+        nameEl.className = 'chat-name';
+        nameEl.textContent = rec.mine ? t('chat.you') : (rec.name || ('…' + rec.fromShort));
+        const timeEl = document.createElement('span');
+        const d = new Date(rec.ts || Date.now());
+        timeEl.textContent = Number.isFinite(d.getTime()) ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+        head.appendChild(nameEl); head.appendChild(timeEl);
+        wrap.appendChild(head);
+        const textEl = document.createElement('div');
+        textEl.className = 'chat-text';
+        textEl.textContent = rec.text || '';
+        wrap.appendChild(textEl);
+        if (rec.kind === 'file' && rec.file) {
+          const row = document.createElement('div');
+          row.className = 'chat-file';
+          row.dataset.chatTransferId = rec.file.transferId;
+          const meta = document.createElement('span');
+          meta.className = 'chat-file-meta';
+          meta.textContent = rec.file.name + ' · ' + formatBytes(rec.file.size || 0);
+          const status = document.createElement('span');
+          status.className = 'chat-file-status';
+          status.dataset.chatFileStatus = rec.file.transferId;
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'btn btn-sm hidden';
+          btn.dataset.chatDl = rec.file.transferId;
+          btn.textContent = t('chat.download');
+          row.appendChild(meta); row.appendChild(status); row.appendChild(btn);
+          wrap.appendChild(row);
+        }
+        return wrap;
+      }
+      function refreshChatFileCards() {
+        if (!els.chatList) return;
+        document.querySelectorAll('[data-chat-file-status]').forEach((el) => {
+          const tid = el.getAttribute('data-chat-file-status');
+          const item = tid ? state.transfers.get(tid) : null;
+          const btn = el.parentElement ? el.parentElement.querySelector('[data-chat-dl]') : null;
+          if (!item) { el.textContent = t('chat.file.unavailable'); if (btn) btn.classList.add('hidden'); return; }
+          if (item.failed) { el.textContent = t('file.tx.failed'); if (btn) btn.classList.add('hidden'); return; }
+          if (item.done) {
+            el.textContent = t('file.tx.done');
+            if (btn) btn.classList.toggle('hidden', !item.blobUrl);
+            return;
+          }
+          const done = item.dir === 'send' ? item.sent : item.received;
+          const pct = item.size > 0 ? Math.min(100, Math.round((done / item.size) * 100)) : 100;
+          el.textContent = pct + '%';
+          if (btn) btn.classList.add('hidden');
+        });
+      }
+
+      // ---------- record intake (receipt order; peer-scoped dedup) ----------
+      function appendChatRecord(rec) {
+        if (!rec || typeof rec.id !== 'string' || !rec.id) return false;
+        const dedupKey = (rec.mine ? 'self' : rec.from) + ':' + rec.id;
+        rec._dedupKey = dedupKey;
+        if (state.chatSeen.has(dedupKey)) return false;
+        state.chatSeen.add(dedupKey);
+        state.chatRecords.push(rec);
+        const list = els.chatList;
+        if (list) {
+          const emptyEl = document.getElementById('chatEmpty');
+          if (emptyEl) emptyEl.remove();
+          list.appendChild(chatRecordElement(rec));
+          list.scrollTop = list.scrollHeight;
+        }
+        // Trim oldest beyond cap: evict the SAME DOM node.
+        while (state.chatRecords.length > CHAT_HISTORY_MAX_RECORDS) {
+          const dropped = state.chatRecords.shift();
+          if (!dropped) break;
+          state.chatSeen.delete(dropped._dedupKey);
+          const node = list ? list.querySelector('[data-chat-id="' + CSS.escape(dropped.id) + '"]') : null;
+          if (node) node.remove();
+        }
+        updateChatEmptyState();
+        refreshChatFileCards();
+        scheduleChatCookiePersist();
+        return true;
+      }
+
+      // ---------- receiving (live fan-out; peer-scoped, never throws) ----------
+      // Chat files never arrive here: they ride file-meta/tObjForChatFile on
+      // the same seq-keyed transfer, so kind must be exactly 'text'.
+      function handleChatMessage(session, msg) {
+        try {
+          if (!session || !msg || !isCurrentPeerSession(session)) return;
+          if (msg.v !== 1 || msg.kind !== 'text') return;
+          if (typeof msg.id !== 'string' || !msg.id || msg.id.length > 80) return;
+          if (msg.from !== session.remotePeerId) return;
+          if (typeof msg.text !== 'string' || Array.from(msg.text).length > CHAT_TEXT_MAX_CODEPOINTS) return;
+          if (typeof msg.name !== 'string' || Array.from(msg.name).length > CHAT_NAME_MAX_CODEPOINTS) return;
+          if (!Number.isSafeInteger(msg.ts) || msg.ts <= 0) return;
+          appendChatRecord({
+            id: msg.id, from: msg.from, fromShort: chatPeerShort(msg.from),
+            name: sanitizeChatName(msg.name), text: sanitizeChatText(msg.text),
+            ts: msg.ts, kind: 'text', file: null, mine: false, read: false,
+          });
+        } catch (_) {}
+      }
+
+      // ---------- sending ----------
+      function buildChatRecord(text, kind, file) {
+        return {
+          id: 'c_' + randomString(20), from: state.peerId, fromShort: chatPeerShort(state.peerId),
+          name: sanitizeChatName(state.displayName), text: sanitizeChatText(text),
+          ts: Date.now(), kind: kind || 'text', file: file || null, mine: true, read: true,
+        };
+      }
+      function fanOutChatRecord(rec) {
+        let sentTo = 0;
+        const payload = JSON.stringify({
+          type: 'chat-message', v: 1, id: rec.id, from: state.peerId,
+          name: rec.name || '', text: rec.text || '', ts: rec.ts, kind: rec.kind,
+          file: rec.file ? { name: rec.file.name, size: rec.file.size, mime: rec.file.mime } : null,
+        });
+        for (const se of openCtrlSessions()) {
+          try { se.dcCtrl.send(payload); sentTo++; } catch (_) {}
+        }
+        return sentTo;
+      }
+      function sendChatText() {
+        const raw = els.chatInput ? els.chatInput.value : '';
+        const text = sanitizeChatText(raw);
+        if (!text) return;
+        if (Array.from(raw).length > CHAT_TEXT_MAX_CODEPOINTS) { setChatStatus('chat.too.long', { max: CHAT_TEXT_MAX_CODEPOINTS }); return; }
+        const rec = buildChatRecord(text, 'text', null);
+        if (!appendChatRecord(rec)) return;
+        if (els.chatInput) els.chatInput.value = '';
+        const n = fanOutChatRecord(rec);
+        setChatStatus(n > 0 ? null : 'chat.no.peers');
+      }
+      function sendChatFiles(fileList) {
+        const files = Array.from(fileList || []);
+        if (!files.length) return;
+        const ready = getReadyFileSessions().filter((r) => r.session.chatCapable === true);
+        if (!ready.length) { setChatStatus('chat.file.unavailable'); showToast(t('file.not.ready'), 'err'); return; }
+        const caption = sanitizeChatText(els.chatInput ? els.chatInput.value : '');
+        if (els.chatInput) els.chatInput.value = '';
+        createChatFileTransfers(files, caption);
+      }
+      function createChatFileTransfers(files, caption) {
+        const senderName = sanitizeChatName(state.displayName);
+        // Tag BEFORE enqueue/end-to-end: enqueue creates the only tObj (single
+        // validated path) with chat fields set at construction, so the first
+        // file-meta already carries them. Receiver keys its single chat card
+        // by that tObj's receiver-local id.
+        const created = enqueueFilesForSend(files, { chat: true, caption, senderName });
+        for (const tObj of created || []) {
+          appendChatRecord(buildChatRecord(caption, 'file', { transferId: tObj.id, name: tObj.name, size: tObj.size, mime: tObj.mime }));
+        }
+        if (created && created.length) renderTransfers();
+        return created;
+      }
+
+      // ---------- encrypted cookie history: ONE packed cookie, per-room entries ----------
+      // Wire format (single cookie, host-only, ~3072B total):
+      //   v_donz_si_chat_v2 = fp.base64url(iv||ct) "." fp.base64url(iv||ct) ...
+      // Each entry is independently AES-GCM-encrypted under THAT room's
+      // HKDF key (domain-separated info 'v-donz-si/chat-cookie-entry/v2'),
+      // so writing room B preserves room A's opaque entry verbatim — A is
+      // never re-encrypted (and never lost) under B's key. fp is a truncated
+      // SHA-256 of the room token (lookup only, not secret-bearing alone).
+      // Read-modify-write is serialized per page (write chain) and across
+      // tabs via Web Locks when available; clear removes only this entry.
+      async function deriveChatRoomMaterial(roomToken) {
+        const token = normalizeRoomToken(roomToken);
+        if (!token) return null;
+        const prk = await crypto.subtle.importKey('raw', new TextEncoder().encode('v-donz-si/chat-seed/v2:' + token), 'HKDF', false, ['deriveKey']);
+        const key = await crypto.subtle.deriveKey(
+          { name: 'HKDF', hash: 'SHA-256', salt: new TextEncoder().encode('v-donz-si/chat-salt/v2'), info: new TextEncoder().encode('v-donz-si/chat-cookie-entry/v2') },
+          prk, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+        const fpDigest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('v-donz-si/chat-fp/v2:' + token));
+        const fp = Array.from(new Uint8Array(fpDigest)).slice(0, 8).map((b) => b.toString(16).padStart(2, '0')).join('');
+        return { key, fp };
+      }
+      function chatSecureCookieFlag() {
+        return window.location.protocol === 'https:' || window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost';
+      }
+      function parseChatCookieEntries(raw) {
+        // Returns Map fp->entryString, preserving opaque entries verbatim.
+        const map = new Map();
+        if (!raw) return map;
+        for (const part of String(raw).split('.')) {
+          const dot = part.indexOf('.');
+          if (dot <= 0) continue;
+          const fp = part.slice(0, dot);
+          const entry = part.slice(dot + 1);
+          if (/^[0-9a-f]{16}$/.test(fp) && entry) map.set(fp, fp + '.' + entry);
+        }
+        // Entries use '.' as the fp/value separator AND the segment joiner:
+        // split above is ambiguous, so re-parse by fp tokens instead.
+        if (map.size) return map;
+        const re = /([0-9a-f]{16})\.([A-Za-z0-9_-]+)/g;
+        let m;
+        while ((m = re.exec(String(raw))) !== null) map.set(m[1], m[1] + '.' + m[2]);
+        return map;
+      }
+      function chatCookieValueFromEntries(entriesMap) {
+        return Array.from(entriesMap.values()).join('.');
+      }
+      function chatCookieReadRaw() {
+        try {
+          const m = document.cookie.match(new RegExp('(?:^|; )' + CHAT_COOKIE_NAME.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '=([^;]*)'));
+          return m ? decodeURIComponent(m[1]) : '';
+        } catch (_) { return ''; }
+      }
+      function writeChatCookieRaw(value) {
+        const str = CHAT_COOKIE_NAME + '=' + value;
+        if (!value) {
+          document.cookie = str + '; Path=/; Max-Age=0; SameSite=Strict';
+          return;
+        }
+        document.cookie = str + '; Path=/; Max-Age=' + CHAT_COOKIE_MAX_AGE_S + '; SameSite=Strict' + (chatSecureCookieFlag() ? '; Secure' : '');
+      }
+      function b64urlEncode(bytes) {
+        let bin = '';
+        for (const b of bytes) bin += String.fromCharCode(b);
+        return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      }
+      function b64urlDecode(str) {
+        const b64 = String(str).replace(/-/g, '+').replace(/_/g, '/');
+        const bin = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
+        return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+      }
+      function withChatCookieLock(fn) {
+        if (navigator.locks && typeof navigator.locks.request === 'function') {
+          return navigator.locks.request('v_donz_si_chat_cookie', { mode: 'exclusive' }, fn);
+        }
+        return fn();
+      }
+      let chatCookieWriteChain = Promise.resolve();
+      function enqueueChatCookieWrite(task) {
+        const run = chatCookieWriteChain.then(task, task);
+        chatCookieWriteChain = run.catch(() => {});
+        return run;
+      }
+      async function encryptChatEntry(material, records) {
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const plain = new TextEncoder().encode(JSON.stringify({ v: 2, records }));
+        const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, material.key, plain));
+        const merged = new Uint8Array(12 + ct.length);
+        merged.set(iv, 0); merged.set(ct, 12);
+        return material.fp + '.' + b64urlEncode(merged);
+      }
+      async function decryptChatEntry(material, entryString) {
+        if (!entryString || !material) return null;
+        const dot = entryString.indexOf('.');
+        if (dot < 0 || entryString.slice(0, dot) !== material.fp) return null;
+        try {
+          const bytes = b64urlDecode(entryString.slice(dot + 1));
+          if (!bytes || bytes.length < 13) return null;
+          const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(0, 12) }, material.key, bytes.slice(12));
+          const obj = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plain));
+          return obj && Array.isArray(obj.records) ? obj.records : null;
+        } catch (_) { return null; }
+      }
+      function chatCookieTotalBytes(value) {
+        return new TextEncoder().encode(CHAT_COOKIE_NAME + '=' + (value || '')).length;
+      }
+      function trimChatEntriesToBudget(entriesMap, currentFp) {
+        // Evict oldest OTHER rooms/records first; current room shrinks last.
+        // Encrypted sizes are already final here (base64url), so this is exact.
+        const dropOldestRecord = (map) => {
+          for (const [fp, entry] of map) {
+            if (fp === currentFp) continue;
+            // Remove one trailing record is impossible opaquely; drop whole room.
+            map.delete(fp); return true;
+          }
+          return false;
+        };
+        while (chatCookieTotalBytes(chatCookieValueFromEntries(entriesMap)) > CHAT_COOKIE_MAX_BYTES && entriesMap.size > 1) {
+          if (!dropOldestRecord(entriesMap)) break;
+        }
+        return entriesMap;
+      }
+      async function persistChatCookieNow(material, snapshot) {
+        // One bounded encrypt of JUST this room's entry; other rooms carried
+        // opaque. Records come from the caller's synchronous snapshot, never
+        // live state: a queued flush for room A must not serialize room B's
+        // records that arrived while it waited on the write lock.
+        let records = snapshot;
+        for (let attempt = 0; attempt < 40; attempt++) {
+          const entry = await encryptChatEntry(material, records);
+          const map = parseChatCookieEntries(chatCookieReadRaw());
+          map.delete(material.fp);
+          map.set(material.fp, entry);
+          trimChatEntriesToBudget(map, material.fp);
+          const value = chatCookieValueFromEntries(map);
+          if (chatCookieTotalBytes(value) <= CHAT_COOKIE_MAX_BYTES) {
+            writeChatCookieRaw(value);
+            state.chatStorageOk = true;
+            return;
+          }
+          if (records.length > 1) { records = records.slice(1); continue; }
+          // Even one record overflows with other rooms present: evict oldest other room.
+          const others = Array.from(map.keys()).filter((k) => k !== material.fp);
+          if (!others.length) break;
+          const victim = others[0];
+          map.delete(victim);
+          const v2 = chatCookieValueFromEntries(map);
+          if (chatCookieTotalBytes(v2) <= CHAT_COOKIE_MAX_BYTES) { writeChatCookieRaw(v2); state.chatStorageOk = true; return; }
+        }
+        state.chatStorageOk = false;
+      }
+      function sanitizeStoredChatRecord(raw, fallbackMine) {
+        if (!raw || typeof raw !== 'object') return null;
+        if (typeof raw.id !== 'string' || !raw.id || raw.id.length > 80) return null;
+        const ts = Number.isFinite(raw.ts) ? raw.ts : 0;
+        const kind = raw.kind === 'file' ? 'file' : 'text';
+        let file = null;
+        if (kind === 'file' && raw.file && typeof raw.file === 'object') {
+          const fname = sanitizeIncomingFileName(raw.file.name);
+          const fsize = raw.file.size;
+          const tid = typeof raw.file.transferId === 'string' ? raw.file.transferId.slice(0, 40) : '';
+          if (!fname || !Number.isSafeInteger(fsize) || fsize < 0 || !tid) return null;
+          file = { transferId: tid, name: fname, size: fsize, mime: sanitizeIncomingMime(raw.file.mime) };
+        }
+        return {
+          id: raw.id,
+          from: typeof raw.from === 'string' ? raw.from.slice(0, 64) : '',
+          fromShort: typeof raw.fromShort === 'string' ? raw.fromShort.slice(0, 12) : chatPeerShort(raw.from),
+          name: sanitizeChatName(raw.name),
+          text: sanitizeChatText(raw.text),
+          ts, kind, file,
+          mine: raw.mine === true || fallbackMine === true,
+          read: raw.mine === true ? true : raw.read === true,
+        };
+      }
+      function persistedChatRecord(rec) {
+        return {
+          id: rec.id, from: rec.from, fromShort: rec.fromShort, name: rec.name,
+          text: rec.text, ts: rec.ts, kind: rec.kind,
+          file: rec.file ? { transferId: rec.file.transferId, name: rec.file.name, size: rec.file.size, mime: rec.file.mime } : null,
+          mine: !!rec.mine, read: !!rec.read,
+        };
+      }
+      function scheduleChatCookiePersist() {
+        if (!state.chatRoomCookie) return;
+        clearTimeout(state.chatCookieFlushTimer);
+        state.chatCookieFlushTimer = setTimeout(() => { state.chatCookieFlushTimer = null; flushChatCookie(); }, 250);
+      }
+      function flushChatCookie() {
+        const material = state.chatRoomCookie;
+        if (!material) return Promise.resolve();
+        // Snapshot now, synchronously, before queueing. The write is async
+        // (lock + encrypt) and may complete after a room switch; persisting
+        // this opaque old-room entry then is safe and needed, while live
+        // state by then belongs to the new room and must never be serialized
+        // into it. There is deliberately no late material-identity guard.
+        const snapshot = state.chatRecords.map(persistedChatRecord);
+        return enqueueChatCookieWrite(() => withChatCookieLock(async () => {
+          await persistChatCookieNow(material, snapshot);
+        })).catch(() => { state.chatStorageOk = false; updateChatStatus(); });
+      }
+      async function loadChatForRoom() {
+        // Snapshot identity first; incoming live records during decrypt are
+        // preserved by merging (never wholesale replace after adoption).
+        const myRun = state.runId;
+        const myRoom = state.roomId;
+        const myMode = state.mode;
+        state.chatRoomCookie = null;
+        clearTimeout(state.chatCookieFlushTimer);
+        state.chatCookieFlushTimer = null;
+        if (myMode === 'home' || !myRoom) { renderChatMessages(); updateChatStatus(); return; }
+        let material = null;
+        try { material = await deriveChatRoomMaterial(myRoom); } catch (_) { material = null; }
+        if (!material || state.roomId !== myRoom || state.mode !== myMode) return;
+        state.chatRoomCookie = material;
+        const entries = parseChatCookieEntries(chatCookieReadRaw());
+        const entry = entries.get(material.fp) || null;
+        const stored = entry ? await decryptChatEntry(material, entry) : null;
+        if (state.chatRoomCookie !== material || state.roomId !== myRoom) return;
+        if (!stored) { renderChatMessages(); updateChatStatus(); return; }
+        // Merge: stored history first (receipt order preserved), then any
+        // live records that arrived during decrypt and aren't stored yet.
+        const live = state.chatRecords.slice();
+        const merged = [];
+        const seen = new Set();
+        for (const raw of stored) {
+          const rec = sanitizeStoredChatRecord(raw, false);
+          if (rec && !seen.has(rec.id)) { seen.add(rec.id); merged.push(rec); }
+        }
+        for (const rec of live) {
+          if (rec && !seen.has(rec.id)) { seen.add(rec.id); merged.push(rec); }
+        }
+        state.chatRecords = merged;
+        state.chatSeen = seen;
+        state.chatStorageOk = true;
+        renderChatMessages();
+        updateChatStatus();
+      }
+      function clearChatHistory() {
+        const material = state.chatRoomCookie;
+        state.chatRecords = [];
+        state.chatSeen = new Set();
+        state.chatCookieWriteGen++;
+        clearTimeout(state.chatCookieFlushTimer);
+        state.chatCookieFlushTimer = null;
+        renderChatMessages();
+        setChatStatus('chat.cleared');
+        if (!material) return;
+        enqueueChatCookieWrite(() => withChatCookieLock(async () => {
+          const map = parseChatCookieEntries(chatCookieReadRaw());
+          map.delete(material.fp);
+          writeChatCookieRaw(chatCookieValueFromEntries(map));
+        })).catch(() => {});
+      }
+
+      // ---------- voice (lazy per-pair voicePc; BOTH sides must opt in) ----------
+      // Full-SDP handshake (no trickle races): initiator waits for ICE
+      // gathering complete (bounded) then sends one voice-offer carrying an
+      // attempt id; answerer echoes it. A voicePc is constructed only when
+      // local joined AND remote state is live/muted.
+      function localVoiceState() {
+        if (!state.voiceJoined) return 'off';
+        return state.voiceMuted ? 'muted' : 'live';
+      }
+      function bothVoiceOptedIn(session) {
+        return !!session && state.voiceJoined && session.voiceCapable === true && session.remoteVoiceState !== 'off';
+      }
+      function voiceSenderTrack(session) {
+        const pc = session && session.voicePc;
+        if (!pc) return null;
+        // Prefer a sender already carrying the mic track.
+        const withTrack = pc.getSenders().find((sn) => sn.track && sn.track.kind === 'audio');
+        if (withTrack) return withTrack;
+        // A freshly negotiated sendrecv audio transceiver has sender.track
+        // null until replaceTrack binds the mic; return its sender anyway so
+        // callers attach onto the existing m-line instead of adding tracks.
+        const tr = pc.getTransceivers().find((t) =>
+          (t.receiver && t.receiver.track && t.receiver.track.kind === 'audio') ||
+          (t.sender && t.sender.track && t.sender.track.kind === 'audio'));
+        return tr && tr.sender ? tr.sender : null;
+      }
+      async function applyVoiceTrackToSession(session) {
+        const sender = voiceSenderTrack(session);
+        if (!sender) return;
+        const track = state.voiceStream ? state.voiceStream.getAudioTracks()[0] || null : null;
+        try { await sender.replaceTrack(track); } catch (_) {}
+      }
+      function primeVoiceTransceivers(pc) {
+        try {
+          pc.getTransceivers().forEach((tr) => {
+            const kind = (tr.receiver && tr.receiver.track && tr.receiver.track.kind) || (tr.sender && tr.sender.track && tr.sender.track.kind);
+            if (kind !== 'audio') return;
+            try { tr.direction = 'sendrecv'; } catch (_) {}
+          });
+        } catch (_) {}
+      }
+      async function waitVoiceIceComplete(pc) {
+        if (!pc || pc.iceGatheringState === 'complete') return;
+        await new Promise((resolve) => {
+          let done = false;
+          const finish = () => { if (done) return; done = true; clearTimeout(timer); try { pc.removeEventListener('icegatheringstatechange', onState); } catch (_) {} resolve(); };
+          const onState = () => { if (pc.iceGatheringState === 'complete') finish(); };
+          const timer = setTimeout(finish, 2800);
+          pc.addEventListener('icegatheringstatechange', onState);
+        });
+      }
+      function maybeInitVoice(session) {
+        if (!bothVoiceOptedIn(session)) return;
+        if (!session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
+        if (!session.voicePc) {
+          const initiator = state.peerId < session.remotePeerId;
+          initVoicePeerConnection(session, initiator);
+        } else {
+          applyVoiceTrackToSession(session);
+        }
+      }
+      async function initVoicePeerConnection(session, isInitiator) {
+        if (!isCurrentPeerSession(session) || !bothVoiceOptedIn(session)) return;
+        if (session.voicePc) teardownVoicePeer(session);
+        if (!isCurrentPeerSession(session)) return;
+        const vpc = new RTCPeerConnection({ ...PC_SECURITY_OPTIONS, iceServers: ICE_SERVERS, iceCandidatePoolSize: 0 });
+        session.voicePc = vpc;
+        session.voiceAttemptId = isInitiator ? ('v_' + randomString(12)) : null;
+        vpc.addEventListener('track', (ev) => {
+          if (!isCurrentPeerSession(session) || session.voicePc !== vpc) return;
+          if (!bothVoiceOptedIn(session)) return;
+          if (!session.remoteVoiceStream) session.remoteVoiceStream = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream();
+          if (ev.track && !session.remoteVoiceStream.getTracks().includes(ev.track)) session.remoteVoiceStream.addTrack(ev.track);
+          attachRemoteVoiceAudio(session);
+        });
+        vpc.addEventListener('iceconnectionstatechange', () => {
+          if (!isCurrentPeerSession(session) || session.voicePc !== vpc) return;
+          if (vpc.iceConnectionState === 'failed' || vpc.iceConnectionState === 'closed') teardownVoicePeer(session);
+        });
+        if (isInitiator) {
+          try { vpc.addTransceiver('audio', { direction: 'sendrecv' }); } catch (_) {}
+          const track = state.voiceStream ? state.voiceStream.getAudioTracks()[0] || null : null;
+          const sender = voiceSenderTrack(session);
+          if (sender && track) { try { await sender.replaceTrack(track); } catch (_) {} }
+          try {
+            const offer = await vpc.createOffer();
+            await vpc.setLocalDescription(offer);
+            await waitVoiceIceComplete(vpc);
+            if (!isCurrentPeerSession(session) || session.voicePc !== vpc || !bothVoiceOptedIn(session)) return;
+            if (session.dcCtrl && session.dcCtrl.readyState === 'open') {
+              session.dcCtrl.send(JSON.stringify({ type: 'voice-offer', attemptId: session.voiceAttemptId, sdp: vpc.localDescription.sdp }));
+            }
+          } catch (_) {}
+        }
+      }
+      async function handleVoiceOffer(session, msg) {
+        const sdp = msg && msg.sdp;
+        const attemptId = msg && typeof msg.attemptId === 'string' ? msg.attemptId : '';
+        if (!session || typeof sdp !== 'string' || !sdp || !attemptId) return;
+        if (!bothVoiceOptedIn(session)) return;
+        if (state.peerId < session.remotePeerId) return; // deterministic initiator offers; we only answer its attempt
+        if (!session.voicePc) await initVoicePeerConnection(session, false);
+        const vpc = session.voicePc;
+        if (!vpc || !isCurrentPeerSession(session) || !bothVoiceOptedIn(session)) return;
+        session.voiceAttemptId = attemptId;
+        try {
+          await vpc.setRemoteDescription({ type: 'offer', sdp });
+          if (!isCurrentPeerSession(session) || session.voicePc !== vpc || !bothVoiceOptedIn(session)) return;
+          primeVoiceTransceivers(vpc);
+          const track = state.voiceStream ? state.voiceStream.getAudioTracks()[0] || null : null;
+          const sender = voiceSenderTrack(session);
+          if (sender && track) { try { await sender.replaceTrack(track); } catch (_) {} }
+          const answer = await vpc.createAnswer();
+          await vpc.setLocalDescription(answer);
+          await waitVoiceIceComplete(vpc);
+          if (!isCurrentPeerSession(session) || session.voicePc !== vpc || !bothVoiceOptedIn(session)) return;
+          if (session.dcCtrl && session.dcCtrl.readyState === 'open') {
+            session.dcCtrl.send(JSON.stringify({ type: 'voice-answer', attemptId, sdp: vpc.localDescription.sdp }));
+          }
+        } catch (_) {}
+      }
+      async function handleVoiceAnswer(session, msg) {
+        const vpc = session && session.voicePc;
+        const sdp = msg && msg.sdp;
+        const attemptId = msg && typeof msg.attemptId === 'string' ? msg.attemptId : '';
+        if (!vpc || typeof sdp !== 'string' || !sdp || !attemptId || !isCurrentPeerSession(session)) return;
+        if (attemptId !== session.voiceAttemptId || !bothVoiceOptedIn(session)) return;
+        try { await vpc.setRemoteDescription({ type: 'answer', sdp }); } catch (_) {}
+      }
+      function attachRemoteVoiceAudio(session) {
+        const wrap = els.voiceAudioWrap;
+        if (!wrap || !session.remoteVoiceStream) return;
+        let el = session.voiceAudioEl || null;
+        if (!el || !wrap.contains(el)) {
+          el = document.createElement('audio');
+          el.autoplay = true;
+          el.playsInline = true;
+          session.voiceAudioEl = el;
+          wrap.appendChild(el);
+        }
+        if (el.srcObject !== session.remoteVoiceStream) el.srcObject = session.remoteVoiceStream;
+        el.play().catch(() => {
+          el.play().catch(() => showToast(t('voice.error.failed'), 'warn'));
+        });
+      }
+      function teardownVoicePeer(session) {
+        if (!session) return;
+        const vpc = session.voicePc;
+        session.voicePc = null;
+        session.voiceAttemptId = null;
+        try { vpc && vpc.close(); } catch (_) {}
+        if (session.voiceAudioEl) {
+          try { session.voiceAudioEl.pause(); } catch (_) {}
+          try { session.voiceAudioEl.srcObject = null; } catch (_) {}
+          try { session.voiceAudioEl.remove(); } catch (_) {}
+          session.voiceAudioEl = null;
+        }
+        if (session.remoteVoiceStream) {
+          session.remoteVoiceStream.getTracks().forEach((tr) => { try { tr.stop(); } catch (_) {} });
+          session.remoteVoiceStream = null;
+        }
+        // NOTE: remoteVoiceState is intentionally preserved across our own
+        // voice leave/rejoin and ctrl rebinds; only voice-stop / peer-leave /
+        // new hello state updates change it.
+      }
+      async function joinVoiceChat() {
+        if (state.voiceJoining || state.voiceJoined) return;
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { updateVoiceUI('voice.status.unsupported'); return; }
+        const gen = state.runId;
+        const roomAtStart = state.roomId;
+        state.voiceJoining = true;
+        updateVoiceUI('voice.status.requesting');
+        let stream = null;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          });
+        } catch (e) {
+          state.voiceJoining = false;
+          if (gen !== state.runId || roomAtStart !== state.roomId) return;
+          const denied = e && (e.name === 'NotAllowedError' || e.name === 'SecurityError');
+          updateVoiceUI(denied ? 'voice.status.denied' : 'voice.status.failed');
+          showToast(denied ? t('voice.error.denied') : t('voice.error.failed'), 'err');
+          return;
+        }
+        // Room changed while permission was pending: never start mic here.
+        if (gen !== state.runId || roomAtStart !== state.roomId || state.mode === 'home') {
+          if (stream) stream.getTracks().forEach((tr) => { try { tr.stop(); } catch (_) {} });
+          state.voiceJoining = false;
+          updateVoiceUI();
+          return;
+        }
+        state.voiceJoining = false;
+        if (!stream || !stream.getAudioTracks().length) {
+          if (stream) stream.getTracks().forEach((tr) => { try { tr.stop(); } catch (_) {} });
+          updateVoiceUI('voice.status.unavailable');
+          showToast(t('voice.error.unavailable'), 'err');
+          return;
+        }
+        state.voiceStream = stream;
+        state.voiceJoined = true;
+        state.voiceMuted = false;
+        stream.getAudioTracks()[0].addEventListener('ended', () => {
+          if (state.voiceStream === stream) stopVoiceChat(true);
+        });
+        state.peers.forEach((se) => { sendChatHello(se); sendVoiceState(se); maybeInitVoice(se); });
+        broadcastVoiceState();
+        updateVoiceUI();
+      }
+      function stopVoiceChat(announce) {
+        const wasJoined = state.voiceJoined;
+        if (state.voiceStream) {
+          state.voiceStream.getTracks().forEach((tr) => { try { tr.stop(); } catch (_) {} });
+          state.voiceStream = null;
+        }
+        state.voiceJoined = false;
+        state.voiceMuted = false;
+        state.voiceJoining = false;
+        state.peers.forEach((se) => {
+          teardownVoicePeer(se);
+          if (announce && wasJoined && se.dcCtrl && se.dcCtrl.readyState === 'open') {
+            try { se.dcCtrl.send(JSON.stringify({ type: 'voice-stop' })); } catch (_) {}
+          }
+          // Preserve remoteVoiceState across our own leave (rejoin reuses it).
+        });
+        updateVoiceUI();
+      }
+      function toggleVoiceMute() {
+        if (!state.voiceJoined || !state.voiceStream) return;
+        state.voiceMuted = !state.voiceMuted;
+        state.voiceStream.getAudioTracks().forEach((tr) => { tr.enabled = !state.voiceMuted; });
+        broadcastVoiceState();
+        updateVoiceUI();
+      }
+      function updateVoiceUI(statusKey) {
+        const joinBtn = els.btnVoiceJoin, muteBtn = els.btnVoiceMute, leaveBtn = els.btnVoiceLeave, status = els.voiceStatus;
+        if (!joinBtn || !muteBtn || !leaveBtn || !status) return;
+        const peers = Array.from(state.peers.values());
+        const openCount = openCtrlSessions().length;
+        const voicePartnerCount = peers.filter((se) => se.voiceCapable === true && (se.remoteVoiceState === 'live' || se.remoteVoiceState === 'muted')).length;
+        joinBtn.classList.toggle('hidden', state.voiceJoined || state.voiceJoining);
+        joinBtn.disabled = state.voiceJoining;
+        muteBtn.classList.toggle('hidden', !state.voiceJoined);
+        leaveBtn.classList.toggle('hidden', !state.voiceJoined);
+        if (muteBtn) muteBtn.textContent = t(state.voiceMuted ? 'voice.unmute' : 'voice.mute');
+        if (statusKey) { status.textContent = t(statusKey); return; }
+        if (state.voiceJoining) { status.textContent = t('voice.status.requesting'); return; }
+        if (!state.voiceJoined) {
+          status.textContent = openCount ? t('voice.status.off') : t('voice.status.no-peers');
+          return;
+        }
+        status.textContent = state.voiceMuted ? t('voice.status.muted') : t('voice.status.live');
+        if (voicePartnerCount) status.textContent += ' · ' + voicePartnerCount;
       }
 
       function renderTransfers() {
@@ -3963,6 +5063,7 @@
           `;
           els.transferList.appendChild(div);
         });
+        refreshChatFileCards();
       }
 
       function renderTransferProgress(tObj) {
@@ -4935,6 +6036,8 @@
 
       function updatePeerCount() {
         els.peerCountLabel.textContent = t('peers.count', { n: state.peers.size });
+        updateChatStatus();
+        updateVoiceUI();
       }
 
       function updateFileChannelBadge() {
@@ -5121,8 +6224,7 @@
         try {
           const raw = localStorage.getItem(storedKey);
           if (raw) {
-            const parsed = JSON.parse(raw);
-            if (Array.isArray(parsed) && parsed.every((s) => typeof s === 'string')) list = parsed;
+            list = usableStoredEndpoints(JSON.parse(raw));
           }
         } catch (_) {}
         if (!list.length && defaults.length) list = defaults;
@@ -6345,6 +7447,7 @@
         els.meetingUrlInput.value = urls.push;
 
         renderModeTexts(mode);
+        loadChatForRoom();
 
         updateFileChannelBadge();
         startStatsLoop();
@@ -6403,6 +7506,18 @@
           item.chunks = [];
           item.file = null;
         });
+        stopVoiceChat(false);
+        // Snapshot-flush this room's history before dropping its scope. The
+        // queued write carries its own snapshot, so clearing below cannot
+        // lose it, and the next room's load starts from an empty record set:
+        // no text is ever carried across room scopes. Same-room refresh is
+        // unaffected (it reloads this room's cookie entry on entry).
+        flushChatCookie();
+        clearTimeout(state.chatCookieFlushTimer);
+        state.chatCookieFlushTimer = null;
+        state.chatRoomCookie = null;
+        state.chatRecords = [];
+        state.chatSeen = new Set();
         state.transfers.clear();
         state.sendQueue.length = 0;
         if (els.transferList) els.transferList.innerHTML = '';
@@ -6495,7 +7610,7 @@
       }
 
       // Real URL parsing per line: scheme must literally spell ws:// or
-      // wss://, host required, any literal '#' (including a trailing bare
+      // wss:// (plain ws:// only for loopback hosts), host required, any literal '#' (including a trailing bare
       // one) rejected, credentials rejected. Blank lines skipped. Dedupe on
       // the CANONICAL URL but keep the FIRST entered text, so documented
       // endpoint paths (e.g. Mosquitto) are never rewritten on save.
@@ -6513,6 +7628,7 @@
           try { u = new URL(s); } catch (_) { bad.push(t('nodes.err.url', { n: idx + 1, line: s.slice(0, 60) })); return; }
           if (u.username || u.password) { bad.push(t('nodes.err.creds', { n: idx + 1, line: s.slice(0, 60) })); return; }
           if (!u.hostname) { bad.push(t('nodes.err.host', { n: idx + 1, line: s.slice(0, 60) })); return; }
+          if (u.protocol === 'ws:' && u.hostname !== '127.0.0.1' && u.hostname !== 'localhost') { bad.push(t('nodes.err.wsRemote', { n: idx + 1, line: s.slice(0, 60) })); return; }
           const key = u.href;
           if (seen.has(key)) return; // dedupe on canonical URL, first wins
           seen.add(key);
@@ -6919,6 +8035,39 @@
         const item = state.transfers.get(btn.getAttribute('data-dl'));
         if (item && item.blobUrl) triggerDownload(item.blobUrl, item.name);
       });
+
+      // Chat & voice controls (shared sidebar card; hidden under OBS clean)
+      els.chatComposer.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        sendChatText();
+      });
+      els.chatInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+          ev.preventDefault();
+          sendChatText();
+        }
+      });
+      els.chatAttachBtn.addEventListener('click', () => els.chatFileInput.click());
+      els.chatFileInput.addEventListener('change', (ev) => {
+        if (ev.target.files && ev.target.files.length) sendChatFiles(ev.target.files);
+        ev.target.value = '';
+      });
+      els.chatClearBtn.addEventListener('click', () => {
+        if (state.chatRecords.length && !window.confirm(t('chat.clear.confirm'))) return;
+        clearChatHistory();
+        showToast(t('chat.cleared'), 'ok');
+      });
+      // Chat-card download delegation (receiver-local transfer ids only)
+      els.chatList.addEventListener('click', (ev) => {
+        const btn = ev.target.closest('[data-chat-dl]');
+        if (!btn) return;
+        const item = state.transfers.get(btn.getAttribute('data-chat-dl'));
+        if (item && item.blobUrl) triggerDownload(item.blobUrl, item.name);
+      });
+      els.btnVoiceJoin.addEventListener('click', () => { joinVoiceChat(); });
+      els.btnVoiceMute.addEventListener('click', () => { toggleVoiceMute(); });
+      els.btnVoiceLeave.addEventListener('click', () => { stopVoiceChat(true); });
+      window.addEventListener('pagehide', () => { flushChatCookie(); });
 
       // Hash change listener
       window.addEventListener('hashchange', () => {
