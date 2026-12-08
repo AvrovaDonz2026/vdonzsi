@@ -3,7 +3,10 @@
 // B's remote tile for A must show A's ID promptly (no re-save by A, no ICE
 // reconnect), even when A's first real outbound ctrl `display-name` send is
 // dropped at the RTCDataChannel.send boundary (transport-level loss; no
-// synthetic app MessageEvents are dispatched).
+// synthetic app MessageEvents are dispatched). The same link must also
+// replay A's device-info (UA/device shown in B's peer tile title): A's first
+// outbound ctrl `device-info` send is dropped the same way and B must still
+// learn A's UA via the request/ack/retry sync.
 //
 // Local only: 127.0.0.1 static server + minimal local relay (Nostr forward),
 // public STUN stripped so only host candidates are used. Run from tests/:
@@ -153,6 +156,22 @@ async function createPage(relayUrl) {
     if (u.startsWith('http://127.0.0.1')) return route.continue();
     return route.abort();
   });
+  // Capture real ctrl channels + count outbound device-info-acks (used by
+  // the malformed-device-info gate check; no synthetic events dispatched).
+  await context.addInitScript(() => {
+    const origSend = RTCDataChannel.prototype.send;
+    RTCDataChannel.prototype.send = function (data) {
+      try {
+        if (this.label === 'ctrl') {
+          window.__vdsCtrlChannels = window.__vdsCtrlChannels || [];
+          if (!window.__vdsCtrlChannels.includes(this)) window.__vdsCtrlChannels.push(this);
+          const m = JSON.parse(data);
+          if (m && m.type === 'device-info-ack') window.__diAckSends = (window.__diAckSends || 0) + 1;
+        }
+      } catch {}
+      return origSend.call(this, data);
+    };
+  });
   const page = await context.newPage();
   page.on('pageerror', (e) => log('pageerror', String((e && e.message) || e)));
   return page;
@@ -161,6 +180,12 @@ async function createPage(relayUrl) {
 async function remoteLabels(page) {
   try {
     return await page.evaluate(() => Array.from(document.querySelectorAll('#videoGrid .video-tile:not(#tile_local) .tile-label')).map((el) => el.textContent || ''));
+  } catch { return null; }
+}
+
+async function remoteTileTitles(page) {
+  try {
+    return await page.evaluate(() => Array.from(document.querySelectorAll('#videoGrid .video-tile:not(#tile_local)')).map((el) => el.title || ''));
   } catch { return null; }
 }
 
@@ -199,11 +224,14 @@ try {
   if (aSaved !== A_NAME) throw new Error('A: saved ID not reflected in input: ' + JSON.stringify(aSaved));
   log('setup', 'A camera on and custom ID saved BEFORE B joins');
 
-  // Transport loss: drop ONLY the first real ctrl `display-name` send from A
-  // at the DataChannel.send boundary. Everything else passes through.
+  // Transport loss: drop ONLY the first real ctrl `display-name` and the
+  // first real ctrl `device-info` send from A at the DataChannel.send
+  // boundary. Everything else passes through.
   await pageA.evaluate(() => {
     window.__dnSends = 0;
     window.__dnDropped = 0;
+    window.__diSends = 0;
+    window.__diDropped = 0;
     const origSend = RTCDataChannel.prototype.send;
     RTCDataChannel.prototype.send = function (data) {
 
@@ -213,11 +241,15 @@ try {
           window.__dnSends++;
           if (!window.__dnDropped) { window.__dnDropped = 1; return; }
         }
+        if (this.label === 'ctrl' && m && m.type === 'device-info') {
+          window.__diSends++;
+          if (!window.__diDropped) { window.__diDropped = 1; return; }
+        }
       } catch {}
       return origSend.call(this, data);
     };
   });
-  log('setup', 'first outbound display-name from A will be dropped at send boundary');
+  log('setup', 'first outbound display-name and device-info from A will be dropped at send boundary');
 
   // ONLY NOW does B open the shared meeting link.
   const pageB = await createPage(relayUrl);
@@ -245,6 +277,62 @@ try {
   if (!dropState || dropState.dropped !== 1) throw new Error('late-join: expected exactly 1 dropped initial display-name, got ' + JSON.stringify(dropState));
   if (dropState.sends < 2) throw new Error('late-join: expected a retry/request-driven resend after the drop, sends=' + dropState.sends);
   log('PASS', 'late joiner B shows A pre-saved ID despite dropped first send (ctrl request/retry sync)');
+
+  // Device-info replay: B's tile for A must carry A's UA in its title even
+  // though A's first device-info send was dropped — recovered via the
+  // device-info request/ack/retry sync on the same ctrl link.
+  {
+    const deadline = Date.now() + 20000;
+    let titles = null;
+    while (Date.now() < deadline) {
+      titles = await remoteTileTitles(pageB);
+      if (titles && titles.some((t) => t.includes('User-Agent:') || /Mozilla\/5\.0/.test(t))) break;
+      await sleep(500);
+    }
+    const diState = await pageA.evaluate(() => ({ sends: window.__diSends || 0, dropped: window.__diDropped || 0 })).catch(() => null);
+    log('assert', `B tile title carries A UA/device after dropped first device-info: ${JSON.stringify(titles)}; A device-info sends=${diState ? diState.sends : '?'} dropped=${diState ? diState.dropped : '?'}`);
+    if (!titles || !titles.some((t) => t.includes('Mozilla/5.0') || t.includes('User-Agent:'))) throw new Error('late-join: B never learned A UA/device info on tile title; last titles=' + JSON.stringify(titles));
+    if (!diState || diState.dropped !== 1) throw new Error('late-join: expected exactly 1 dropped initial device-info, got ' + JSON.stringify(diState));
+    if (diState.sends < 2) throw new Error('late-join: expected a device-info retry/request-driven resend after the drop, sends=' + diState.sends);
+    log('PASS', 'late joiner B shows A UA/device info despite dropped first device-info send (ctrl request/retry sync)');
+  }
+  // Reverse direction on the same link: existing member A must also learn
+  // the newcomer B's UA/device info (both sides announce on ctrl open).
+  {
+    const deadline = Date.now() + 20000;
+    let titles = null;
+    while (Date.now() < deadline) {
+      titles = await remoteTileTitles(pageA);
+      if (titles && titles.some((t) => t.includes('Mozilla/5.0'))) break;
+      await sleep(500);
+    }
+    log('assert', `A tile title carries newcomer B UA/device info: ${JSON.stringify(titles)}`);
+    if (!titles || !titles.some((t) => t.includes('Mozilla/5.0'))) throw new Error('late-join: A never learned newcomer B UA/device info on tile title; last titles=' + JSON.stringify(titles));
+    log('PASS', 'existing member A shows newcomer B UA/device info (both sides announce on ctrl open)');
+  }
+
+  // Malformed device-info must not satisfy the sync gate: with sync already
+  // complete, A sends one malformed device-info on the real ctrl channel.
+  // B must keep its learned UA and must NOT ack the invalid payload
+  // (sanitize-first: no received flag, no ack, retry stays armed).
+  {
+    const acksBefore = await pageB.evaluate(() => window.__diAckSends || 0).catch(() => null);
+    const sent = await pageA.evaluate(() => {
+      const ch = (window.__vdsCtrlChannels || []).find((c) => c.label === 'ctrl' && c.readyState === 'open');
+      if (!ch) return false;
+      ch.send(JSON.stringify({ type: 'device-info', device: { os: 'bogus-os', browser: 42, ua: 123 } }));
+      return true;
+    }).catch(() => false);
+    if (!sent) throw new Error('invalid-device: no open ctrl channel captured on A to send malformed payload');
+    await sleep(2500);
+    const acksAfter = await pageB.evaluate(() => window.__diAckSends || 0).catch(() => null);
+    const titles = await remoteTileTitles(pageB);
+    log('assert', `malformed device-info: B acks before=${acksBefore} after=${acksAfter} titles=${JSON.stringify(titles)}`);
+    if (acksBefore === null || acksAfter === null) throw new Error('invalid-device: ack counter unavailable on B');
+    if (acksAfter !== acksBefore) throw new Error(`invalid-device: B acked malformed device-info (acks ${acksBefore} -> ${acksAfter})`);
+    if (!titles || !titles.some((t) => t.includes('Mozilla/5.0'))) throw new Error('invalid-device: B lost A UA after malformed device-info; titles=' + JSON.stringify(titles));
+    log('PASS', 'malformed device-info not acked and learned UA preserved (sanitize-first gate)');
+  }
 
   // Rebind monotonicity: repeatedly save/clear from A so its per-peer rev
   // climbs above 1, then force a full in-room signaling restart (every peer

@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#EDEAE0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-g2eaLIMT2YxpnrFTOvlcBNFLh16xrBu9eqOR4ADeLzA='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; worker-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-8ym0b9WY47GDyGAhMfHhla5WGs3wJQviDi1RCpy9ZW4='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; worker-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'">
   <title>v.donz.si — 纯静态超高清 WebRTC 多人视频与并发文件传输</title>
   <script src="i18n.js"></script>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23110F0C'/%3E%3Cg fill='none' stroke='%239C3A24' stroke-width='2'%3E%3Ccircle cx='32' cy='32' r='21' opacity='.35'/%3E%3Ccircle cx='32' cy='32' r='13' opacity='.65'/%3E%3Ccircle cx='32' cy='32' r='5' opacity='.9'/%3E%3C/g%3E%3Ccircle cx='32' cy='32' r='2.5' fill='%23D2764F'/%3E%3C/svg%3E">
@@ -1629,6 +1629,8 @@
       const DISPLAY_NAME_MAX_LENGTH = 24;
       const DISPLAY_NAME_SYNC_RETRY_MS = 1500;
       const DISPLAY_NAME_SYNC_MAX_ATTEMPTS = 8;
+      const DEVICE_INFO_SYNC_RETRY_MS = 1500;
+      const DEVICE_INFO_SYNC_MAX_ATTEMPTS = 8;
       const USER_AGENT_MAX_LENGTH = 200;
       // Manual code envelope: 'VD1' magic + version byte + flags byte + CRC32 + deflate-raw/base64 payload
       const MANUAL_CODE_PREFIX = 'VD1:';
@@ -2606,8 +2608,11 @@
           watchdog: null,
           disconnectTimer: null, // Sustained-ICE-disconnected grace timer; armed on 'disconnected', cancelled on recovery/cleanup
           device: null, // Self-reported coarse receiver device: { os, browser, app }
-          deviceSent: false, // env 'device-info' sent on this ctrl channel
+          deviceSent: false, // latest 'device-info' accepted by send() on this ctrl channel (sync below owns retries)
           deviceInfoReceived: false,
+          deviceInfoAcked: false,
+          deviceInfoSyncTimer: null,
+          deviceInfoSyncAttempts: 0,
           remoteDisplayName: previousSession ? previousSession.remoteDisplayName || null : null,
           remoteDisplayNameRev: previousSession ? (previousSession.remoteDisplayNameRev ?? null) : null,
           remoteDisplayNameReceived: previousSession ? !!previousSession.remoteDisplayNameReceived : false,
@@ -2660,7 +2665,9 @@
             // latest saved display name is re-sent idempotently on every
             // connect/recovery. No delivery is claimed beyond dcCtrl.send.
             broadcastDisplayName();
+            broadcastDeviceInfo();
             scheduleDisplayNameSync(session);
+            scheduleDeviceInfoSync(session);
           } else if (st === 'failed') {
             clearTimeout(session.watchdog);
             clearTimeout(session.disconnectTimer);
@@ -2805,6 +2812,7 @@
         clearTimeout(session.viewQualityTimer);
         clearTimeout(session.disconnectTimer);
         clearTimeout(session.displayNameSyncTimer);
+        clearTimeout(session.deviceInfoSyncTimer);
         // Trickle ownership dies with the bound session: stop scheduled
         // flushes and queued applies so nothing lingers or replays.
         if (session.pc && session.pc._trickle) teardownTrickle(session.pc);
@@ -2983,6 +2991,10 @@
           if (!isCurrentPeerSession(session)) return;
           updateFileChannelBadge();
           sendDeviceInfo(session);
+          sendDeviceInfoSyncRequest(session);
+          deviceInfoNoteSent(session);
+          session.deviceInfoSyncAttempts = 0;
+          scheduleDeviceInfoSync(session);
           sendDisplayNameSyncRequest(session);
           sendDisplayName(session);
           session.displayNameSyncAttempts = 0;
@@ -3055,25 +3067,12 @@
             handleDisplayNameAck(session, msg);
           } else if (msg.type === 'display-name') {
             handleDisplayName(session, msg);
+          } else if (msg.type === 'device-info-request') {
+            sendDeviceInfoSyncRequestReply(session);
+          } else if (msg.type === 'device-info-ack') {
+            handleDeviceInfoAck(session);
           } else if (msg.type === 'device-info') {
-            session.deviceInfoReceived = true;
-            session.device = sanitizeDeviceInfo(msg.device);
-            session.remoteUA = session.device && session.device.ua ? session.device.ua : null;
-            updateRemoteTileLabel(session);
-            if (state.mode === 'view') {
-              renderViewQualityControls();
-              if (state.selectedViewPeerId === session.remotePeerId) {
-                const preference = getViewQualityPreference(session.remotePeerId);
-                if (!session.device?.capabilities?.includes(VIEWER_QUALITY_CAPABILITY)) {
-                  clearTimeout(session.viewQualityTimer);
-                  preference.status = 'unsupported';
-                  renderViewQualityControls();
-                } else if (preference.status === 'waiting') {
-                  sendViewerQualityRequest(session);
-                }
-              }
-            }
-            renderReceiverMonitors();
+            handleDeviceInfoReceived(session, msg);
           } else if (msg.type === 'file-meta') {
             // Harden peer-supplied metadata before ANY allocation: the sender
             // is authenticated only as "some room peer", so seq/size/counts/
@@ -3170,14 +3169,88 @@
       }
 
       function sendDeviceInfo(session) {
-        if (!session.dcCtrl || session.dcCtrl.readyState !== 'open' || session.deviceSent) return;
-        session.deviceSent = true;
+        if (!session.dcCtrl || session.dcCtrl.readyState !== 'open') return false;
         try {
           const device = localDeviceInfo();
           device.ua = sanitizeUserAgent(navigator.userAgent || '') || undefined;
           if (state.mode === 'push' || state.mode === 'file') device.capabilities = [VIEWER_QUALITY_CAPABILITY];
           session.dcCtrl.send(JSON.stringify({ type: 'device-info', device }));
-        } catch (_) { session.deviceSent = false; }
+          session.deviceSent = true;
+          return true;
+        } catch (_) { session.deviceSent = false; return false; }
+      }
+      function sendDeviceInfoSyncRequest(session) {
+        if (!session || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
+        try { session.dcCtrl.send(JSON.stringify({ type: 'device-info-request' })); } catch (_) {}
+      }
+      function sendDeviceInfoSyncRequestReply(session) {
+        // A request can arrive before this side's own open-edge announce (or
+        // after a dropped one): always re-send the current snapshot. The
+        // receiver applies it idempotently and acks the latest send.
+        if (sendDeviceInfo(session)) deviceInfoNoteSent(session);
+      }
+      function deviceInfoNoteSent(session) {
+        session.deviceInfoAcked = false;
+        maybeFinishDeviceInfoSync(session);
+      }
+      function maybeFinishDeviceInfoSync(session) {
+        if (session.deviceInfoAcked && session.deviceInfoReceived) stopDeviceInfoSync(session);
+      }
+      function handleDeviceInfoReceived(session, msg) {
+        const device = sanitizeDeviceInfo(msg.device);
+        if (!device) return;
+        session.deviceInfoReceived = true;
+        session.device = device;
+        session.remoteUA = device.ua ? device.ua : null;
+        updateRemoteTileLabel(session);
+        if (state.mode === 'view') {
+          renderViewQualityControls();
+          if (state.selectedViewPeerId === session.remotePeerId) {
+            const preference = getViewQualityPreference(session.remotePeerId);
+            if (!device.capabilities.includes(VIEWER_QUALITY_CAPABILITY)) {
+              clearTimeout(session.viewQualityTimer);
+              preference.status = 'unsupported';
+              renderViewQualityControls();
+            } else if (preference.status === 'waiting') {
+              sendViewerQualityRequest(session);
+            }
+          }
+        }
+        renderReceiverMonitors();
+        try { session.dcCtrl.send(JSON.stringify({ type: 'device-info-ack' })); } catch (_) {}
+        maybeFinishDeviceInfoSync(session);
+      }
+      function handleDeviceInfoAck(session) {
+        session.deviceInfoAcked = true;
+        maybeFinishDeviceInfoSync(session);
+      }
+      function stopDeviceInfoSync(session) {
+        if (session && session.deviceInfoSyncTimer) {
+          clearTimeout(session.deviceInfoSyncTimer);
+          session.deviceInfoSyncTimer = null;
+        }
+      }
+      function scheduleDeviceInfoSync(session) {
+        if (!session || !isCurrentPeerSession(session)) return;
+        stopDeviceInfoSync(session);
+        if (session.deviceInfoAcked && session.deviceInfoReceived) return;
+        const attemptSync = () => {
+          session.deviceInfoSyncTimer = null;
+          if (!isCurrentPeerSession(session)) return;
+          if (session.deviceInfoAcked && session.deviceInfoReceived) return;
+          if (!session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
+          session.deviceInfoSyncAttempts = (session.deviceInfoSyncAttempts || 0) + 1;
+          sendDeviceInfoSyncRequest(session);
+          if (sendDeviceInfo(session)) deviceInfoNoteSent(session);
+          if (session.deviceInfoSyncAttempts >= DEVICE_INFO_SYNC_MAX_ATTEMPTS) return;
+          session.deviceInfoSyncTimer = setTimeout(attemptSync, DEVICE_INFO_SYNC_RETRY_MS);
+        };
+        session.deviceInfoSyncTimer = setTimeout(attemptSync, DEVICE_INFO_SYNC_RETRY_MS);
+      }
+      function broadcastDeviceInfo() {
+        state.peers.forEach((session) => {
+          if (sendDeviceInfo(session)) deviceInfoNoteSent(session);
+        });
       }
       function sanitizeDisplayName(raw) {
         if (typeof raw !== 'string') return '';
