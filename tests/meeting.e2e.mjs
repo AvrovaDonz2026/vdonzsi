@@ -181,7 +181,7 @@ function startRelay() {
 
 // ---------------- instrumentation (pass-through; local mode strips public STUN) ----------------
 function vdsInstrument({ local, selfIp, ipByUfrag } = {}) {
-  const V = { pcs: [], captures: [], fileSend: null };
+  const V = { pcs: [], captures: [], fileSend: null, fileIceReceived: 0, recvCandAt: new Map(), emitCandTrace: new Map() };
   window.__vds = V;
   try {
     const OrigPC = window.RTCPeerConnection;
@@ -229,13 +229,162 @@ function vdsInstrument({ local, selfIp, ipByUfrag } = {}) {
         return out;
       } catch { return report; }
     };
+    const hashOf = (s) => {
+      const str = String(s || '');
+      let x = 0x811c9dc5;
+      for (let i = 0; i < str.length; i++) { x ^= str.charCodeAt(i); x = Math.imul(x, 0x01000193); }
+      return (x >>> 0).toString(16);
+    };
+    const candStrOf = (c) => {
+      try {
+        if (!c) return '';
+        if (typeof c === 'string') return c;
+        if (typeof c.candidate === 'string') return c.candidate;
+      } catch {}
+      return '';
+    };
+    const traceDc = (dc) => {
+      try {
+        if (!dc || dc.__vdsTraced) return;
+        dc.__vdsTraced = true;
+        dc.addEventListener('message', (ev) => {
+          try {
+            if (typeof ev.data !== 'string' || !ev.data.includes('file-pc-ice')) return;
+            const msg = JSON.parse(ev.data);
+            if (!msg || msg.type !== 'file-pc-ice') return;
+            V.fileIceReceived++;
+            V.recvCandAt.set(candStrOf(msg.candidate), Date.now());
+            if (V.recvCandAt.size > 64) V.recvCandAt.delete(V.recvCandAt.keys().next().value);
+          } catch {}
+        });
+      } catch {}
+    };
     function PCWrapper(cfg, ...rest) {
       let useCfg = cfg;
       if (local && cfg && typeof cfg === 'object') { useCfg = { ...cfg, iceServers: [] }; }
       const pc = new OrigPC(useCfg, ...rest);
+      const trace = {
+        idx: V.pcs.length, createdAt: Date.now(),
+        emitted: 0, firstEmittedAt: null, lastEmittedAt: null, endOfCandidates: 0, emittedHashes: [],
+        sent: 0, lastSentAt: null,
+        gatheringAt: null, gatherCompleteAt: null, candErrorCount: 0, lastCandErrorCode: null,
+        localDescAt: null, localDescType: null, localUfragHash: null,
+        remoteDescAt: null, remoteDescType: null, remoteUfragHash: null,
+        addIceApplied: 0, addIceRejected: 0, firstAppliedAt: null, addIceErrorNames: [], appliedHashes: [],
+        closedAt: null, closeCount: 0, hasFileChannel: false
+      };
+      try { pc.__vdsTrace = trace; } catch {}
       try {
         const origGetStats = pc.getStats.bind(pc);
         pc.getStats = async (...a) => rewriteStats(pc, await origGetStats(...a));
+      } catch {}
+      try {
+        pc.addEventListener('icecandidate', (ev) => {
+          try {
+            if (!ev.candidate) { trace.endOfCandidates++; return; }
+            const cs = candStrOf(ev.candidate);
+            trace.emitted++;
+            const now = Date.now();
+            if (!trace.firstEmittedAt) trace.firstEmittedAt = now;
+            trace.lastEmittedAt = now;
+            trace.emittedHashes.push(hashOf(cs));
+            if (cs) V.emitCandTrace.set(cs, trace);
+          } catch {}
+        });
+        pc.addEventListener('icecandidateerror', (ev) => {
+          try {
+            trace.candErrorCount++;
+            trace.lastCandErrorCode = (ev && typeof ev.errorCode === 'number') ? ev.errorCode : null;
+          } catch {}
+        });
+        pc.addEventListener('icegatheringstatechange', () => {
+          try {
+            const now = Date.now();
+            if (pc.iceGatheringState === 'gathering' && !trace.gatheringAt) trace.gatheringAt = now;
+            if (pc.iceGatheringState === 'complete' && !trace.gatherCompleteAt) trace.gatherCompleteAt = now;
+          } catch {}
+        });
+        pc.addEventListener('datachannel', (ev) => {
+          try {
+            if (ev.channel && String(ev.channel.label || '').startsWith('file-')) trace.hasFileChannel = true;
+            traceDc(ev.channel);
+          } catch {}
+        });
+      } catch {}
+      try {
+        const origCreateDataChannel = pc.createDataChannel.bind(pc);
+        pc.createDataChannel = (...a) => {
+          const dc = origCreateDataChannel(...a);
+          try {
+            if (String(a[0] || '').startsWith('file-')) trace.hasFileChannel = true;
+            traceDc(dc);
+          } catch {}
+          return dc;
+        };
+      } catch {}
+      try {
+        const origSetLocal = pc.setLocalDescription.bind(pc);
+        pc.setLocalDescription = (...a) => {
+          const p = origSetLocal(...a);
+          try {
+            p.then(() => {
+              try {
+                trace.localDescAt = Date.now();
+                trace.localDescType = (a[0] && a[0].type) || (pc.localDescription && pc.localDescription.type) || null;
+                const uf = ufragOf(pc.localDescription && pc.localDescription.sdp);
+                if (uf) trace.localUfragHash = hashOf(uf);
+              } catch {}
+            }).catch(() => {});
+          } catch {}
+          return p;
+        };
+      } catch {}
+      try {
+        const origSetRemote = pc.setRemoteDescription.bind(pc);
+        pc.setRemoteDescription = (...a) => {
+          const p = origSetRemote(...a);
+          try {
+            p.then(() => {
+              try {
+                trace.remoteDescAt = Date.now();
+                trace.remoteDescType = (a[0] && a[0].type) || (pc.remoteDescription && pc.remoteDescription.type) || null;
+                const uf = ufragOf(pc.remoteDescription && pc.remoteDescription.sdp);
+                if (uf) trace.remoteUfragHash = hashOf(uf);
+              } catch {}
+            }).catch(() => {});
+          } catch {}
+          return p;
+        };
+      } catch {}
+      try {
+        const origAddIce = pc.addIceCandidate.bind(pc);
+        pc.addIceCandidate = (...a) => {
+          const cs = candStrOf(a[0]);
+          const p = origAddIce(...a);
+          try {
+            p.then(() => {
+              try {
+                trace.addIceApplied++;
+                if (!trace.firstAppliedAt) trace.firstAppliedAt = Date.now();
+                if (cs) trace.appliedHashes.push(hashOf(cs));
+              } catch {}
+            }).catch((err) => {
+              try {
+                trace.addIceRejected++;
+                trace.addIceErrorNames.push(String((err && err.name) || 'Error'));
+              } catch {}
+            });
+          } catch {}
+          return p;
+        };
+      } catch {}
+      try {
+        const origClose = pc.close.bind(pc);
+        pc.close = (...a) => {
+          trace.closeCount++;
+          if (!trace.closedAt) trace.closedAt = Date.now();
+          return origClose(...a);
+        };
       } catch {}
       try { V.pcs.push(pc); } catch {}
       return pc;
@@ -247,6 +396,15 @@ function vdsInstrument({ local, selfIp, ipByUfrag } = {}) {
     const os = RTCDataChannel.prototype.send;
     RTCDataChannel.prototype.send = function (data) {
       const result = os.call(this, data);
+      try {
+        if (typeof data === 'string' && data.includes('file-pc-ice')) {
+          const msg = JSON.parse(data);
+          if (msg && msg.type === 'file-pc-ice' && msg.candidate) {
+            const t = V.emitCandTrace && V.emitCandTrace.get(msg.candidate.candidate || '');
+            if (t) { t.sent++; t.lastSentAt = Date.now(); }
+          }
+        }
+      } catch {}
       try {
         let n = 0;
         if (data instanceof ArrayBuffer) n = data.byteLength;
@@ -639,7 +797,41 @@ async function stage3Snapshot(p) {
           const hasMedia = trx.some((t) => t.sender.track || t.receiver.track);
           entry.kind = trx.length === 0 ? 'file' : (hasMedia ? 'media' : 'file');
         } catch {}
-        if (entry.kind !== 'file') continue;
+        let trace = null;
+        try { trace = pc.__vdsTrace || null; } catch {}
+        if (entry.kind !== 'file' && !(trace && trace.hasFileChannel)) continue;
+        if (trace) {
+          const rel = (t) => (t == null ? null : t - trace.createdAt);
+          entry.trace = {
+            pcIndex: trace.idx,
+            ageMs: Date.now() - trace.createdAt,
+            emitted: trace.emitted,
+            firstEmittedDelayMs: rel(trace.firstEmittedAt),
+            lastEmittedDelayMs: rel(trace.lastEmittedAt),
+            endOfCandidates: trace.endOfCandidates,
+            sent: trace.sent,
+            lastSentDelayMs: rel(trace.lastSentAt),
+            gatheringDelayMs: rel(trace.gatheringAt),
+            gatherCompleteDelayMs: rel(trace.gatherCompleteAt),
+            candErrorCount: trace.candErrorCount,
+            lastCandErrorCode: trace.lastCandErrorCode,
+            localDescDelayMs: rel(trace.localDescAt),
+            localDescType: trace.localDescType,
+            remoteDescDelayMs: rel(trace.remoteDescAt),
+            remoteDescType: trace.remoteDescType,
+            localUfragHash: trace.localUfragHash,
+            remoteUfragHash: trace.remoteUfragHash,
+            addIceApplied: trace.addIceApplied,
+            addIceRejected: trace.addIceRejected,
+            firstAppliedDelayMs: rel(trace.firstAppliedAt),
+            addIceErrorNames: trace.addIceErrorNames.slice(0, 4),
+            appliedHashes: trace.appliedHashes.slice(0, 8),
+            emittedHashes: trace.emittedHashes.slice(0, 8),
+            closed: trace.closeCount > 0,
+            closedDelayMs: rel(trace.closedAt),
+            closeCount: trace.closeCount
+          };
+        }
         try {
           const rep = await pc.getStats();
           const cand = new Map(); let sel = null;
@@ -661,13 +853,35 @@ async function stage3Snapshot(p) {
         entry.dataChannels = entry.dataChannels.slice(0, 16);
         pcs.push(entry);
       }
-      return { badgeText, pcs };
+      const recvCandHashes = [];
+      try {
+        const m = window.__vds && window.__vds.recvCandAt;
+        if (m) for (const cs of m.keys()) {
+          let x = 0x811c9dc5;
+          const str = String(cs || '');
+          for (let i = 0; i < str.length; i++) { x ^= str.charCodeAt(i); x = Math.imul(x, 0x01000193); }
+          recvCandHashes.push((x >>> 0).toString(16));
+        }
+      } catch {}
+      return { badgeText, pcs, fileIceReceived: (window.__vds && window.__vds.fileIceReceived) || 0, recvCandHashes: recvCandHashes.slice(0, 32) };
     }), 5000);
     if (!snap) return null;
     return {
       badgeText: snap.badgeText == null ? null : sanitize(snap.badgeText),
+      fileIceReceived: typeof snap.fileIceReceived === 'number' ? snap.fileIceReceived : 0,
+      recvCandHashes: (snap.recvCandHashes || []).slice(0, 32).map((h) => sanitize(String(h))),
       pcs: (snap.pcs || []).map((pc) => ({
         ...pc,
+        trace: pc.trace ? {
+          ...pc.trace,
+          localDescType: pc.trace.localDescType ? sanitize(String(pc.trace.localDescType)) : null,
+          remoteDescType: pc.trace.remoteDescType ? sanitize(String(pc.trace.remoteDescType)) : null,
+          localUfragHash: pc.trace.localUfragHash ? sanitize(String(pc.trace.localUfragHash)) : null,
+          remoteUfragHash: pc.trace.remoteUfragHash ? sanitize(String(pc.trace.remoteUfragHash)) : null,
+          addIceErrorNames: (pc.trace.addIceErrorNames || []).map((n) => sanitize(String(n))),
+          appliedHashes: (pc.trace.appliedHashes || []).map((h) => sanitize(String(h))),
+          emittedHashes: (pc.trace.emittedHashes || []).map((h) => sanitize(String(h)))
+        } : null,
         dataChannels: (pc.dataChannels || []).map((d) => ({ ...d, label: sanitize(d.label) }))
       }))
     };
