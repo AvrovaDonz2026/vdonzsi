@@ -108,6 +108,7 @@ flowchart LR
 
 - 分辨率/帧率是请求目标（`ideal` 约束），实际值以 `track.getSettings()` 回读为准并显示；支持时用 `applyConstraints()` 原地调整当前摄像头/屏幕轨道，不重建流。
 - 屏幕共享自动把"画面优化"切到 `detail`、摄像头切到 `motion`（`contentHint`）；编码偏好（自动/AV1/VP9/H.264）通过 `setCodecPreferences` 在协商时设置，**不是热切换**，下次协商/轨道接续时生效。
+- 摄像头镜像只对本机预览元素应用 CSS 水平翻转，不改变发送给对端的 `MediaStreamTrack`；屏幕共享不应用该效果。
 
 ### 6.2 协商与发送上限
 
@@ -164,6 +165,7 @@ CSP 与字体隐私：页面不加载 Google Fonts 或任何第三方样式/字�
 ## 10. 测试与验证边界
 
 - 本地端到端测试在 [`tests/meeting.e2e.mjs`](./tests/meeting.e2e.mjs)：默认在本机回环启动静态服务 + 一台本地中继替身（同一进程同时实现最小 Nostr 转发与最小 Tracker `announce` 转发），真实 Chromium（假摄像头、真实标签页屏幕捕获）。主剧本走 **Nostr 路径的四人房**：四人入房、屏幕共享、双文件并发与校验和比对六次下载、文件通道中断后接收记录显示失败。本地专属追加剧本（仅未设 `VDS_BASE_URL` 时）走 **Tracker 路径的双人房**：把 `v_donz_si_trackers_v2` 指向本地中继替身、新开 Tracker 房间，发送端依次摄像头 → 屏幕共享（品红标签页）→ 返回摄像头（`trackerSwitch`，接收端断言帧持续前进、品红标记出现后消失、发送端轨道与本地预览同源），同一会话续跑关闭首条文件通道的回归（`trackerClosedLane`：两端终局失败不假成功、恢复文件与零字节文件校验和）。本地剧本还通过合成 `MessageEvent` 覆盖畸形 `file-meta`/分片拒绝、接收端本地 ID 与精确分片收齐，首页信令选择对三条分享链接的刷新，以及 CSP 内嵌脚本哈希的精确匹配；本地外网被阻断且公共 STUN 被剥离，因此只验证回环主机候选，**不证明公共 Tracker / MQTT / Nostr 节点可用性或 NAT 穿透**。
+  本地剧本另断言本机摄像头预览镜像开关（默认关闭、只翻转本机预览、远端瓦片不镜像、屏幕共享时禁用）。
 - CI（[`.github/workflows/ci.yml`](./.github/workflows/ci.yml)）：PR 与推到 `main` 只跑这条本机回环 Browser E2E（Node 22），不依赖公网基础设施；「Production smoke」是独立检查，只能在 Actions 里手动触发或由每日定时运行，它把主剧本指向生产站 `https://v.donz.si/`（`trackerSwitch`/`trackerClosedLane` 仅 `!LIVE`，Production smoke 跳过），走公共自动信令——只证明当次生产流程能找到一条可用路径完成端到端握手，不逐一证明每个公共 Tracker / MQTT / Nostr 节点的健康；失败不会拦截合入，也不需要任何生产密钥。
 - 公共路径边界：本地剧本里的 Tracker 与 Nostr 都走回环替身，MQTT 与手动码流程不在本地自动化覆盖内；任何单个公共节点的可用性都不由 Production smoke 逐个背书，仍需按需人工确认；不做真实设备矩阵测试，实际采集分辨率/帧率与编解码器支持以运行时统计回读为准。
 

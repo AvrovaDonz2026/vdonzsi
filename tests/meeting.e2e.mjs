@@ -1119,6 +1119,43 @@ try {
     capture: 'fake camera/mic device (TEST INPUT)'
   };
   log('stage1', 'PASS 12 directions with dims + advancing frames: ' + snapSummary(frames1.cur));
+  {
+    const initialMirrorState = await Promise.all(parts.map((p) => p.page.evaluate(() => {
+      const button = document.querySelector('#btnMirrorCam');
+      const video = document.querySelector('#tile_local video');
+      return {
+        disabled: button ? button.disabled : null,
+        pressed: button ? button.getAttribute('aria-pressed') : null,
+        transform: video ? getComputedStyle(video).transform : null
+      };
+    })));
+    if (initialMirrorState.some((s) => s.disabled !== false || s.pressed !== 'false' || s.transform !== 'none')) {
+      throw new Error('camera-mirror: expected an available, off-by-default local preview toggle: ' + JSON.stringify(initialMirrorState));
+    }
+    await p1.page.click('#btnMirrorCam');
+    const mirrored = await p1.page.evaluate(() => ({
+      pressed: document.querySelector('#btnMirrorCam')?.getAttribute('aria-pressed'),
+      localTransform: getComputedStyle(document.querySelector('#tile_local video')).transform,
+      remoteTransforms: Array.from(document.querySelectorAll('#videoGrid .video-tile:not(#tile_local) video'))
+        .map((video) => getComputedStyle(video).transform)
+    }));
+    if (mirrored.pressed !== 'true' || mirrored.localTransform !== 'matrix(-1, 0, 0, 1, 0, 0)' ||
+      mirrored.remoteTransforms.some((transform) => transform !== 'none')) {
+      throw new Error('camera-mirror: toggle did not mirror only the local preview: ' + JSON.stringify(mirrored));
+    }
+    await p1.page.click('#btnMirrorCam');
+    await p3.page.click('#btnMirrorCam');
+    const restored = await p1.page.evaluate(() => ({
+      pressed: document.querySelector('#btnMirrorCam')?.getAttribute('aria-pressed'),
+      transform: getComputedStyle(document.querySelector('#tile_local video')).transform
+    }));
+    const retained = await p3.page.evaluate(() => document.querySelector('#btnMirrorCam')?.getAttribute('aria-pressed'));
+    if (restored.pressed !== 'false' || restored.transform !== 'none' || retained !== 'true') {
+      throw new Error('camera-mirror: toggle did not restore / retain selected state: ' + JSON.stringify({ restored, retained }));
+    }
+    evidence.phases.cameraMirror = { defaultOff: true, localPreviewMirrored: true, remoteTilesUnmirrored: true, toggleReversible: true };
+    log('camera-mirror', 'PASS local preview mirrored while remote tile transforms stay unchanged');
+  }
   // Pre-join name regression: P1 saved its name before P2-P4 navigated;
   // poll each later joiner until P1's remote tile label carries it.
   {
@@ -1205,6 +1242,20 @@ try {
     const live = !!(tile && tile.srcObject && tile.srcObject.getVideoTracks().some((t) => t.readyState === 'live'));
     return capOk && live;
   }, null, { polling: 250, timeout: BUDGET.markers })));
+  const screenMirrorState = await parts[2].page.evaluate(() => {
+    const button = document.querySelector('#btnMirrorCam');
+    const video = document.querySelector('#tile_local video');
+    return {
+      disabled: button ? button.disabled : null,
+      pressed: button ? button.getAttribute('aria-pressed') : null,
+      transform: video ? getComputedStyle(video).transform : null
+    };
+  });
+  if (screenMirrorState.disabled !== true || screenMirrorState.pressed !== 'true' || screenMirrorState.transform !== 'none') {
+    throw new Error('camera-mirror screen-share: camera mirror must not affect a screen source: ' + JSON.stringify(screenMirrorState));
+  }
+  evidence.phases.cameraMirror.screenShare = { controlDisabled: true, screenUnmirrored: true };
+  log('camera-mirror', 'PASS screen sharing stays unmirrored and disables the camera toggle');
   await Promise.all(parts.slice(2).map((pp) => pp.page.bringToFront()));
   log('stage2', 'P3/P4 sender app pages foregrounded after native capture + local preview');
   const has = (s, k) => s.remote.some((r) => r[k] > 0.35);
