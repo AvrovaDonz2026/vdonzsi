@@ -1,159 +1,175 @@
 # v.donz.si 架构设计文档
 
-> **定位**：100% 纯静态托管、零自建后端、零中继带宽成本的 VDO.Ninja 风格多人超高清 WebRTC 视频房、OBS 导播推流与 P2P 并发文件快传工具。
+> 定位：纯静态托管的浏览器直连工具——多人视频房、OBS 观看端与 P2P 文件传输。没有自建后端、没有媒体中继；公共节点只帮浏览器彼此找到对方，音视频与文件不经过它们。本文只记录代码实际实现的设计与边界；操作说明见 [README](./README.md)。
 
-## 1. 核心设计原则与取舍
+## 1. 设计原则与取舍
 
-| 维度 | 设计决策 | 理由 | 
-| ----- | ----- | ----- | 
-| **部署形态** | 静态四件套（`index.html`、`i18n.js`、`signaling.js`、`vendor/`，零构建） | 新房间默认自动并行会用到 `signaling.js` 与其自带资源；`i18n.js` 负责界面中英文切换。四件套一起放到 HTTPS 静态托管并保持相对路径。Tracker 单独路径仍只用页面本身。 |
-| **信令机制** | 新房间默认三路并行握手（多 Tracker 加 MQTT 加 Nostr） | 新链接默认带 `&signal=auto` 并同时打开三条信令。任意一条可用就能完成握手，旧链接不带参数时仍走多 Tracker。手动码保持独立路径不参与并行。 |
-| **房间隐私** | 10 词助记密钥（256 词库 / 80-bit 熵）存入 URL `#hash` | 兼顾高熵防碰撞与口播/手输可读性（自动兼容空格与连字符）；Hash 不发往静态托管服务器，本地归一化后 SHA-1 哈希为 `info_hash` 再上公网 Tracker。 | 
-| **NAT 穿透策略** | 仅公共 STUN，**禁用 TURN**，失败显式报错 | 保持绝对零服务器带宽成本；15 秒 ICE Watchdog 超时或 `failed` 时明确提示“P2P 直连失败”及本地候选诊断。 | 
-| **多人视频与高码率** | Full-Mesh 多人自适应宫格 + SDP Munging + `RTCRtpSender` 热调参 | 房间内多人全互联同屏（支持单人聚焦与 OBS 多人纯净宫格），最高支持 50 Mbps 推流与 510 kbps 立体声 Opus 音频。 | 
-| **文件传输** | 独立 `filePc` + 4 路并发 `RTCDataChannel` + 64KB 切片背压 | 音视频与文件拥有各自独立的 `RTCPeerConnection` 与拥塞控制；文件切片跨 4 条通道并发条带化传输，不抢占视频带宽且消除队头阻塞。 | 
+| 维度 | 决策 | 理由与代价 |
+| --- | --- | --- |
+| 部署形态 | 静态文件，零构建 | `index.html` + `i18n.js` + 按需加载的 `signaling.js` 与 `vendor/`。托管方只发静态资源，不参与房间逻辑。 |
+| 信令机制 | 四种可选路径：自动并行、多 Tracker、MQTT、Nostr，另有独立的手动码 | 任一公共信令都可能不可用或被网络屏蔽，多路径让新手链接默认自动并行也能完成握手。手动码完全离线、自成一条路径，不与自动并行混用。 |
+| 房间隐私 | 房间密钥是 10 词助记词（词表 256 词，名义 80 bit 选择熵），只放在 URL `#hash` 里 | 静态托管服务器看不到 hash；但任何拿到链接的人都能进房，链接本身就是凭证。 |
+| NAT 穿透 | 只有公共 STUN，**没有 TURN** | 不引入中继带宽成本；代价是对称型 NAT / 严格防火墙下可能直连失败，页面超时后显式报错并给出本地候选诊断，不无限等待。 |
+| 多人视频 | Full-Mesh：每位成员与其他成员各一条媒体连接 | 实现简单、延迟低；连接数随人数增长，大房间受各端上行与浏览器能力限制，没有服务端扇出。 |
+| 文件传输 | 独立的 `filePc` + 4 条二进制通道，与媒体连接隔开 | 文件突发流量不挤占视频的拥塞控制；代价是每对端多一条连接与内存重组缓冲。 |
+| 码率 | 协商时把 SDP 上限固定在最高档，发送端再用 `RTCRtpSender` 参数做实时上限 | 切换上限不用重新协商；上限只是发送侧限制，不代表实测速率。 |
 
-## 2. 系统整体架构
+明确不支持：TURN 中继、服务端混流/转发（SFU）、大文件流式落盘（接收端在内存组装，见第 7 节）、对称型 NAT 穿透承诺。
 
-整个应用只在浏览器端运行。信令节点参与发现与 SDP 交换并在房间存续期间维持可用性。Tracker 路径靠周期补发维护发现，MQTT 与 Nostr 靠 presence 心跳维持发现。建立直连后音视频帧与文件分片走端到端加密通道（DTLS-SRTP / SCTP）。
+## 2. 系统架构
 
-```
+```mermaid
 flowchart LR
-    subgraph Push["推流端 Browser (#push=随机密钥&signal=auto)"]
-        Cap["媒体采集<br/>4K/60fps · Pro Audio"]
-        FileA["文件分片队列<br/>64KB + 背压流控"]
-        SigA["并行信令引擎<br/>hello / offer / answer"]
+    subgraph Client["浏览器页面（全部逻辑在此）"]
+        UI["界面与语言 i18n"]
+        Peer["Peer 会话<br/>mediaPc + ctrl 通道"]
+        FilePc["filePc + 4 条文件通道"]
+        Sig["信令引擎（按模式选路径）"]
     end
-
-    subgraph PublicInfra["公共节点（仅信令）"]
-        T1["WSS Tracker<br/>多节点并行"]
-        MQ["MQTT over WSS<br/>加密 topic"]
-        NO["Nostr 中继<br/>加密事件"]
-        STUN["公共 STUN<br/>Google / Cloudflare"]
+    subgraph Public["公共节点（仅信令，不转发媒体/文件）"]
+        T["WSS Tracker"]
+        M["MQTT over WSS"]
+        N["Nostr 中继"]
+        S["公共 STUN"]
     end
-
-    subgraph View["拉流端 / OBS 浏览器源 (#view=随机密钥&clean=1&signal=auto)"]
-        Player["纯净全屏播放器<br/>实时码率/RTT遥测"]
-        FileB["分片重组与自动保存"]
-        SigB["并行信令引擎"]
-    end
-
-    SigA <-->|"SDP Offer / Answer"| T1
-    SigA <-->|"加密信封"| MQ
-    SigA <-->|"加密事件"| NO
-    T1 <--> SigB
-    MQ <--> SigB
-    NO <--> SigB
-
-    SigA -.->|"探测公网映射 IP:Port"| STUN
-    SigB -.->|"探测公网映射 IP:Port"| STUN
-
-    Cap ===|"SRTP 超高码率音视频直连 (最高 50 Mbps)"| Player
-    FileA <===>|"独立 filePc · 4 路并发二进制通道 (file-0~3)"| FileB
-
-
+    PeerB["对方浏览器<br/>同一套页面逻辑"]
+    Sig -->|"任一可用节点即可"| T
+    Sig -->|"AES-GCM 加密封包"| M
+    Sig -->|"AES-GCM 加密封包"| N
+    S -.->|"候选发现"| Peer
+    Peer ===>"DTLS-SRTP 音视频"| PeerB
+    FilePc ===>"SCTP 文件分片"| PeerB
 ```
 
-## 3. 核心模块实现思路
+运行时边界：
 
-### 3.1 多 Tracker 并行无服务器信令
+- **页面本体**：`index.html` 同步加载 `i18n.js`（`window.VDonzI18n`，浏览器语言优先、手动选择只存本机）。界面字体经 Google Fonts 异步加载（`media=print` 切换手法），加载失败不影响功能。
+- **旁路模块**：`signaling.js` 与 `vendor/`（MQTT 客户端、noble curves、二维码生成）只由自动并行 / MQTT / Nostr 与手动二维码**动态导入**。模块加载失败时对应模式报错并可重试，纯 Tracker 模式不受影响。
+- **没有构建步骤、没有后端状态**：房间状态只存在于各浏览器页面内；刷新页面即离开房间。
 
-浏览器无法直接访问传统 UDP BitTorrent Tracker，因此采用 WebTorrent 协议扩展的 **WebSocket Tracker（`wss://`）**：
+## 3. 身份与寻址
 
-1. **房间隔离**：将用户房间密钥加上命名空间前缀 `v-donz-si-v1:<roomId>`，使用 WebCrypto `SHA-1` 计算出 20 字节二进制 `info_hash`。
+- **Hash 路由**：`#push=`（推流/会议）、`#view=`（观看，`clean=1` 为纯净模式）、`#file=`（文件模式），可带 `signal=auto|tracker|mqtt|nostr|manual`。房间 hash 缺 `signal` 时按旧版多 Tracker 路径走（首页下拉的自动选择不被 URL 覆盖）。不带 `push/view/file` 的 hash 回到首页。`push`/`file` 的密钥为空时自动生成新助记词；`parseHash` 对空 `view` 仅得空房间、随后 `enterMode` 生成新助记词——点「进入观看端」按钮时才有先填密钥的校验（见 README）。
+- **房间密钥**：`crypto.getRandomValues` 从 256 词表取 10 词连字符连接；输入时归一化（小写，空格/下划线折叠为连字符），手输与口播都可恢复同一房间。
+- **房间在各路径上的派生**（都从归一化密钥出发，改密钥即改房间）：
+  - Tracker：`SHA-1("v-donz-si-v1:" + 密钥)` 生成 `info_hash`。
+  - MQTT / Nostr：`SHA-256` 后经 HKDF 派生加密 topic 与 AES-GCM 密钥（房间封包的 topic 后缀与密钥各 128 bit）。
+  - 手动码：码内带同一 SHA-1 的前 4 字节指纹，用于拒绝贴错房间的码（仅防误贴，不做认证）。
+- **peerId**：每页面会话随机生成；同一对端在需要确定性裁决时（如谁发起握手、谁发起 `filePc`）按字典序比较 peerId，结果两边一致。
 
-2. **Offer 预收集（Non-Trickle ICE）**：由于公共 Tracker 不适合高频转发零散 ICE Candidate，发起端创建 `RTCPeerConnection` 后等待 `iceGatheringState === 'complete'`（最长 2.8 秒兜底），将所有候选打包进完整 SDP Offer，再一次性向全部在线 Tracker 并行发送 `action: "announce"`。
+## 4. 信令路径
 
-3. **多路去重与同时入房**：同一对端可能通过多个 Tracker 同时返回 Answer；连接通常由先到的信令胜出。若 Answer 与尚未建立的 inbound Offer 会话冲突，优先保留已打开 `ctrl` 或 `RTCPeerConnection.connectionState === 'connected'` 的会话；两者都未建立时按 `peerId` 字典序裁决：较小 ID 保留 outbound，较大 ID 保留 inbound，另一条连接关闭回收。重复 Offer/Answer 仍按 `remotePeerId` 去重。
+新建的分享链接默认带 `signal=auto`；不带 `signal` 的旧链接走多 Tracker。自动并行下三条信令同时打开，两边在任一路径上共用一个可达节点即可完成握手；同一远端最终只建立一个会话。界面另可从首页选择单一路径。
 
-4. **多人 Mesh 池化与后进发现**：每 25 秒维护至少 2 份预收集的空闲 Offer（仅广播最新可用的一小批，不重放已消费的 SDP）并向在线 Tracker 补发；Tracker 连接断开时按指数退避（2 秒起步、上限 15 秒叠加 0~50% 抖动）自动重连并在连接稳定约 8 秒后重置退避；单个节点的重连不影响其余 Tracker 与已建立的 P2P 连接。离开房间或切换房间时统一取消重连、超时与信令定时器，避免旧套接字向新房间串扰。若进入房间约 20 秒仍未发现对端，顶栏按"无在线 Tracker"与"Tracker 在线但无同房间对端"两种原因给出提示并继续寻址。确保第 3、4、5 位成员随时加入都能与房内现有成员完成全互联（Full-Mesh），并自动渲染至自适应宫格画布（支持单画面聚焦与单人独立静音）；当某位成员打洞失败时仅隔离报错，不影响房内其余已直连成员。
+### 4.1 Tracker（旧默认与 auto 的一条腿）
 
-### 3.1a 备选信令路径：MQTT / Nostr / 手动码
+按 WebTorrent 公共 Tracker 协议用 WSS 工作：
 
-URL Hash 增加 `signal=mqtt|nostr|manual|auto` 字段并随分享链接传播。新建房间链接默认带 `&signal=auto`。自动并行下 Tracker、MQTT 与 Nostr 三条信令同时打开。两边在任一传输上共用一个可达节点即可完成握手。三组节点列表统一在顶栏「信令节点」面板维护（首页与房间共用一个实例）：每组多行输入、逐组保存（非法行整组拒绝并标出行号、重复地址去重保序、至少一个有效节点）、恢复默认（移除该组存储覆盖并显示当前 `SIGNAL_ENDPOINTS`/内置 Tracker 默认，不快照序列化，后续默认扩充在恢复后可见）。编辑与保存只写本浏览器，不改动当前套接字与状态计数；房间内「应用已保存节点」走既有重连生命周期（run bump → 共享停机 → 寻址提示与 20s 超时只重装一次 → 按当前模式重启信令），已建立 P2P 会话保留、仅清理未完成的握手会话。不带 `signal` 的旧链接仍走多 Tracker 路径。手动码保持独立。状态按传输分别展示。同一远端最终只建立一个会话。重复 offer 与 answer 按会话是否已建立裁决。
+- 发起方等 ICE 收集完成（最长 2.8 秒兜底）后把完整 SDP 一次性 `announce` 到全部在线 Tracker（non-trickle：候选随 SDP 发送）。
+- 每 25 秒补发重 announce，维持一个小型预收集 offer 池，供后进者发现；已消费的 SDP 不重放。
+- 后进者经任一 Tracker 收到对端 offer 后应答；同一对端从多 Tracker 同时到达时先到者胜出，冲突时保留已建立的一条，未建立则按 peerId 字典序裁决并关闭另一条。
+- 每节点独立重连：指数退避（2 秒起步、15 秒封顶，另加 0~50% 抖动），连接稳定 ≥8 秒后重置退避阶梯；单节点断开不影响已建立的 P2P 连接。
+- SDP 在此路径上按协议明文发送给 Tracker 节点（见第 8 节）。
 
-* **MQTT over WSS / Nostr 中继**：每条路径维护可编辑的公共节点列表（默认列表由自托管 `signaling.js` 模块提供，模块同时暴露 `SIGNAL_ENDPOINTS`、`openSignalSocket`（返回 `{send, close}`，自身不重试）、`createSignalRoom`（房间级加密 seal/open）与 `signalQrDataUrl`）。应用对每个节点沿用 Tracker 的连通期限 + 指数退避（按连接持续 ≥8 秒重置）+ 抖动重连逻辑。载荷不是明文 SDP：应用把信令封包（`hello`/`offer`/`answer` JSON）经 `room.seal()` 加密后发出，中转节点只见密文，房间归属由加密 topic 本身证明，封包内不再冗余指纹。**确定性发现**：收到 `hello` 后，同一对两端按 `peerId` 字典序唯一确定发起方——较小的一方为该对端创建一个专用、寻址的 pending PC 与 `offerId`（每对端同时最多一个，30 秒内无应答即作废释放，后续 hello 可重建，不会重放陈旧 SDP），较大的一方只应答；`hello` 回声与跨节点重复由按 `peerId` 的去重窗口合并。应答按 `offerId` 与对端相关联校验后才绑定；发现超时提示保持武装直到真正收到有效 Offer/Answer。所有异步等待后都按捕获的 run/方法/room 校验再继续，被放弃的 PC 就地关闭；模块加载失败与网络错误分别以真实错误提示，不吞成"成功"。备选模式的 PC 在发起时就带 sendrecv 音视频 transceiver：发起方在 `createOffer` 前添加，应答方在 `setRemoteDescription` 之后把既有 transceiver 调成 sendrecv 并 `replaceTrack`，之后开摄像头/屏幕只是 `replaceTrack`，不再 addTrack/重协商，后续视频与 ctrl/文件通道全部走既有流程。
+### 4.2 MQTT / Nostr（加密信封）
 
-* **Trickle ICE（加密信令内协商）**：`signal=auto` / `mqtt` / `nostr` 的加密封包新增按对协商的早发 SDP 能力位——`hello` 携带 `sup:'ti'`（表示本构建支持双向早发），`offer`/`answer` 仅在**两端都支持**时携带该位；协商成立后，初始 SDP 用单一精确替换去除 `a=candidate:` 与 `a=end-of-candidates` 行（保留 ICE 凭据与选项），候选改经同一加密信封引擎以单一 `ice` 封包传输：`{to, from, offerId, candidates, complete}`，`candidates` 为**单调累计前缀**（`candidate.toJSON()` 字段：`candidate`/`sdpMid`/`sdpMLineIndex`/`usernameFragment`，≤64 条，发送端 ~100ms 合并，逐条预算计入解码明文 ≤35KB，密封后仍低于 48KiB 上限），`complete:true` 仅出现在 `candidate===null`（全局收集结束）后的最终快照并立即发送。接收端只保留**最长已收前缀**（按收到的记录数比较，而非已放行数），`complete` 前缀即终点（其后不再接受更长前缀），乱序 / 重复 / 中间批次丢失自然恢复：SRD 完成后顺序补放未见过后缀，整个前缀排空且 `complete` 后精确调用一次 `addIceCandidate(null)`；迟到重复或更短快照不会回退状态、不会二次触发 EOC；`CandidateInit` 允许 `sdpMid`/`sdpMLineIndex`/`usernameFragment` 为 null，但至少需要一个 mid 或 m-line 锚点。生命周期：候选监听在 `setLocalDescription` 之前挂接；两端都有**闸门**——发起方等到匹配的 trickle answer 应用、应答方等到自身 offer 的 SRD 完成，之后才放行本地候选，因此每条 `ice` 快照都由**已绑定 owner** 发出（诚实发送端不存在未配对候选；未匹配 / 过期的 `ice` 直接丢弃，不做预 offer 暂存）；同一次尝试的 trickle 状态挂在 PC 上，随 keepPc 同步移交 pending→bound，单一对象贯穿全程；offer 的过期定时器在发送前武装，`signalSend` 在**密封之后**校验捕获的 runId 与 owner 身份，过期 / 闪烁 / 清理 / 重开房全部取消 flush 与队列，且过期清理绝不误删同远端的替换尝试；绑定时保留基线仲裁、不提前销毁未配对的尝试。能力位严格匹配：广告了 trickle 的 offer 若收到不带 `sup` 的 answer，不伪装成半 trickle 对（前一个 offer 无候选可补），等待 TTL 后按完整 SDP 重试。旧版本任一端未广告 `sup` 时，两端角色都保持原先随 SDP 一并发送候选（2.8s 兜底）的完整 SDP 握手，无超时回归；Tracker / 手动码 / filePc 的既有 ICE 行为不变。仍无 TURN：Trickle 只改变候选的投递时机，ICE 服务器不变。
+- 节点默认列表在 `signaling.js` 的 `SIGNAL_ENDPOINTS`（MQTT 4 个、Nostr 7 个）；Tracker 默认 10 个在 `index.html` 的 `DEFAULT_TRACKERS`。以代码内置列表为准，本文不复制一份 URL 副本。
+- 信令封包（`hello` / `offer` / `answer` / `ice` JSON）经 `createSignalRoom().seal()` 做 AES-GCM 加密后发出，节点只见密文与派生 topic；封包含大小上限（`MAX_ENVELOPE` 48 KiB），超限拒绝。
+- `openSignalSocket` 只负责单节点连接与收发，**自身不重试**；重试与退避由页面侧按与 Tracker 相同的策略驱动（≥8 秒稳定重置、抖动退避）。
+- 发现用确定性的发起方规则：收到 `hello` 后按 peerId 字典序由较小一方为该对端创建带 `offerId` 的 pending 连接并计时失效（30 秒），较大一方只应答；跨节点重复靠去重窗口合并。pending 的 offer 在到期前不重放陈旧 SDP，到期后新的 `hello` 可重建。
+- 加密路径的 offer 提前建好 sendrecv 音视频槽位，后续开/关摄像头是轨道替换而非重新协商。
 
-* **手动码（离线 QR）**：完全不连任何信令服务器。发起方生成真实 `localDescription`（等待 ICE 收集完成，最多 12 秒兜底并明确提示"部分候选"而非谎称 complete），经 `CompressionStream('deflate-raw')` 压缩后封装为 `VD1:` 前缀 + 版本 + 标志 + CRC32 + Base64 的文本码；CRC 只用于意外损坏检测，不构成密码学认证。码内含房间指纹（SHA-1 前 4 字节）、双方 peerId、`offerId` 与 SDP；压缩前与解压后都设 128KB 上限，inflate 失败与超限都有界消费并明确报错。单个未决邀请同时只保留一个 PC（ctrl 通道在生成邀请时就创建，应答应用时经正常 `bindPeerSession` 注册，确定性 filePc 与后续重协商全部可用）；生成新邀请会替换并关闭旧的未决邀请；应答码只应用到匹配 `offerId`/房间/目标 的邀请，贴错、损坏、超限、版本不符或贴了自己的码都只提示并保留原邀请。等待人工回传期间不启动 15 秒 ICE 看门狗；应答应用后恢复常规看门狗。装得下时用模块的 `signalQrDataUrl` 本地生成二维码；装不下仍可纯文本复制，两者等价。码体积取决于候选数量，不承诺 300–500 字符，也不承诺对称型 NAT 打通（无 TURN）。
+**Trickle ICE（仅加密信封路径）**：当且仅当两端都在 `hello` 里声明支持（`sup: 'ti'`）时，初始 SDP 去掉候选行、改由后续加密 `ice` 封包携带累计候选快照分批送达，完整 SDP 握手则保持原样不变。任一端是旧版本（未声明）时，双方都回落到随 SDP 发全部候选。Tracker、手动码与 `filePc` 不走这条：它们各自用完整 SDP 或经 ctrl 通道逐条转发候选。Trickle 只改变候选投递时机，ICE 服务器不变。
 
-### 3.2 超高码率音视频调优链路
+### 4.3 手动码（离线）
 
-浏览器 WebRTC 默认面向普通视频会议（通常限制在 2\~4 Mbps、开启语音频段降噪）。为了达到 VDO.Ninja 级别的广电/导播画质，采用**四层叠加调优**：
+- 不连接任何信令服务器。用真实 `localDescription` 生成 offer/answer（ICE 等待最长 12 秒，超时标记为"部分候选"而非谎称完整），经 `deflate-raw` 压缩后封装为 `VD1:` 文本码（版本 + 标志 + CRC32 + Base64），含房间指纹、双方 peerId 与 `offerId`；压缩前后载荷上限 128 KiB。
+- 一次只保留一个未决邀请（新邀请替换并关闭旧的）；贴错房间、贴错目标、重复应用、损坏或超限都会明确报错并保留原邀请。等待人工回传期间不启动 ICE 看门狗，应答应用后恢复常规看门狗。
+- 装得下（≤2953 字节）时用 `signalQrDataUrl` 在本地生成二维码，纯文本与二维码等价。码体积随候选数量变化，不承诺固定长度。
+- QR 与文本都只是把 SDP 带出带外信道：双方网络仍需能直连（无 TURN 时对称 NAT 仍可能失败），见 README 的操作说明。
 
-1. **采集层约束**：支持 4K / 2K / 1080p 与 60/120 FPS；界面里的分辨率 / 帧率是请求目标，实际采集值以 `getSettings()` 回读为准。开启 **Pro 音频模式**时显式关闭 `echoCancellation`、`noiseSuppression`、`autoGainControl`，保留双声道 48 kHz 原始立体声。
+### 4.4 节点配置面板
 
-2. **SDP Munging（协商期解锁上限）**：
+顶栏「信令节点」在首页与房间内共用同一面板，三组（Tracker / MQTT / Nostr）各一个多行输入（每行一个 `wss://`，`ws://` 仅本地测试）、逐组保存：非法行使整组拒绝并标行号，重复地址按首次出现去重，至少保留一个有效节点；「恢复默认」移除该组本机覆盖、回到代码内置列表。编辑/保存只写本浏览器 `localStorage`，不改当前连接；房间内点「应用已保存节点」才按现行模式重新寻址（清理未完成握手，已建立 P2P 会话保留）。节点只参与握手，面板不改变媒体路径。
 
-   * 在 `m=video` 段注入 `b=AS:<kbps>` 和 `b=TIAS:<bps>`，并在视频 `a=fmtp` 行追加 `x-google-max-bitrate` 与 `x-google-start-bitrate`。
+## 5. Peer 与会话模型
 
-   * 在 `m=audio` 的 Opus `a=fmtp` 行追加 `stereo=1;sprop-stereo=1;maxaveragebitrate=510000;cbr=1;useinbandfec=1`。
+- **一对端一会话**：`mediaPc` 承载音视频与一条 `ctrl` JSON 控制通道（设备自报、画质请求、文件元信息、文件通道协商都走它）；`filePc` 独立承载文件（第 7 节）。两条连接各自的 ICE 服务器同为下述 STUN 列表。
+- **ICE 服务器（全部路径共用）**：三条公共 STUN（Google 两条 + Cloudflare 一条），**无任何 TURN**。媒体 PC 的 `iceCandidatePoolSize` 为 4；`filePc` 的池大小为 **0**（其候选在建连时经 ctrl 通道逐条转发，不做预收集——文件通道不追求抢跑）。两者的 `iceServers` 仅为 STUN，但注意：预挖 4 个候选只是媒体 PC 的冷启动优化，不带来中继能力。
+- **就绪后的动作**：媒体连接 `connected/completed` 后应用发送端参数、渲染宫格；`ctrl` 就绪后按 peerId 字典序由较大一方发起 `filePc` 并行开启 4 条文件通道（`file-0`~`file-3`）。
+- **失败判定时限（互不冒充）**：
+  - 寻址发现提示：进入房间约 20 秒仍未发现对端时，按路径给出原因（无在线节点 / 无同房间对端），并继续寻址（连同节点重连退避）。
+  - ICE 看门狗：远端描述设置后 15 秒未到达 `connected/completed`，或 ICE 状态为 `failed`，即判定 P2P 直连失败：若房内还有已连对端，只提示并清理这条会话，其余不受影响；否则弹出诊断浮层（ICE/信令状态 + 本地候选类型如 `host`/`srflx`）。
+- **离开/切换房间**：统一取消定时器与套接字、关闭会话；应用层用 `runId` 与房间令牌校验每步异步续作，被放弃的连接就地关闭，避免旧房间回调串入新房间。
 
-3. **编解码器偏好与内容提示**：
+## 6. 媒体与画质控制
 
-   * 通过 `RTCRtpTransceiver.setCodecPreferences()` 优先协商 **AV1 / VP9 / H.264**。
+### 6.1 采集
 
-   * 根据场景设置 `track.contentHint`：屏幕共享自动设为 `detail`（文字锐利不糊），摄像头设为 `motion`（动态流畅）。
+- 分辨率/帧率是请求目标（`ideal` 约束），实际值以 `track.getSettings()` 回读为准并显示；支持时用 `applyConstraints()` 原地调整当前摄像头/屏幕轨道，不重建流。
+- 屏幕共享自动把"画面优化"切到 `detail`、摄像头切到 `motion`（`contentHint`）；编码偏好（自动/AV1/VP9/H.264）通过 `setCodecPreferences` 在协商时设置，**不是热切换**，下次协商/轨道接续时生效。
 
-4. **推流期实时热调参**：
+### 6.2 协商与发送上限
 
-   * 通过 `RTCRtpSender.setParameters()` 动态修改 `maxBitrate`（最高 50 Mbps）、`maxFramerate`、`scaleResolutionDownBy`（默认 `1`）及 `degradationPreference: 'maintain-resolution'`，**切换码率 / 帧率上限无需断线重连**；码率是发送上限，不等于实测网络速率。
-   * 分辨率 / 帧率变更会尝试应用到当前摄像头或屏幕轨道（浏览器支持 `applyConstraints()` 时原地生效）；编码偏好仍按现有协商路径，在下次协商 / 连接时生效。
-   * 接收端可按视频来源通过既有 `ctrl` DataChannel 为本条 P2P 连接请求分辨率 / 码率上限；推流端按连接独立应用，Auto 恢复源分辨率与推流端自身码率上限。目标只是上限，受源尺寸与网络限制且不会放大；无活动轨道、旧版本或参数被拒绝时会明确显示状态。
+- SDP 协商期对 video 段注入固定上限：`b=AS/TIAS` 与 `x-google-max-bitrate` 均为最高档 50 Mbps（含 start/min 提示值，不随 UI 实时变化）；这样 UI 之后调高上限无需重协商。
+- `RTCRtpSender.setParameters` 才是运行中的发送上限（UI 选项 4/10/20[默认]/35/50 Mbps），写参数按 sender 串行化（`getParameters` 有 transaction ID）；视频写 `maxBitrate/maxFramerate/scaleResolutionDownBy` + `degradationPreference: maintain-resolution`。码率与帧率上限调整不需要断线；分辨率请求受源尺寸限制、不会放大。
+- **Pro Audio 模式**（默认开启，UI 可关）：开时采集禁用回声消除/降噪/自动增益、请求双声道 48 kHz；SDP 的 Opus `fmtp` 追加 `stereo=1;sprop-stereo=1;maxaveragebitrate=510000;cbr=1;useinbandfec=1`，发送端音频上限同样固定 510 kbps。关时采集恢复三项处理，音频参数写入跳过。
 
-### 3.3 显式 P2P 打洞失败检测（No-TURN 策略）
+### 6.3 观看端按来源请求上限
 
-为了避免对称型 NAT 环境下页面无限期“转圈”：
+观看端可为每个视频对端单设「分辨率上限 × 码率上限」，经该连接的 `ctrl` 通道以 `viewer-quality-request` 下发（`viewer-quality-v1` 能力位由推流/文件模式自报；无能力位且已收到设备信息而未声明时显示不支持）。
 
-* **双阶段状态分离**：先展示 Tracker 信令连接数（如 `6/9`），确认已收到对端 Offer/Answer 后进入“正在 P2P 打洞”阶段。
+- 推流端只接收白名单内的分辨率（3840×2160、2560×1440、1920×1080、1280×720、854×480）与码率（1/2/4/10/20/35/50 Mbps 或 auto），按连接独立存储，实际生效上限为 `min(推流端自身上限, 观看端请求上限)`，分辨率以 `scaleResolutionDownBy` 实现（≥1，不放大）。
+- 「跟随推流端」（auto）时恢复源分辨率与推流端上限。
+- 结果经 `viewer-quality-result` 回报（`applied/pending/unsupported/rejected/partial`），观看端 5 秒无响应显示无响应状态。旧版对端无法按此协议请求，界面明确显示而不是悄悄无效。
 
-* **15 秒 Watchdog + ICE 状态监听**：设置远端描述后启动 15 秒定时器；一旦 `iceConnectionState === 'failed'` 或超时仍未到达 `connected`/`completed`，立即弹出红色诊断浮层，直接告知 **P2P 直连失败**，并打印本地实际收集到的 ICE 候选类型（`host` / `srflx`），帮助用户判断是局域网/防火墙拦截还是对称型 NAT。
+## 7. 文件传输
 
-### 3.4 双 PeerConnection 隔离与多路并发文件传输
+`filePc` 与 `mediaPc` 分开的意义是拥塞控制隔离：文件突发不改变视频的 GCC 调参；文件通道在 `ctrl` 就绪后用该通道协商 `filePc`（offer/answer 与逐条 ICE 候选都经 ctrl 转发，所以池大小为 0）。
 
-为了避免大文件突发流量冲击 50 Mbps 超清视频流的拥塞控制（GCC），应用将媒体流与文件流拆分到**两条完全独立的 `RTCPeerConnection`**：
+- **通道与分片**：4 条有序二进制通道 `file-0`~`file-3`。每片负载 64 KiB，前面加 8 字节小端头（`fileSeq: uint32LE` + `chunkIdx: uint32LE`）。接收端按 `chunkIdx` 直写预分配数组，允许跨通道乱序（通道内有序，通道间不保证先后）。
+- **并发**：最多 2 个文件同时发送；每个文件由 `min(各接收方可用通道数, 总分片数)` 个 worker 共享递增游标切片（多接收方时同一分片扇出到每个接收方）。
+- **背压**：每条通道独立监控 `bufferedAmount`（>1 MiB 暂停、降至 256 KiB 恢复，也监听 `bufferedamountlow`）。SCTP 本身提供可靠有序投递，本节背压只限制发送端缓冲占用。
+- **收齐判定**：普通文件以收齐 `totalChunks` 后组装 `Blob` 自动下载为准；零字节文件走 `file-done` 控制消息完成。元信息用 ctrl 的 `file-meta`（`seq/id/name/size/mime/totalChunks`）。
+- **失败处理**：发送端任一接收方通道失败即对该接收方发 `file-abort` 并标记本文件失败；接收端在会话/filePc 拆除或收到 abort 时将未完成记录置失败并释放缓冲。**未收齐的文件不会触发下载**；已完成的记录与已触发的下载不受后续断开影响。没有断点续传，失败需重发。
+- **内存上限**：接收端在内存中保留全部分片再组装 Blob，文件大小受浏览器内存约束（数百 MB 一般无碍，GB 级需谨慎）；流式落盘/分片存储未实现。
 
-* **`mediaPc`（媒体主连接）**：仅承载高码率音视频轨道 + 轻量级 `ctrl` JSON 控制通道。
+## 8. 安全与隐私边界
 
-* **`filePc`（文件专用连接）**：`ctrl` 通道就绪后，由 `peerId` 字典序较大的一方自动发起，直接复用 `ctrl` 通道通过 Trickle ICE 毫秒级建连（不增加公网 Tracker 负担），并在其上并行开启 **4 条二进制 DataChannel（`file-0` \~ `file-3`）**。
+先说结论：**房间链接（含密钥）就是全部的房间凭证**；任何拿到链接的人都能加入并看到成员画面。无服务端的账号体系。
 
-**多路并发条带化与背压机制**：
+| 路径/部件 | 谁能看到什么 |
+| --- | --- |
+| 静态托管 | 只能看到页面与静态资源请求；`#hash` 不发送给服务器；但运营方能看到访问日志中的 IP |
+| 房间成员（P2P 内） | 音视频与文件本身；`ctrl` 的 `device-info` 发送自报的粗略设备分类（OS/浏览器/App 令牌集合、截断至 200 字的完整 UA 串、能力位）与显示名称；与任何 WebRTC 参与方一样，对端可自其连接得知你的 IP（见 README） |
+| Tracker 节点 | 明文 SDP（含 ICE 候选，可暴露公网 IP）、`info_hash`、连接 IP/时序。`info_hash` 由 SHA-1(命名空间 + 归一化密钥) 派生；未泄露的密钥在 256 词表 × 10 词下的选择熵为名义 80 bit |
+| MQTT / Nostr 节点 | 派生 topic、密文负载（AES-GCM）、连接 IP/时序；不知道密钥无法解密 SDP 或关联到明文房间名。节点仍可按 topic 计数同房间连接 |
+| STUN 服务器 | 绑定请求与 ICE 连通性检查，看到源 IP/端口与映射探测；不参与房间逻辑 |
+| 手动码 | 码本身可能被任何经手者抄录（相当于 SDP+候选外带）；CRC32 只检测意外损坏，不构成认证；没有签名，信任完全来自带外渠道 |
 
-1. **多文件并发**：队列支持最多 **2 个文件同时传输**，元信息通过 `ctrl` 通道发送（`file-meta` 携带 `seq` 编号与 `totalChunks`）。
+媒体与文件在已建立连接上走 DTLS-SRTP / SCTP 加密；信令节点的加密只覆盖 MQTT/Nostr 路径，Tracker 路径没有这层。没有 TURN 时，对端 IP 暴露给 ICE 双方是 WebRTC 的固有属性，本项目在 README 中已向用户声明。
 
-2. **4 路切片并发**：每个文件启动 4 个并发 Worker，共享递增切片游标，以 **64 KB** 切片并封装 **8 字节二进制头（`4B fileSeq + 4B chunkIdx`）**，通过 `file-0` \~ `file-3` 并行发送。
+本地存储只放非敏感偏好：界面语言、信令节点三组自定义、显示名称（上限 24 字）。房间密钥只出现在 URL 与页面内存中，不写入 storage。
 
-3. **独立背压流控**：每条通道各自监控 `bufferedAmount`（超过 `1 MB` 暂停、降至 `256 KB` 恢复），互不阻塞。
+## 9. 静态部署边界
 
-4. **乱序直写重组**：接收端在任意通道收到分片后，直接按 `chunkIdx` 写入预分配数组 `chunks[chunkIdx]`，收齐后组装 `Blob` 自动触发下载。
+- 发布物：`index.html`、`i18n.js`（必需，同步加载）、`signaling.js` 与 `vendor/`（自动并行 / MQTT / Nostr / 手动二维码时动态导入；纯 Tracker 模式缺失时不受影响，但对应模式会明确报错）。四者相对路径必须保持（模块内部用相对路径导入 `vendor/`）。
+- 必须由支持安全上下文的来源提供（HTTPS，本地回环开发除外），否则摄像头/屏幕采集等设备 API 不可用。各托管平台步骤与 `CNAME` 细节见 [README](./README.md)。
+- 运行时不依赖自建服务；唯一的第三方请求是公共信令/STUN 节点与可选的 Google Fonts 样式。公共节点关停或被封时，正确路径是换节点或改走手动码，不是加中继。
 
-## 4. 静态部署与 OBS 使用指南
+## 10. 测试与验证边界
 
-### 一键静态托管
+- 本地端到端测试在 [`tests/meeting.e2e.mjs`](./tests/meeting.e2e.mjs)：默认在本机回环启动静态服务 + 一台本地中继替身（同一进程同时实现最小 Nostr 转发与最小 Tracker `announce` 转发），真实 Chromium（假摄像头、真实标签页屏幕捕获）。主剧本走 **Nostr 路径的四人房**：四人入房、屏幕共享、双文件并发与校验和比对六次下载、文件通道中断后接收记录显示失败。本地专属追加剧本（仅未设 `VDS_BASE_URL` 时）走 **Tracker 路径的双人房**：把 `v_donz_si_trackers_v2` 指向本地中继替身、新开 Tracker 房间，发送端依次摄像头 → 屏幕共享（品红标签页）→ 返回摄像头（`trackerSwitch`，接收端断言帧持续前进、品红标记出现后消失、发送端轨道与本地预览同源），同一会话续跑关闭首条文件通道的回归（`trackerClosedLane`：两端终局失败不假成功、恢复文件与零字节文件校验和）。本地外网被阻断且公共 STUN 被剥离，因此只验证回环主机候选，**不证明公共 Tracker / MQTT / Nostr 节点可用性或 NAT 穿透**。
+- CI（[`.github/workflows/ci.yml`](./.github/workflows/ci.yml)）：PR 与推到 `main` 只跑这条本机回环 Browser E2E（Node 22），不依赖公网基础设施；「Production smoke」是独立检查，只能在 Actions 里手动触发或由每日定时运行，它把主剧本指向生产站 `https://v.donz.si/`（`trackerSwitch`/`trackerClosedLane` 仅 `!LIVE`，Production smoke 跳过），走公共自动信令——只证明当次生产流程能找到一条可用路径完成端到端握手，不逐一证明每个公共 Tracker / MQTT / Nostr 节点的健康；失败不会拦截合入，也不需要任何生产密钥。
+- 公共路径边界：本地剧本里的 Tracker 与 Nostr 都走回环替身，MQTT 与手动码流程不在本地自动化覆盖内；任何单个公共节点的可用性都不由 Production smoke 逐个背书，仍需按需人工确认；不做真实设备矩阵测试，实际采集分辨率/帧率与编解码器支持以运行时统计回读为准。
 
-把仓库中的 `index.html`、`i18n.js`、`signaling.js` 与 `vendor/` 目录一起推送到以下任意平台即可（**必须使用 HTTPS**，否则浏览器会禁用摄像头与屏幕采集 API；四者的相对路径必须保持不变，`i18n.js` 提供界面语言切换，MQTT / Nostr 模式与手动二维码依赖旁路的 `signaling.js` 及其自带资源）：
+## 11. 已知限制
 
-* **GitHub Pages**：仓库 Settings → Pages → 指向根目录。
+- **对称型 NAT / 严格防火墙**：无 TURN 时可能直接连不上；15 秒看门狗后会明确报错。同网段/VPN（如 host 候选可达）是零成本替代。
+- **Full-Mesh 规模**：每人对每人一条媒体 + 一条文件连接；人数多时各端上行与解码压力线性上升，没有合流或订阅控制。
+- **大文件内存**：接收端全量在内存组装 Blob；发送端按片从 `File.slice` 读取无整文件常驻。超大文件失败风险随接收端内存上升。
+- **手动码体积**：随候选数量增长，超过 QR 容量（2953 字节）时只有文本可用；且双方仍须能直连。
+- **公共节点可用性**：内置列表是尽力而为，节点可能关停、限流或被网络屏蔽；可用顶栏面板换成自有节点后「应用已保存节点」。
+- **链接泄露即入房**：没有口令二次校验、没有管理员踢人等服务端治理（浏览器端断开仅关本地会话）。
 
-* **Cloudflare Pages / Vercel / Netlify**：直接上传整个目录即可上线。
-
-### URL Hash 路由规范
-
-* **推流端**：`https://v.donz.si/#push=<10词助记密钥>&signal=auto`
-
-* **普通观看端**：`https://v.donz.si/#view=<10词助记密钥>&signal=auto`
-
-* **OBS 纯净模式**：`https://v.donz.si/#view=<10词助记密钥>&clean=1&signal=auto`
-
-  * 在 OBS 中添加 **浏览器源（Browser Source）**，分辨率设为 `1920×1080`（或 `3840×2160`），勾选 **“通过 OBS 控制音频”** 即可直接接入导播台。
-
-* **纯文件模式**：`https://v.donz.si/#file=<10词助记密钥>&signal=auto`
-
-## 5. 已知边界与后续可扩展方向
-
-* **超大文件（> 2 GB）内存限制**：当前接收端使用内存 `Blob` 组装分片，数百 MB 至 1\~2 GB 通常无压力；若需传输 10 GB+ 超大文件，可接入 Chrome 的 **File System Access API**（`showSaveFilePicker`）直接流式落盘。
-
-* **国内网络下的公共节点连通性**：内置 10 个公共 WSS Tracker（涵盖 WebTorrent 社区节点与 PeerTube 公共中继）以及 4 个 MQTT / 7 个 Nostr 公共节点（MQTT / Nostr 的默认列表由自托管 `signaling.js` 的 `SIGNAL_ENDPOINTS` 提供；其中本次在 Tracker / MQTT / Nostr 三组新增的 8 个节点均经实际浏览器验证协议转发；所有公共节点不承诺可用性）；顶栏「信令节点」面板提供可持久化的三组自定义列表（非法行整组拒绝、重复去重、恢复默认即移除覆盖），房间内可一键「应用已保存节点」按当前信令方式重新寻址且保留已建立的 P2P 会话；如果特定网络环境屏蔽了默认节点，可随时替换为可用的地址。
-
-* **对称型 NAT**：按设计原则不引入 TURN，遇到此类网络时最快的无成本替代是让两端连入同一虚拟局域网（如 Tailscale / ZeroTier），此时 ICE 会直接走 `host` 候选秒通。
+实现细节以代码为准：[`index.html`](./index.html)、[`signaling.js`](./signaling.js)、[`i18n.js`](./i18n.js)；使用与排障见 [README](./README.md)。
