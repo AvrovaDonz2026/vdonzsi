@@ -689,14 +689,24 @@ async function fileFlow(p) {
 // reports dtlsState 'connected' with a negotiated cipher, and every counted
 // channel is open. A missing/non-connected SCTP or DTLS transport on a PC
 // with data channels, a missing cipher, or a non-open channel fails.
+// Pre-negotiation PCs (connectionState 'new' with no remoteDescription yet:
+// the tracker offer pool keeps up to 2, the envelope engine up to one per
+// undiscovered remote, plus a manual invite) are counted separately as
+// pendingNew and excluded from the active counters: they carry no bytes,
+// so there is nothing to secure yet. No bound is asserted on pendingNew;
+// its count is evidence only.
 // Counts only -- no SDP, fingerprints, certs, or peer IDs.
 async function dtlsProbe(p) {
   try {
     return await p.page.evaluate(async () => {
       const list = (window.__vds && window.__vds.pcs) || [];
-      let pcs = 0, dtlsConnected = 0, dtlsOther = 0, channels = 0, channelsConnected = 0, channelsNotOpen = 0, insecurePcs = 0;
+      let pcs = 0, dtlsConnected = 0, dtlsOther = 0, channels = 0, channelsConnected = 0, channelsNotOpen = 0, insecurePcs = 0, pendingNew = 0;
       for (const pc of list) {
         if (!pc || pc.connectionState === 'closed') continue;
+        // Pending pre-negotiation PCs have created their ctrl channel but
+        // have no remoteDescription and carry no bytes (connectionState
+        // stays 'new' until ICE starts). Count separately, exclude fully.
+        if (pc.connectionState === 'new' && !pc.remoteDescription) { pendingNew++; continue; }
         let rep;
         try { rep = await pc.getStats(); } catch { continue; }
         let pcChannels = 0;
@@ -718,9 +728,9 @@ async function dtlsProbe(p) {
           }
         });
       }
-      return { pcs, dtlsConnected, dtlsOther, channels, channelsConnected, channelsNotOpen, insecurePcs };
+      return { pcs, dtlsConnected, dtlsOther, channels, channelsConnected, channelsNotOpen, insecurePcs, pendingNew };
     });
-  } catch { return { pcs: 0, dtlsConnected: 0, dtlsOther: 0, channels: 0, channelsConnected: 0, channelsNotOpen: 0, insecurePcs: 0 }; }
+  } catch { return { pcs: 0, dtlsConnected: 0, dtlsOther: 0, channels: 0, channelsConnected: 0, channelsNotOpen: 0, insecurePcs: 0, pendingNew: 0 }; }
 }
 // Pace only the fixture File's reads: gate slice(start>0) reads until both
 // senders' first packets are accepted natively. Real setInputFiles + real
