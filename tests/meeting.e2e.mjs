@@ -1639,7 +1639,11 @@ try {
   // switching in one room, reusing P1 (receiver) + P3 (sender, magenta tab).
   if (!LIVE) {
     phase = 'tracker-switch';
-    const sender = parts[2], receiver = parts[0];
+    // Abrupt-departure leg above closed P3's original page+browser (its
+    // assertion already passed/stored evidence; stats above tolerated the
+    // closed page). Tracker-switch reuses parts[2] as sender, so replace it
+    // with a fresh magenta-capture participant before any page use.
+    const sender = await createParticipant(3, 'magenta'), receiver = parts[0];
     const switchEvidence = { steps: {} };
     evidence.phases.trackerSwitch = switchEvidence;
     // Fresh navigations into a new tracker room (persistent contexts/pages).
