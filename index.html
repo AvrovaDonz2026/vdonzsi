@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#EDEAE0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-BI6Gq2ruy4wTsN0h4l5YA9d5cJMpNz3tVC7HxaseIbg='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; worker-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-DCmnBPLx8btC6SqIW5QqQMRFk1jTPfloxezxH4EcMhQ='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; worker-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'">
   <title>v.donz.si — 纯静态超高清 WebRTC 多人视频与并发文件传输</title>
   <script src="i18n.js"></script>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23110F0C'/%3E%3Cg fill='none' stroke='%239C3A24' stroke-width='2'%3E%3Ccircle cx='32' cy='32' r='21' opacity='.35'/%3E%3Ccircle cx='32' cy='32' r='13' opacity='.65'/%3E%3Ccircle cx='32' cy='32' r='5' opacity='.9'/%3E%3C/g%3E%3Ccircle cx='32' cy='32' r='2.5' fill='%23D2764F'/%3E%3C/svg%3E">
@@ -1662,6 +1662,10 @@
       const CHAT_SYNC_OFFER_WINDOW_MS = 1500; // Collect offers this long, then pick exactly one donor (smallest peerId).
       const CHAT_SYNC_MAX_ATTEMPTS = 3; // Donor left mid-replay: bounded retries with the next offer, then give up quietly.
       const CHAT_SYNC_ATTACHMENT_MAX = 512 * 1024 * 1024; // Per-attachment replay cap (mirrors FILE_RECEIVE_MAX_SIZE).
+      const CHAT_SYNC_EXPIRY_MS = 60000; // Per-donor bounded replay window (set when the pull goes out).
+      const CHAT_SYNC_RETRY_DELAY_MS = 800; // Backoff before the next replay attempt after a donor window expires.
+      const CHAT_BYTES_WAIT_MS = 20000; // Donor-side cap for waiting on bytes of an in-flight live send before skipping.
+      const CHAT_BYTES_POLL_MS = 300; // Donor-side poll interval while bytes are still pending.
       const DISPLAY_NAME_MAX_LENGTH = 24;
       const DISPLAY_NAME_SYNC_RETRY_MS = 1500;
       const DISPLAY_NAME_SYNC_MAX_ATTEMPTS = 8;
@@ -1737,6 +1741,7 @@
         chatSeen: new Set(),
         chatStorageOk: true,
         chatLastStatus: '',
+        chatLastStatusKey: '', // i18n key of chatLastStatus ('' when none)
         voiceStream: null,
         voiceJoined: false,
         voiceMuted: false,
@@ -1746,7 +1751,7 @@
         chatRoomCtx: null, // { fp, key, loadGen } for the active room's durable store; identity-guarded against room switches.
         chatSyncIn: null, // Incoming replay session: { donorPeerId, expiresAt, seen:Set(rid) }
         chatSyncOut: new Map(), // remotePeerId -> { session }
-        chatExclusions: null, // Local deletion tombstones for the active room: Map(rid -> ts), survives "clear".
+        chatExclusions: null, // Local deletion tombstones for the active room: Map(rid -> { ts, aid? }); rid + durable-aid identity, survives "clear".
       };
 
       // ============================================================
@@ -4013,6 +4018,19 @@
             // land through whichever transfer wins the race (both are
             // identical); the other transfer is dropped as a duplicate.
             const dupAid = tObj.chatAid && state.chatRecords.find((r) => r.kind === 'file' && r.file && r.file.aid === tObj.chatAid);
+            if (dupAid && dupAid.file.transferId && (state.transfers.get(dupAid.file.transferId) || {}).histAwait) {
+              // Live-race repoint: the record's card still holds a histAwait
+              // placeholder whose bytes never existed locally (e.g. this
+              // member joined mid-send and the donor skipped the replay).
+              // The live transfer carries identical bytes under the SAME
+              // durable aid — adopt it instead of leaving the placeholder
+              // pending forever.
+              linkHistoryBytesToRecord(tObj);
+              session.incomingFiles.delete(seq);
+              state.transfers.delete(tObj.id); // no orphan duplicate row
+              renderTransfers();
+              return true; // accept this seq; the placeholder is replaced
+            }
             if (dupAid) {
               session.incomingFiles.delete(seq);
               state.transfers.delete(tObj.id); // no orphan 0% row in the transfer list
@@ -4059,7 +4077,7 @@
         }
         // Replay session end: once every historical attachment settled.
         if (state.chatSyncIn && historySyncBytesSettled(state.chatSyncIn)) {
-          state.chatSyncIn = null;
+          endChatSyncIn('settled');
           scheduleChatPersist();
         }
         if (!tObj.chat) {
@@ -4085,7 +4103,7 @@
         refreshChatFileCards();
         // A failed history attachment also settles its replay session.
         if (state.chatSyncIn && historySyncBytesSettled(state.chatSyncIn)) {
-          state.chatSyncIn = null;
+          endChatSyncIn('settled');
           scheduleChatPersist();
         }
         return true;
@@ -4473,6 +4491,7 @@
       }
       function setChatStatus(key, args) {
         state.chatLastStatus = key ? t(key, args || {}) : '';
+        state.chatLastStatusKey = key || '';
         updateChatStatus();
       }
 
@@ -4691,10 +4710,13 @@
       // ---------- record intake (receipt order; durable-id dedup) ----------
       // Dedup key is the bare durable record id: the same chat message may
       // arrive twice via live fan-out AND history replay (different
-      // transports/senders), and both copies must collapse to one.
+      // transports/senders), and both copies must collapse to one. A record
+      // is additionally excluded when its rid OR its durable attachment aid
+      // is tombstoned (a donor may replay a locally deleted/cleared file
+      // under a fresh record id — the durable aid is what still matches).
       function appendChatRecord(rec) {
         if (!rec || typeof rec.id !== 'string' || !rec.id) return false;
-        if (state.chatExclusions && state.chatExclusions.has(rec.id)) return false;
+        if (chatRecordExcluded(rec)) return false;
         if (state.chatSeen.has(rec.id)) return false;
         state.chatSeen.add(rec.id);
         state.chatRecords.push(rec);
@@ -4719,9 +4741,12 @@
         return true;
       }
       // Delete ONE record locally only: removes the row, the durable record,
-      // any retained attachment bytes and records a tombstone so history
-      // replay cannot resurrect it. Remote copies are never touched and no
-      // deletion message is ever sent.
+      // any retained attachment bytes and records a tombstone (rid AND the
+      // attachment's durable aid, so replay under a donor-generated record id
+      // is excluded too) so history replay cannot resurrect it. Remote copies
+      // are never touched and no deletion message is ever sent. If the
+      // durable stores cannot take the tombstone/byte deletion, the record
+      // stays only in this page and the UI surfaces the storage failure.
       async function deleteChatRecord(id) {
         const rec = state.chatRecords.find((r) => r.id === id);
         state.chatRecords = state.chatRecords.filter((r) => r.id !== id);
@@ -4730,11 +4755,23 @@
         if (node) node.remove();
         updateChatEmptyState();
         refreshChatFileCards();
-        if (rec && rec.file && rec.file.aid && state.chatRoomCtx) await removeChatAttachment(state.chatRoomCtx, rec.file.aid);
-        if (state.chatRoomCtx) {
+        const ctx = state.chatRoomCtx;
+        if (ctx) {
           if (!state.chatExclusions) state.chatExclusions = new Map();
-          state.chatExclusions.set(id, Date.now());
-          scheduleChatPersist();
+          const tomb = { ts: Date.now() };
+          if (rec && rec.file && rec.file.aid) tomb.aid = rec.file.aid;
+          state.chatExclusions.set(id, tomb);
+          if (rec && rec.file && rec.file.aid) {
+            // Byte row deletion failure must NOT be hidden: the tombstone
+            // still excludes the record, but retained bytes left behind are a
+            // user-visible storage state.
+            const ok = await removeChatAttachment(ctx, rec.file.aid);
+            if (!ok) { setChatStatus('chat.storage.deleted.dirty'); return; }
+          }
+          try {
+            await flushChatHistory();
+            if (!state.chatStorageOk) setChatStatus('chat.history.unavailable');
+          } catch (_) { setChatStatus('chat.history.unavailable'); }
         }
       }
 
@@ -4792,13 +4829,15 @@
             const bytes = await idbRequest(tx.objectStore(CHAT_IDB_MSGS).get(ctx.fp));
             return bytes ? await decryptChatRecords(ctx, bytes) : null;
           }).then((stored) => {
-            const now = Date.now();
             const excl = chatExclusionsFromRoom(stored && stored.exclusions);
+            const exclAids = new Set(Array.from(excl.values()).map((v) => (v && typeof v === 'object' ? v.aid : null)).filter(Boolean));
             // Room-level expiry only: individual record age is irrelevant
             // while the room's shared deadline is live.
             const count = stored && Array.isArray(stored.records)
               ? stored.records.filter((r) => r && typeof r.id === 'string'
-                && !excl.has(r.id) && !known.has(r.id)).length
+                && !excl.has(r.id)
+                && !(r.kind === 'file' && r.file && r.file.aid && exclAids.has(r.file.aid))
+                && !known.has(r.id)).length
               : 0;
             try { session.dcCtrl.send(JSON.stringify({ type: 'chat-sync-offer', rid: msg.rid, count })); } catch (_) {}
           }).catch(() => {});
@@ -4840,13 +4879,18 @@
           }).then(async (stored) => {
             if (!stored || !Array.isArray(stored.records)) return;
             const excl = chatExclusionsFromRoom(stored && stored.exclusions);
+            const exclAids = new Set(Array.from(excl.values()).map((v) => (v && typeof v === 'object' ? v.aid : null)).filter(Boolean));
             // The requester's `known` ids are the ONLY content filter (plus
             // local tombstones): a returning member with partial history must
             // backfill older missing records too — expiry is ROOM-level via
             // the entry's expiresAt, never per-record age. Bounded by the
-            // retention cap on both ends.
+            // retention cap on both ends. A tombstoned durable aid excludes
+            // EVERY record carrying it (its own id AND its aid).
             const all = stored.records
-              .filter((r) => r && typeof r.id === 'string' && !excl.has(r.id) && !known.has(r.id))
+              .filter((r) => r && typeof r.id === 'string' && !excl.has(r.id)
+                && !(r.kind === 'file' && r.file && r.file.aid && exclAids.has(r.file.aid))
+                && !(r.kind === 'file' && r.file && r.file.aid && chatAidExcluded(r.file.aid))
+                && !known.has(r.id))
               .sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0))
               .slice(-CHAT_SYNC_MAX_RECORDS);
             // Replay order: EVERY record (text and file) first goes out as a
@@ -4886,7 +4930,7 @@
           const syncIn = state.chatSyncIn;
           if (!syncIn || !msg || msg.rid !== syncIn.rid || !session || session.remotePeerId !== syncIn.donorPeerId) return;
           if (!Array.isArray(msg.batch)) return;
-          if (Date.now() > syncIn.expiresAt) { state.chatSyncIn = null; return; } // bounded replay window
+          if (Date.now() > syncIn.expiresAt) { endChatSyncIn('expired'); return; } // bounded replay window
           for (const raw of msg.batch.slice(0, CHAT_SYNC_BATCH_MAX_RECORDS)) {
             const rec = sanitizeStoredChatRecord(raw, false);
             if (!rec || syncIn.seen.has(rec.id)) continue;
@@ -4933,6 +4977,60 @@
         }
         return true;
       }
+      // A completed replay that LEFT an unresolved histAwait placeholder
+      // behind (its donor's done arrived before any transfer settled).
+      // Such a placeholder keeps a once-per-session-pair sync guard closed
+      // forever — treat an end on this condition as an expiry so the
+      // honest-failed + bounded-retry path in endChatSyncIn applies.
+      function historySyncPlaceholderUnresolved(syncIn) {
+        if (!syncIn || !syncIn.doneReceived) return false;
+        for (const tid of syncIn.pendingHistIds || []) {
+          const t = state.transfers.get(tid);
+          if (t && !t.done && !t.failed && t.histAwait) return true;
+        }
+        return false;
+      }
+      // Single close point for an incoming replay session. `reason` is
+      // 'expired' (donor's bounded window passed with unresolved
+      // placeholders), 'settled' (every expected attachment done/failed),
+      // or 'clear' (room leave / history clear / session teardown —
+      // no retry there: the records are going away anyway).
+      function endChatSyncIn(reason) {
+        const syncIn = state.chatSyncIn;
+        if (!syncIn) return;
+        state.chatSyncIn = null;
+        if (syncIn.timer) { clearTimeout(syncIn.timer); }
+        // A replay that ended settled BUT left an unresolved histAwait
+        // placeholder behaves exactly like an expiry: mark it failed
+        // honestly and retry with the next donor once.
+        if (reason === 'settled' && historySyncPlaceholderUnresolved(syncIn)) reason = 'expired';
+        // Expiry (or a donor that finished its META replay while one or more
+        // attachment placeholders stayed unresolved): mark each unresolved
+        // placeholder honestly FAILED (its bytes never existed locally — no
+        // fake Done), refresh the affected cards, then allow ONE bounded
+        // retry with a NEW donor. triedDonors makes the deterministic donor
+        // pick skip the peer that already failed this record set.
+        if (reason === 'expired') {
+          const unresolved = [];
+          for (const tid of syncIn.pendingHistIds || []) {
+            const t = state.transfers.get(tid);
+            if (t && !t.done && !t.failed) {
+              t.failed = true;
+              t.histAwait = false;
+              unresolved.push(t);
+            }
+          }
+          if (unresolved.length) renderTransfers();
+          refreshChatFileCards();
+          if (unresolved.length && state.chatRoomCtx && (syncIn.attempt || 0) + 1 < CHAT_SYNC_MAX_ATTEMPTS) {
+            const tried = new Set(syncIn.triedDonors || []);
+            if (syncIn.donorPeerId) tried.add(syncIn.donorPeerId);
+            setTimeout(() => {
+              try { requestChatHistoryFromPeers({ attempt: (syncIn.attempt || 0) + 1, known: syncIn.known, triedDonors: tried }); } catch (_) {}
+            }, CHAT_SYNC_RETRY_DELAY_MS);
+          }
+        }
+      }
       // Ingest one replayed record: keep the donor's durable identity
       // (senderPeerId, aid) and adopt the transfer-local id only for DOM.
       function restoreChatRecordForLocal(rec) {
@@ -4968,6 +5066,7 @@
             blobUrl: null,
             histAid: aid, // durable attachment id; donor re-sends bytes over filePc
             histFrom: rec.from || '',
+            histRecId: rec.id, // durable record id; cleanup key for a failed placeholder
             histAwait: true // placeholder: bytes still expected from a donor
           };
           state.transfers.set(tObj.id, tObj);
@@ -5004,7 +5103,7 @@
                 ...(excl ? Array.from(excl.keys()).slice(-CHAT_SYNC_MAX_RECORDS) : []),
               ])).slice(0, CHAT_SYNC_MAX_RECORDS * 2);
             })();
-        state.chatSyncIn = { rid, attempt, known, offers: new Map(), seen: new Set(), seenAid: new Set(), donorPeerId: null, timer: null };
+        state.chatSyncIn = { rid, attempt, known, triedDonors: (retry && retry.triedDonors) || new Set(), offers: new Map(), seen: new Set(), seenAid: new Set(), donorPeerId: null, timer: null };
         state.chatSyncIn.timer = setTimeout(() => pickChatSyncDonor(), CHAT_SYNC_OFFER_WINDOW_MS);
         for (const se of openCtrlSessions()) {
           try { se.dcCtrl.send(JSON.stringify({ type: 'chat-sync-request', v: 1, rid, known })); } catch (_) {}
@@ -5016,10 +5115,10 @@
         clearTimeout(syncIn.timer);
         syncIn.timer = null;
         const candidates = Array.from(syncIn.offers.entries())
-          .filter(([pid]) => state.peers.has(pid))
+          .filter(([pid]) => state.peers.has(pid) && !(syncIn.triedDonors && syncIn.triedDonors.has(pid)))
           .sort((a, b) => a[0] < b[0] ? -1 : 1);
         if (!candidates.length) {
-          state.chatSyncIn = null;
+          endChatSyncIn('expired');
           if ((syncIn.attempt || 0) + 1 >= CHAT_SYNC_MAX_ATTEMPTS) {
             setChatStatus('chat.sync.none');
             return;
@@ -5048,8 +5147,8 @@
       async function sendChatHistoryAttachment(session, ctx, storedRec, rid) {
         try {
           if (!session || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
-          const stored = await loadChatAttachmentBytes(ctx, storedRec.file.aid);
-          if (!stored) return; // pruned/absent: skip this attachment silently
+          const stored = await waitChatAttachmentBytes(ctx, storedRec.file.aid, session);
+          if (!stored) return; // pruned/absent, or bytes still mid-flight: skip silently
           const meta = {
             name: sanitizeIncomingFileName(storedRec.file.name),
             size: Number(storedRec.file.size),
@@ -5357,7 +5456,17 @@
       async function persistChatRoom(ctx, records, exclusions) {
         if (!ctx || !ctx.key || !ctx.fp || !state.chatDb) return;
         const snapshot = records.map(persistedChatRecord);
-        const excl = exclusions ? Array.from(exclusions.entries()).map(([id, ts]) => ({ id, ts })) : [];
+        // Tombstone values: legacy numeric ts or { ts, aid? } — normalized
+        // to the persisted { id, ts, aid? } shape with finite-ts validation.
+        const excl = exclusions
+          ? Array.from(exclusions.entries()).map(([id, value]) => {
+            const ts = (value && typeof value === 'object' ? value.ts : value);
+            if (!Number.isFinite(ts)) return null;
+            const entry = { id, ts };
+            if (value && typeof value === 'object' && value.aid) entry.aid = value.aid;
+            return entry;
+          }).filter(Boolean)
+          : [];
         // Every write refreshes the room's shared 48h deadline.
         const payload = await encryptChatRecords(ctx, { records: snapshot, exclusions: excl, expiresAt: Date.now() + CHAT_RETENTION_MS });
         try {
@@ -5472,8 +5581,36 @@
           return { meta, blob };
         } catch (_) { return null; }
       }
+      // Donor-side bounded wait for bytes of an attachment whose LIVE send is
+      // still mid-flight (donor persists only after the send completes). A
+      // newcomer that joined during the send would otherwise be skipped
+      // silently — loadChatAttachmentBytes returns null while the durable
+      // row does not exist yet. Polls until the bytes appear, the total cap
+      // passes, or the session/room dies; bails early on a dead ctrl channel
+      // so a donor never paces a full 20s for a peer that left.
+      async function waitChatAttachmentBytes(ctx, aid, session) {
+        const deadline = Date.now() + CHAT_BYTES_WAIT_MS;
+        while (Date.now() < deadline) {
+          const stored = await loadChatAttachmentBytes(ctx, aid);
+          if (stored) return stored;
+          // Bail early only on a dead session or a room switch: a live send
+          // in flight is exactly what we are waiting for.
+          if (session && (!isCurrentPeerSession(session)
+            || !session.dcCtrl || session.dcCtrl.readyState !== 'open')) return null;
+          if (state.chatRoomCtx !== ctx) return null;
+          await new Promise((r) => setTimeout(r, CHAT_BYTES_POLL_MS));
+        }
+        return loadChatAttachmentBytes(ctx, aid);
+      }
+      // Deletes THIS room's retained bytes row for one attachment id and
+      // reports whether the durable row is actually gone: true when the
+      // committed transaction left no row under this key (deleted, or none
+      // was ever stored), false when the deletion could not complete —
+      // callers surface that instead of claiming success. Success is
+      // verified POST-commit (re-read), never inferred from pre-delete key
+      // existence.
       async function removeChatAttachment(ctx, aid) {
-        if (!ctx || !state.chatDb) return;
+        if (!ctx || !ctx.fp || !state.chatDb) return false;
         try {
           await withChatPersistLock(async () => {
             const db = state.chatDb;
@@ -5482,17 +5619,77 @@
             tx.objectStore(CHAT_IDB_FILES).delete(ctx.fp + '|' + aid);
             await idbTxComplete(tx);
           });
-        } catch (_) {}
+          // Verify after the delete tx committed: a competing write may have
+          // recreated the row; only an actually-absent row counts as gone.
+          const remaining = await withChatPersistLock(async () => {
+            const db = state.chatDb;
+            if (!db) return true; // db closed mid-flight: treat as gone (nothing retained)
+            const tx = db.transaction(CHAT_IDB_FILES, 'readonly');
+            const had = await idbRequest(tx.objectStore(CHAT_IDB_FILES).getKey(ctx.fp + '|' + aid));
+            return !!had;
+          });
+          return !remaining;
+        } catch (err) {
+          try {
+            state.chatStorageOk = false;
+            updateChatStatus();
+            console.warn('chat attachment delete failed:', err && err.name);
+          } catch (_) {}
+          return false;
+        }
       }
       // Local deletion tombstones: removing a record locally must not be
-      // undone by history replay re-offering the same rid; exclusions live
-      // with the room entry and are pruned with the same 48h horizon.
+      // undone by history replay re-offering it. A donor stores replayed
+      // copies under ITS OWN record ids, so the deleted rid alone cannot
+      // match — a tombstone therefore also carries the record's durable
+      // attachment id (aid) when it has one, and exclusion checks match
+      // BOTH identities (legacy rid-only entries still exclude their rid).
+      // Exclusions live with the room entry and are pruned with the same
+      // 48h horizon. Shape: Map(rid -> { ts, aid? }); persisted as
+      // [{ id, ts, aid? }].
       function chatExclusionsFromRoom(roomExclusions) {
         const map = new Map();
-        const list = (roomExclusions || []).filter((e) => e && typeof e.id === 'string' && e.id && Number.isFinite(e.ts));
+        const list = (roomExclusions || []).filter((e) => e && typeof e.id === 'string' && e.id && e.id.length <= 80
+          && Number.isFinite(e.ts)
+          && (e.aid === undefined || (typeof e.aid === 'string' && e.aid.length <= 48)));
         // Newest tombstones win when over the cap.
-        for (const e of list.sort((a, b) => b.ts - a.ts).slice(0, CHAT_EXCLUSIONS_MAX)) map.set(e.id, e.ts);
+        for (const e of list.sort((a, b) => b.ts - a.ts).slice(0, CHAT_EXCLUSIONS_MAX)) {
+          map.set(e.id, e.aid ? { ts: e.ts, aid: e.aid } : { ts: e.ts });
+        }
         return map;
+      }
+      // True when a record's durable attachment aid was locally deleted or
+      // cleared: ANY incoming copy carrying that aid — whatever record id a
+      // donor generated — is the same attachment resurrecting.
+      function chatAidExcluded(aid) {
+        const excl = state.chatExclusions;
+        if (!excl || !aid) return false;
+        for (const v of excl.values()) {
+          if (v && typeof v === 'object' && v.aid === aid) return true;
+        }
+        return false;
+      }
+      // Inbound/store gate for ONE record: suppressed when its own rid is
+      // tombstoned, or its durable aid was (covers donor-generated record
+      // ids). Only matches this room's map — never another room's records.
+      function chatRecordExcluded(rec) {
+        const excl = state.chatExclusions;
+        if (!excl || !rec || !rec.id) return false;
+        if (excl.has(rec.id)) return true;
+        return !!(rec.file && rec.file.aid && chatAidExcluded(rec.file.aid));
+      }
+      // Tombstones for the CURRENT records (ids + durable aids) — used by
+      // clearChatHistory so replay cannot resurrect exactly what was
+      // cleared, while other rooms' records stay untouched.
+      function chatTombstonesFromRecords(records) {
+        const list = [];
+        for (const rec of records) {
+          if (!rec || typeof rec.id !== 'string' || !rec.id) continue;
+          const t = { id: rec.id, ts: Date.now() };
+          if (rec.kind === 'file' && rec.file && rec.file.aid) t.aid = rec.file.aid;
+          list.push(t);
+        }
+        return list;
       }
       async function pruneChatRetention(currentCtx) {
         const db = state.chatDb;
@@ -5670,15 +5867,40 @@
         const snapshot = state.chatRecords.map(persistedChatRecord);
         return persistChatRoom(ctx, snapshot, exclusions);
       }
+      // Clear THIS room's local copy: drop all records/rows in the UI and
+      // tombstone exactly what is being cleared (each record's own rid plus
+      // every file record's durable aid), so a donor cannot replay the
+      // cleared content back under new record ids. Prior exclusions stay;
+      // other rooms' entries and attachment rows are never touched; remote
+      // copies are never touched. The durable delete must actually complete
+      // — if the persist cannot write, the UI reports a storage failure
+      // instead of a fake "cleared" success. Returns the chat-status i18n
+      // key it applied: 'chat.cleared' only when the durable copy (records
+      // + bytes) is verifiably cleared, otherwise the failure status key.
       async function clearChatHistory() {
         const ctx = state.chatRoomCtx;
+        // Snapshot BEFORE wiping in-memory state: these records are what the
+        // tombstones must cover.
+        const clearedRecords = state.chatRecords.slice();
+        endChatSyncIn('clear');
         state.chatRecords = [];
         state.chatSeen = new Set();
-        state.chatSyncIn = null;
         for (const key of Array.from(state.chatSyncOut.keys())) state.chatSyncOut.delete(key);
         // Exclusions/tombstones survive the clear: peers must not resurrect
         // records the user cleared within the 48h sync window.
         if (ctx) {
+          // Byte cleanup FIRST, tombstone persist LAST (commit ordering): a
+          // completed persist with no surviving replay source and a failed
+          // byte cleanup leaves exactly the residual-byte state; the reverse
+          // order would leave a cleared tombstone set that a failed record
+          // write could still resurrect from. Report failure honestly —
+          // the local UI copy is cleared either way, but the durable copy is
+          // only "cleared" when both steps succeeded.
+          // Room-scoped ALL-rows cleanup: every file row under this room's
+          // fingerprint goes with the clear — including stale/orphan rows
+          // no longer referenced by a surviving record. Other rooms' rows
+          // (and other members' copies) are unreachable by construction.
+          const removedBytes = await removeChatAttachmentsForRoom(ctx, null);
           const prior = await withChatPersistLock(async () => {
             const db = state.chatDb;
             if (!db) return null;
@@ -5686,11 +5908,83 @@
             const bytes = await idbRequest(tx.objectStore(CHAT_IDB_MSGS).get(ctx.fp));
             return bytes ? await decryptChatRecords(ctx, bytes) : null;
           }).catch(() => null);
+          // Prior exclusions first, then this clear's tombstones (same rid
+          // cleared again → its newest ts wins; the aid rides along).
           const exclusions = chatExclusionsFromRoom(prior && prior.exclusions);
-          await persistChatRoom(ctx, [], exclusions);
+          for (const t of chatTombstonesFromRecords(clearedRecords)) exclusions.set(t.id, t.aid ? { ts: t.ts, aid: t.aid } : { ts: t.ts });
+          try {
+            await persistChatRoom(ctx, [], exclusions);
+            if (!state.chatStorageOk || !removedBytes) {
+              const key = removedBytes ? 'chat.history.unavailable' : 'chat.storage.deleted.dirty';
+              setChatStatus(key);
+              renderChatMessages();
+              return key;
+            }
+          } catch (_) {
+            const key = removedBytes ? 'chat.history.unavailable' : 'chat.storage.deleted.dirty';
+            setChatStatus(key);
+            renderChatMessages();
+            return key;
+          }
         }
         renderChatMessages();
         setChatStatus('chat.cleared');
+        return 'chat.cleared';
+      }
+      // Bounded room-scoped byte cleanup: deletes ONLY the current room's
+      // retained rows for the given attachment ids (keys are roomFp-prefixed;
+      // other rooms' rows and other members' copies are unreachable). An
+      // omitted list means EVERY row under this room's fingerprint. Returns
+      // whether every targeted row is verifiably gone.
+      async function removeChatAttachmentsForRoom(ctx, aids) {
+        if (!ctx || !ctx.fp || !state.chatDb) return false;
+        try {
+          const set = aids && aids.length ? new Set(aids) : null;
+          let ok = true;
+          await withChatPersistLock(async () => {
+            const db = state.chatDb;
+            if (!db) return;
+            const tx = db.transaction(CHAT_IDB_FILES, 'readwrite');
+            const store = tx.objectStore(CHAT_IDB_FILES);
+            const keys = await idbRequest(store.getAllKeys());
+            const prefix = ctx.fp + '|';
+            for (const k of keys) {
+              const key = String(k);
+              if (!key.startsWith(prefix)) continue; // other rooms untouched
+              if (set && !set.has(key.slice(prefix.length))) continue; // other attachments untouched
+              store.delete(k);
+            }
+            await idbTxComplete(tx);
+          }).catch(() => { ok = false; });
+          if (!ok) return false;
+          // Verify from a fresh snapshot: the deleted keys must be gone.
+          await withChatPersistLock(async () => {
+            const db = state.chatDb;
+            if (!db) return;
+            const tx = db.transaction(CHAT_IDB_FILES, 'readonly');
+            const keys = await idbRequest(tx.objectStore(CHAT_IDB_FILES).getAllKeys());
+            const prefix = ctx.fp + '|';
+            for (const k of keys) {
+              const key = String(k);
+              if (key.startsWith(prefix) && (!set || set.has(key.slice(prefix.length)))) { ok = false; break; }
+            }
+          }).catch(() => { ok = false; });
+          if (!ok) {
+            try {
+              state.chatStorageOk = false;
+              updateChatStatus();
+              console.warn('chat attachment clear failed or incomplete');
+            } catch (_) {}
+          }
+          return ok;
+        } catch (err) {
+          try {
+            state.chatStorageOk = false;
+            updateChatStatus();
+            console.warn('chat attachment clear failed:', err && err.name);
+          } catch (_) {}
+          return false;
+        }
       }
       // Fire-and-forget persistence of the current room snapshot (records +
       // exclusions). Live sends and replayed records both funnel here.
@@ -8546,14 +8840,15 @@
         // leaving — pruning happens on the next startup/room access, not
         // eagerly at leave.
         if (!keepRoomEntry) flushChatHistory();
+        endChatSyncIn('clear');
         clearTimeout(state.chatPersistTimer);
         state.chatPersistTimer = null;
         state.chatRoomCtx = null;
-        state.chatSyncIn = null;
         for (const key of Array.from(state.chatSyncOut.keys())) state.chatSyncOut.delete(key);
         state.chatRecords = [];
         state.chatSeen = new Set();
         state.chatExclusions = null;
+        state.chatLastStatusKey = '';
         state.transfers.clear();
         state.sendQueue.length = 0;
         if (els.transferList) els.transferList.innerHTML = '';
@@ -9090,7 +9385,12 @@
       });
       els.chatClearBtn.addEventListener('click', () => {
         if (state.chatRecords.length && !window.confirm(t('chat.clear.confirm'))) return;
-        clearChatHistory().then(() => showToast(t('chat.cleared'), 'ok'));
+        clearChatHistory().then((statusKey) => {
+          // The toast reports what the DURABLE clear did, not a blanket
+          // success: a byte-cleanup or persist failure surfaces its own
+          // localized failure status instead of "cleared".
+          showToast(t(statusKey || 'chat.cleared'), statusKey === 'chat.cleared' ? 'ok' : 'err');
+        });
       });
       // Chat-card download delegation (receiver-local transfer ids only)
       els.chatList.addEventListener('click', async (ev) => {

@@ -54,6 +54,33 @@ async function enter(page, url, name) {
 }
 const send = async (page, text) => { await page.fill('#chatInput', text); await page.click('#chatSendBtn'); };
 
+// Gate sender slice reads at or above 256 KiB so a transfer pauses
+// mid-flight (same pattern as tests/file-fanout.e2e.mjs sliceGate).
+async function sliceGate(page, action) {
+  await page.evaluate((act) => {
+    if (act === 'install') {
+      if (window.__ffSlice) return;
+      const orig = File.prototype.slice;
+      const gate = Promise.withResolvers();
+      window.__ffSlice = { orig, gate, released: false };
+      File.prototype.slice = function (start, end, type) {
+        const blob = orig.call(this, start, end, type);
+        if (!window.__ffSlice.released && start >= 256 * 1024) {
+          const read = blob.arrayBuffer.bind(blob);
+          blob.arrayBuffer = () => gate.promise.then(read);
+        }
+        return blob;
+      };
+    } else {
+      const s = window.__ffSlice;
+      if (!s) return;
+      s.released = true;
+      s.gate.resolve();
+      if (act === 'restore') { File.prototype.slice = s.orig; delete window.__ffSlice; }
+    }
+  }, action);
+}
+
 // One stats helper: audio-only PCs (audio transceiver, no video/application
 // m-line, no data channels) with RTP totals, live mic senders and DTLS cipher.
 async function voiceStats(page) {
@@ -330,6 +357,89 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
   const snapAtt = await idbSnapshot(p1);
   secretsAbsentIn(snapAtt, [caption, fileName]);
 
+  // Mid-transfer JOIN race: donor starts a chat attachment send that is
+  // slice-gated (parks at 256 KiB, tests/file-fanout.e2e.mjs pattern), a
+  // THIRD fresh peer joins mid-flight, and the donor must replay the
+  // attachment to it AFTER the live send completes and bytes are persisted
+  // (waitChatAttachmentBytes) — placeholder resolves WITHOUT reload, exactly
+  // ONE card, no auto-download, bytes hash-match the deterministic fixture.
+  const raceCap = `racecap ${tag}`;
+  const raceName = `race-file-${tag}.bin`;
+  const raceSize = 1536 * 1024 + 197; // ~1.5MB: enough chunks to gate past 256 KiB
+  const raceFixture = Buffer.alloc(raceSize);
+  for (let i = 0; i < raceSize; i++) raceFixture[i] = (i * 29 + 11 + ((i >> 11) & 63)) & 255;
+  const raceHash = sha256(raceFixture);
+  secrets.push(raceCap, raceName);
+  await p1.page.fill('#chatInput', raceCap);
+  await p1.page.setInputFiles('#chatFileInput', {
+    name: raceName, mimeType: 'application/octet-stream', buffer: raceFixture,
+  });
+  // Donor stalls before any byte past 256 KiB is READ.
+  await sliceGate(p1.page, 'install');
+  // Baseline recipient is blocked on the card while the gate holds.
+  {
+    const msg = p2.page.locator('#chatList .chat-msg').filter({ hasText: raceName }).first();
+    await msg.waitFor({ state: 'visible', timeout: 40000 });
+    await until(async () => {
+      const status = await msg.locator('[data-chat-file-status]').first().textContent().catch(() => '');
+      return /%/.test(status || '') || null; // transfer row exists (0%/17%/…), not Done yet
+    }, 'P2 gated transfer row visible while parked', 20000);
+    dlBase[1] = downloads[1];
+    assert(downloads[1] - dlBase[1] === 0, `P2 auto-downloaded during gate (n=${downloads[1] - dlBase[1]})`);
+  }
+  // Fresh joiner arrives MID-FLIGHT; its ctrl sync creates a placeholder.
+  await enter(p3.page, uA.file, names[2]);
+  await waitNumber(p3.page, '#peerCountLabel', 2, 'P3 rejoin sees two peers');
+  await waitNumber(p3.page, '#fileChannelStatus', 8, 'P3 ready lanes = 8 after rejoin');
+  {
+    const count3 = await p3.page.locator('#chatList .chat-msg').filter({ hasText: raceName }).count();
+    assert(count3 === 1, `P3 got ${count3} race cards mid-transfer, want exactly 1`);
+    dlBase[2] = downloads[2];
+  }
+  // Release the gate: donor's live send completes, bytes persist, donor's
+  // replay to P3 (established ctrl path) follows without any new request.
+  await sliceGate(p1.page, 'release');
+  // Donor transfer row completes.
+  {
+    const msg = p2.page.locator('#chatList .chat-msg').filter({ hasText: raceName }).first();
+    await msg.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
+  }
+  // Newcomer resolves WITHOUT reload: exactly one card, no auto-download,
+  // dl button visible within ~40s of the gate release.
+  {
+    const count3 = await p3.page.locator('#chatList .chat-msg').filter({ hasText: raceName }).count();
+    assert(count3 === 1, `P3 ended with ${count3} race cards, want exactly 1`);
+    const msg = p3.page.locator('#chatList .chat-msg').filter({ hasText: raceName }).first();
+    await msg.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
+    assert(downloads[2] - dlBase[2] === 0, `P3 auto-downloaded the replayed race attachment (n=${downloads[2] - dlBase[2]}, t=${Date.now() - t0}ms)`);
+    const dlPromise = p3.page.waitForEvent('download', {
+      timeout: 25000, predicate: (d) => d.suggestedFilename() === raceName,
+    });
+    await msg.locator('[data-chat-dl]').click();
+    const dl = await dlPromise;
+    const stream = await dl.createReadStream();
+    const chunks = [];
+    for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+    const got = Buffer.concat(chunks);
+    assert(got.length === raceSize && sha256(got) === raceHash, 'P3 race attachment bytes/hash mismatch');
+  }
+  // Baseline recipient P2 can still download its LIVE-delivered copy.
+  {
+    const msg = p2.page.locator('#chatList .chat-msg').filter({ hasText: raceName }).first();
+    await msg.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
+    const dlPromise = p2.page.waitForEvent('download', {
+      timeout: 25000, predicate: (d) => d.suggestedFilename() === raceName,
+    });
+    await msg.locator('[data-chat-dl]').click();
+    const dl = await dlPromise;
+    const stream = await dl.createReadStream();
+    const chunks = [];
+    for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+    const got = Buffer.concat(chunks);
+    assert(got.length === raceSize && sha256(got) === raceHash, 'P2 live race attachment bytes/hash mismatch');
+  }
+  await sliceGate(p1.page, 'restore');
+
   // File corner cases: ZERO-byte and EXACTLY ONE-CHUNK (64 KiB) attachments
   // must transfer byte-exact to every recipient and be retained locally.
   {
@@ -543,6 +653,25 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
   await waitText(p1.page, markerB, 1, 'second-room marker restored after reload', 40000);
   assert((await textCount(p1.page, burst.at(-1))) === 0, 'second room leaked first-room history');
 
+  // Give room B a REAL attachment row so the room-A clear below proves
+  // cross-room byte isolation non-vacuously: clearing room A must delete
+  // only room A's rows and leave this room B row in place. A chat file
+  // needs a chatCapable peer lane, so P2 joins room B as the receiving
+  // member and leaves once the transfer completes (P2's own room A durable
+  // copy is separate storage and stays intact by construction).
+  const keepNameB = `roomB-keep-${tag}.bin`;
+  secrets.push(keepNameB);
+  await p2.page.goto(uB, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await p2.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+  await waitNumber(p1.page, '#peerCountLabel', 1, 'room B has one peer');
+  await waitNumber(p1.page, '#fileChannelStatus', 4, 'room B ready lanes');
+  await p1.page.setInputFiles('#chatFileInput', {
+    name: keepNameB, mimeType: 'application/octet-stream', buffer: Buffer.from([9, 8, 7, 6]),
+  });
+  await waitIdb(p1, (s) => s.files.length >= 1, 'room B attachment bytes row created');
+  await p2.page.locator('#leaveRoomBtn').click();
+  await waitNumber(p1.page, '#peerCountLabel', 0, 'room B sender left');
+
   // Local single-record delete: p1 deletes text1 from ITS OWN copy only.
   // p2/p3 (still in room A... p2/p3 left earlier in the voice phase) — the
   // durable tombstone must prevent resurrection on reload/re-sync.
@@ -566,9 +695,98 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
 
   // Clearing room A locally preserves room B; cleared history must NOT
   // return after reload (tombstones survive the clear).
+  const otherRoomRowsBefore = (await p1.page.evaluate(() => new Promise((resolve, reject) => {
+    const req = indexedDB.open('v_donz_si_chat_v3', 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('msgs')) db.createObjectStore('msgs');
+      if (!db.objectStoreNames.contains('files')) db.createObjectStore('files');
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  }).then((db) => new Promise((resolve, reject) => {
+    const tx = db.transaction('files', 'readonly');
+    const req = tx.objectStore('files').getAllKeys();
+    req.onsuccess = () => { db.close(); resolve((req.result || []).map(String).length); };
+    req.onerror = () => { db.close(); reject(req.error); };
+  }))));
   p1.page.once('dialog', async (d) => { try { await d.accept(); } catch {} });
   await p1.page.locator('#chatClearBtn').click();
   await until(async () => (await p1.page.locator('#chatList .chat-msg').count()) === 0 || null, 'room A cleared locally');
+  // Durable clear verification: the tombstone entries (rids + file aids of
+  // the cleared records) must be inside the encrypted room-A entry, and
+  // every retained bytes row under room A's fingerprint must be gone while
+  // room B's rows stay. The room key is derived with the app's public
+  // HKDF labels; exclusions are read decrypted (same shape the app uses).
+  {
+    await sleep(600); // the persist write completes before the reload below
+    const clearedAids = await p1.page.evaluate(async ({ room, otherRoomRowsBefore }) => {
+      const token = String(room).trim().toLowerCase();
+      const enc = new TextEncoder();
+      const prk = await crypto.subtle.importKey('raw', enc.encode('v-donz-si/chat-seed/v2:' + token), 'HKDF', false, ['deriveKey']);
+      const key = await crypto.subtle.deriveKey(
+        { name: 'HKDF', hash: 'SHA-256', salt: enc.encode('v-donz-si/chat-salt/v2'), info: enc.encode('v-donz-si/chat-idb-entry/v3') },
+        prk, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+      const fpBuf = await crypto.subtle.digest('SHA-256', enc.encode('v-donz-si/chat-fp/v3:' + token));
+      const fp = Array.from(new Uint8Array(fpBuf)).slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open('v_donz_si_chat_v3', 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('msgs')) db.createObjectStore('msgs');
+          if (!db.objectStoreNames.contains('files')) db.createObjectStore('files');
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const read = (storeName) => new Promise((resolve, reject) => {
+        const tx = db.transaction(storeName, 'readonly');
+        const store = tx.objectStore(storeName);
+        const reqAll = store.getAllKeys();
+        reqAll.onsuccess = () => resolve(reqAll.result || []);
+        reqAll.onerror = () => reject(reqAll.error);
+      });
+      const msgKeys = await read('msgs');
+      const entry = msgKeys.includes(fp)
+        ? await new Promise((resolve, reject) => {
+          const tx = db.transaction('msgs', 'readonly');
+          const req = tx.objectStore('msgs').get(fp);
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        })
+        : null;
+      let tombstoneAids = null;
+      if (entry) {
+        const bytes = entry instanceof ArrayBuffer ? new Uint8Array(entry)
+          : entry && entry.buffer instanceof ArrayBuffer ? new Uint8Array(entry.buffer, entry.byteOffset || 0, entry.byteLength)
+          : null;
+        if (!bytes || bytes.length < 13) throw new Error('unexpected msgs entry shape');
+        const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(0, 12) }, key, bytes.slice(12));
+        const obj = JSON.parse(new TextDecoder().decode(plain));
+        tombstoneAids = (obj.exclusions || []).map((e) => e.aid).filter(Boolean);
+        if (!(Array.isArray(obj.records) && obj.records.length === 0)) throw new Error('clear must leave zero durable records in the encrypted entry');
+      }
+      const fileKeys = (await read('files')).map(String);
+      db.close();
+      return {
+        entryPresent: !!entry,
+        recordCount: entry ? 0 : -1, // records cleared: count checked via DOM below
+        tombstoneAids,
+        roomAFileKeys: fileKeys.filter((k) => k.startsWith(fp + '|')),
+        roomBFileKeys: fileKeys.filter((k) => !k.startsWith(fp + '|') && k.includes('|')),
+        otherRoomRowsBefore,
+      };
+    }, { room: roomA, otherRoomRowsBefore });
+    assert(clearedAids.entryPresent, 'cleared room A entry must remain (tombstones only)');
+    assert(Array.isArray(clearedAids.tombstoneAids) && clearedAids.tombstoneAids.length >= 1,
+      'clear must write tombstones for cleared records (none found)');
+    assert(clearedAids.roomAFileKeys.length === 0, `room A retained bytes not deleted by clear (${clearedAids.roomAFileKeys.length} rows)`);
+    // NON-VACUOUS cross-room check: room B holds a real attachment row
+    // (roomB-keep-*.bin) seeded before the clear; clearing room A must
+    // delete only room A's rows and leave exactly the other rooms' rows.
+    assert(clearedAids.roomBFileKeys.length === 1, `clearing room A left ${clearedAids.roomBFileKeys.length} other-room rows, want 1`);
+    assert(clearedAids.roomBFileKeys.length === clearedAids.otherRoomRowsBefore, 'clearing room A deleted another room\'s retained bytes');
+  }
   await p1.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
   await p1.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
   await sleep(1200);
@@ -576,6 +794,23 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
   await p1.page.goto(uB, { waitUntil: 'domcontentloaded', timeout: 30000 });
   await p1.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
   await waitText(p1.page, markerB, 1, 'room B preserved after clearing room A', 40000);
+
+  // Room-scoped byte deletion via the single-record delete path: room B
+  // holds text + the roomB-keep attachment; deleting the file card must
+  // remove its bytes row (and leave the text), proving the delete path
+  // drops the row even outside the clear flow.
+  {
+    const rowsBBefore = await p1.page.locator('#chatList .chat-msg').count();
+    const fileRowB = p1.page.locator('#chatList .chat-msg').filter({ hasText: keepNameB }).first();
+    await p1.page.once('dialog', async (d) => { try { await d.accept(); } catch {} });
+    await fileRowB.locator('[data-chat-del]').click();
+    await until(async () => (await p1.page.locator('#chatList .chat-msg').count()) === rowsBBefore - 1 || null, 'room B record deleted locally');
+    await sleep(800);
+    const snapAfter = await idbSnapshot(p1);
+    assert(snapAfter && snapAfter.msgs.length >= 2, 'delete removed durable room entries entirely');
+    assert(snapAfter.files.length === 0, 'deleted room B attachment row must be gone; no retained bytes may remain');
+    assert((await textCount(p1.page, markerB)) === 1, 'room B text must survive the file delete');
+  }
 
   // Deterministic 48h room expiry: the WHOLE room shares one `expiresAt`
   // refreshed on every persist and on leave/pagehide. Seed room B's entry
@@ -678,6 +913,9 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
       secondRoomLocalEcho: true,
       firstRoomSurvivedSecond: true,
       clearPreservedSecond: true,
+      clearTombstonesWithAids: true,
+      clearDeletedRoomBytesKeptOtherRoom: true,
+      singleDeleteRemovedBytesRow: true,
       localDeleteNoResurrect: true,
       expiredPruned: true,
       encryptedAtRest: true,

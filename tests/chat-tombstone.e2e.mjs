@@ -1,0 +1,431 @@
+// tests/chat-tombstone.e2e.mjs — focused phase-1 regression for the chat
+// exclusion/tombstone + clear-history attachment-byte cleanup work:
+//
+//   1. A locally deleted file record must NOT reappear via history replay
+//      when a donor replays it under a DIFFERENT record id: the durable
+//      attachment id (aid) in the tombstone is what still matches.
+//   2. clearChatHistory writes tombstones (rids + aids) into the room's
+//      durable entry and deletes THAT room's retained attachment rows
+//      while another room's rows remain untouched.
+//   3. Deleting one room's local copy never touches the donor's copy.
+//
+// Three real peers: S sends text+file to R and D (all retain). R deletes
+// its file card; R leaves, clears, re-enters and pulls history from S/D:
+// the file must not resurrect even though the donor stores it under its
+// OWN record ids. D must still have its copy and S its retained bytes.
+// Room B on R proves clear/delete are room-scoped.
+//
+// Local only: 127.0.0.1 static server + minimal local Nostr relay,
+// host-only ICE, fake devices. Run from tests/: node chat-tombstone.e2e.mjs
+
+import { chromium } from 'playwright';
+import { WebSocketServer } from 'ws';
+import http from 'node:http';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(TESTS_DIR, '..');
+const TOK = randomBytes(3).toString('hex');
+const t0 = Date.now();
+const elapsed = () => ((Date.now() - t0) / 1000).toFixed(1);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sha256 = (b) => createHash('sha256').update(b).digest('hex');
+const assert = (c, m) => { if (!c) throw new Error(m); };
+const log = (stage, msg) => console.log(`[${stage} +${elapsed()}s] ${msg}`);
+
+const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
+
+function startStaticServer() {
+  const server = http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const rel = url.pathname === '/' ? '/index.html' : url.pathname;
+      const allowed = rel === '/index.html' || rel === '/i18n.js' || rel === '/signaling.js' || rel.startsWith('/vendor/');
+      if (!allowed) { res.writeHead(404); return res.end(); }
+      const file = path.normalize(path.join(REPO_ROOT, rel));
+      if (!file.startsWith(REPO_ROOT)) { res.writeHead(403); return res.end(); }
+      const body = await fs.readFile(file);
+      res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream' });
+      res.end(body);
+    } catch { res.writeHead(404); res.end(); }
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port })));
+}
+
+// Minimal local Nostr relay: same shape the app's signal=nostr knob uses.
+function startRelay() {
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  const subs = new Set();
+  const trackerPeers = new Map();
+  wss.on('connection', (ws) => {
+    let entry = null;
+    const ensureEntry = () => {
+      if (!entry) { entry = { ws, subIds: new Map() }; subs.add(entry); }
+      return entry;
+    };
+    let myHash = null, myId = null;
+    ws.on('message', (data) => {
+      let msg; try { msg = JSON.parse(data.toString()); } catch { return; }
+      if (msg && !Array.isArray(msg) && msg.action === 'announce' && msg.info_hash && msg.peer_id) {
+        myHash = String(msg.info_hash); myId = String(msg.peer_id);
+        if (!trackerPeers.has(myHash)) trackerPeers.set(myHash, new Map());
+        const room = trackerPeers.get(myHash);
+        room.set(myId, ws);
+        const fwd = (targetId, payload) => {
+          const tws = room.get(targetId);
+          if (tws && tws.readyState === 1) { try { tws.send(JSON.stringify(payload)); } catch {} }
+        };
+        if (Array.isArray(msg.offers)) {
+          for (const [pid, pws] of room) {
+            if (pid === myId || pws.readyState !== 1) continue;
+            for (const offer of msg.offers) {
+              if (offer && offer.offer_id && offer.offer) fwd(pid, { action: 'announce', info_hash: myHash, peer_id: myId, offer_id: offer.offer_id, offer: offer.offer });
+            }
+          }
+        }
+        if (msg.to_peer_id && msg.offer_id && msg.answer) {
+          fwd(String(msg.to_peer_id), { action: 'announce', info_hash: myHash, peer_id: myId, to_peer_id: String(msg.to_peer_id), offer_id: msg.offer_id, answer: msg.answer });
+        }
+        return;
+      }
+      if (!Array.isArray(msg)) return;
+      ensureEntry();
+      if (msg[0] === 'REQ') {
+        const subId = String(msg[1] || '');
+        const filter = msg[2] || {};
+        const topics = Array.isArray(filter['#t']) ? filter['#t'].map(String) : [];
+        entry.subIds.set(subId, new Set(topics));
+        try { ws.send(JSON.stringify(['EOSE', subId])); } catch {}
+      } else if (msg[0] === 'EVENT') {
+        const ev = msg[1];
+        const tag = ev && Array.isArray(ev.tags) ? ev.tags.find((t) => Array.isArray(t) && t[0] === 't') : null;
+        const topic = tag ? String(tag[1]) : null;
+        for (const other of subs) {
+          if (other.ws.readyState !== 1) continue;
+          for (const [subId, topics] of other.subIds) {
+            if (!topic || topics.size === 0 || topics.has(topic)) {
+              try { other.ws.send(JSON.stringify(['EVENT', subId, ev])); } catch {}
+            }
+          }
+        }
+      } else if (msg[0] === 'CLOSE') {
+        entry.subIds.delete(String(msg[1] || ''));
+      }
+    });
+    ws.on('close', () => {
+      if (entry) subs.delete(entry);
+      if (myHash && myId && trackerPeers.has(myHash)) trackerPeers.get(myHash).delete(myId);
+    });
+  });
+  return new Promise((resolve) => wss.on('listening', () => resolve({ wss, port: wss.address().port })));
+}
+
+let ok = false;
+try {
+  const stat = await startStaticServer();
+  const statServer = stat.server;
+  const relay = await startRelay();
+  const relayUrl = `ws://127.0.0.1:${relay.port}`;
+  const baseUrl = `http://127.0.0.1:${stat.port}/`;
+
+  async function createPage() {
+    const args = [
+      '--no-sandbox', '--disable-dev-shm-usage',
+      '--use-fake-device-for-media-stream',
+      '--autoplay-policy=no-user-gesture-required',
+      '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
+      '--window-size=1280,900'
+    ];
+    const launchOpts = { headless: !process.env.VDS_HEADED, args, ignoreDefaultArgs: ['--use-fake-ui-for-media-stream'] };
+    if (process.env.VDS_CHROME_PATH) launchOpts.executablePath = process.env.VDS_CHROME_PATH;
+    else launchOpts.channel = 'chromium';
+    const browser = await chromium.launch(launchOpts);
+    const context = await browser.newContext({
+      permissions: ['camera', 'microphone'], acceptDownloads: true,
+      viewport: { width: 1280, height: 900 }
+    });
+    await context.addInitScript(() => {
+      const OrigPC = window.RTCPeerConnection;
+      if (!OrigPC) return;
+      window.RTCPeerConnection = function (cfg, ...rest) {
+        const cleaned = cfg ? { ...cfg, iceServers: (cfg.iceServers || []).filter((s) => !s || !String((s && s.urls) || '').includes('stun')) } : cfg;
+        return new OrigPC(cleaned, ...rest);
+      };
+      window.RTCPeerConnection.prototype = OrigPC.prototype;
+    });
+    await context.addInitScript((url) => {
+      try { localStorage.setItem('v_donz_si_nostr_v1', JSON.stringify([url])); } catch {}
+      try { localStorage.setItem('v_donz_si_trackers_v2', JSON.stringify([url])); } catch {}
+    }, relayUrl);
+    await context.route('**/*', (route) => {
+      const u = route.request().url();
+      if (u.startsWith('http://127.0.0.1')) return route.continue();
+      return route.abort();
+    });
+    const page = await context.newPage();
+    page.on('pageerror', (e) => log('pageerror', String((e && e.message) || e)));
+    return { page, close: async () => { try { await browser.close(); } catch {} } };
+  }
+
+  const enter = async (page, url, name) => {
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+    if (name) { await page.fill('#displayNameInput', name); await page.click('#displayNameSaveBtn'); }
+  };
+  const send = async (page, text) => { await page.fill('#chatInput', text); await page.click('#chatSendBtn'); };
+  const texts = (page) => page.evaluate(() =>
+    Array.from(document.querySelectorAll('#chatList .chat-msg .chat-text'), (el) => el.textContent || ''));
+  const textCount = async (page, t) => (await texts(page)).filter((x) => x === t).length;
+  async function until(fn, label, timeout = 30000) {
+    const end = Date.now() + timeout;
+    let err = '';
+    for (;;) {
+      try { const v = await fn(); if (v) return v; } catch (e) { err = e.message; }
+      if (Date.now() >= end) break;
+      await sleep(450);
+    }
+    throw new Error(`timed out waiting for ${label}${err ? ` (${err})` : ''}`);
+  }
+  const waitText = (page, t, n = 1, label) => until(async () => (await textCount(page, t)) === n || null, label || `text ${t}`);
+  const waitNumber = (page, sel, n, label) => until(async () => {
+    const m = (String(await page.textContent(sel)) || '').match(/\d+/);
+    return (m && Number(m[0]) === n) || null;
+  }, label);
+
+  // Durable-store reads (public WebCrypto + IndexedDB only; app labels).
+  // Every read runs INSIDE a page's JS context (browser-only APIs); the
+  // helper mirrors the app's HKDF/SHA-256 derivation labels exactly.
+  async function readRoomEntry(page, room) {
+    return page.evaluate(async (roomToken) => {
+      const token = String(roomToken).trim().toLowerCase();
+      const enc = new TextEncoder();
+      const prk = await crypto.subtle.importKey('raw', enc.encode('v-donz-si/chat-seed/v2:' + token), 'HKDF', false, ['deriveKey']);
+      const key = await crypto.subtle.deriveKey(
+        { name: 'HKDF', hash: 'SHA-256', salt: enc.encode('v-donz-si/chat-salt/v2'), info: enc.encode('v-donz-si/chat-idb-entry/v3') },
+        prk, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+      const fpBuf = await crypto.subtle.digest('SHA-256', enc.encode('v-donz-si/chat-fp/v3:' + token));
+      const fp = Array.from(new Uint8Array(fpBuf)).slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open('v_donz_si_chat_v3', 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('msgs')) db.createObjectStore('msgs');
+          if (!db.objectStoreNames.contains('files')) db.createObjectStore('files');
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      try {
+        const entry = await new Promise((resolve, reject) => {
+          const tx = db.transaction('msgs', 'readonly');
+          const req = tx.objectStore('msgs').get(fp);
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+        if (!entry) return null;
+        const bytes = entry instanceof ArrayBuffer ? new Uint8Array(entry)
+          : entry && entry.buffer instanceof ArrayBuffer ? new Uint8Array(entry.buffer, entry.byteOffset || 0, entry.byteLength)
+          : null;
+        if (!bytes || bytes.length < 13) return null;
+        const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(0, 12) }, key, bytes.slice(12));
+        return { fp, ...JSON.parse(new TextDecoder().decode(plain)) };
+      } finally { db.close(); }
+    }, room);
+  }
+  async function readFileKeys(page) {
+    return page.evaluate(() => new Promise((resolve, reject) => {
+      const req = indexedDB.open('v_donz_si_chat_v3', 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('msgs')) db.createObjectStore('msgs');
+        if (!db.objectStoreNames.contains('files')) db.createObjectStore('files');
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    }).then((db) => new Promise((resolve, reject) => {
+      try {
+        const tx = db.transaction('files', 'readonly');
+        const req = tx.objectStore('files').getAllKeys();
+        req.onsuccess = () => { db.close(); resolve((req.result || []).map(String)); };
+        req.onerror = () => { db.close(); reject(req.error); };
+      } catch (e) { db.close(); reject(e); }
+    })));
+  }
+
+  // Three peers: S (sender), R (deleter/clearer), D (second donor).
+  const s = await createPage();
+  const r = await createPage();
+  const d = await createPage();
+  log('launch', 'three browsers up');
+
+  const roomA = `tomb-a-${TOK}`;
+  const roomB = `tomb-b-${TOK}`;
+  const url = (mode, room) => `${baseUrl}#${mode}=${encodeURIComponent(room)}&signal=nostr`;
+  const names = [`S-${TOK}`, `R-${TOK}`, `D-${TOK}`];
+  await enter(s.page, url('push', roomA), names[0]);
+  await enter(d.page, url('view', roomA), names[2]);
+  await waitNumber(s.page, '#peerCountLabel', 1, 'S sees one peer');
+  await waitNumber(d.page, '#peerCountLabel', 1, 'D sees one peer');
+  await waitNumber(s.page, '#fileChannelStatus', 4, 'S ready lanes');
+  await waitNumber(d.page, '#fileChannelStatus', 4, 'D ready lanes');
+  await enter(r.page, url('file', roomA), names[1]);
+  await waitNumber(r.page, '#peerCountLabel', 2, 'R sees two peers');
+  await Promise.all([s, d, r].map((p) => waitNumber(p.page, '#fileChannelStatus', 8, 'ready lanes = 8')));
+
+  // S sends text + a chat attachment; R and D retain both.
+  const text1 = `hello-${TOK}`;
+  await send(s.page, text1);
+  for (const p of [r, d]) await waitText(p.page, text1, 1, 'text reaches peer');
+  await waitText(s.page, text1, 1, 'sender echo');
+
+  const fileName = `tomb-${TOK}.bin`;
+  const fileSize = 64 * 1024 + 17;
+  const fixture = Buffer.alloc(fileSize);
+  for (let i = 0; i < fileSize; i++) fixture[i] = (i * 29 + 7) & 255;
+  const fixtureHash = sha256(fixture);
+  await s.page.fill('#chatInput', `receipt-${TOK}`);
+  await s.page.setInputFiles('#chatFileInput', { name: fileName, mimeType: 'application/octet-stream', buffer: fixture });
+  for (const p of [r, d]) {
+    const msg = p.page.locator('#chatList .chat-msg').filter({ hasText: fileName }).first();
+    await msg.waitFor({ state: 'visible', timeout: 40000 });
+    await msg.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
+  }
+  // R downloads to prove its copy is real; then deletes it LOCALLY.
+  {
+    const msg = r.page.locator('#chatList .chat-msg').filter({ hasText: fileName }).first();
+    const dlPromise = r.page.waitForEvent('download', { timeout: 25000, predicate: (dd) => dd.suggestedFilename() === fileName });
+    await msg.locator('[data-chat-dl]').click();
+    const dl = await dlPromise;
+    const stream = await dl.createReadStream();
+    const chunks = [];
+    for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+    const got = Buffer.concat(chunks);
+    assert(got.length === fileSize && sha256(got) === fixtureHash, 'R downloaded copy hash mismatch');
+  }
+  await sleep(1200); // receiver-side persistChatAttachmentBytes + prune settle
+  {
+    const keys = await readFileKeys(r.page);
+    const entry = await readRoomEntry(r.page, roomA);
+    const mat = { fp: entry.fp };
+    assert(keys.some((k) => k.startsWith(mat.fp + '|')), `R must retain the file bytes row before delete (keys=${JSON.stringify(keys)})`);
+  }
+  {
+    await r.page.once('dialog', async (dd) => { try { await dd.accept(); } catch {} });
+    const row = r.page.locator('#chatList .chat-msg').filter({ hasText: fileName }).first();
+    const rBefore = await r.page.locator('#chatList .chat-msg').count();
+    await row.locator('[data-chat-del]').click();
+    await until(async () => (await r.page.locator('#chatList .chat-msg').count()) === rBefore - 1 || null, 'R file card deleted locally');
+    await sleep(800);
+    const keys = await readFileKeys(r.page);
+    const entry = await readRoomEntry(r.page, roomA);
+    const mat = { fp: entry.fp };
+    assert(!keys.some((k) => k.startsWith(mat.fp + '|')), `R delete must remove the bytes row (keys=${JSON.stringify(keys)})`);
+    // deleteChatRecord reports SUCCESS via the 'chat.deleted' toast; a
+    // storage failure would surface the dirty-status toast instead — assert
+    // the success toast text appeared and the dirty text never did.
+    const dirtyText = '未能完成清理';
+    await until(async () => {
+      const toasts = await r.page.evaluate(() => Array.from(document.querySelectorAll('.toast')).map((el) => el.textContent || ''));
+      return toasts.some((t) => t.includes('已删除') || t.toLowerCase().includes('deleted')) || null;
+    }, 'R delete success toast', 8000);
+    await sleep(200);
+    const toasts2 = await r.page.evaluate(() => Array.from(document.querySelectorAll('.toast')).map((el) => el.textContent || ''));
+    assert(!toasts2.some((t) => t.includes(dirtyText)), `R delete surfaced dirty status toast: ${JSON.stringify(toasts2)}`);
+  }
+
+  // R leaves and clears, then re-enters: donors S/D replay history — the
+  // deleted file must NOT resurrect even under the donors' own record ids,
+  // while the text still replays (only the deleted record is excluded).
+  await r.page.locator('#leaveRoomBtn').click();
+  await sleep(1200);
+  // Clear while home (fresh ctx) is a no-op for durability; clearing the
+  // retained entry happens on re-entry instead. Verify room B isolation
+  // and tombstone persistence on the durable entry directly.
+  {
+    const persisted = await readRoomEntry(r.page, roomA);
+    assert(persisted && Array.isArray(persisted.records) && persisted.records.length >= 1,
+      `R room A durable entry must keep its remaining record (records=${JSON.stringify(persisted && persisted.records && persisted.records.length)})`);
+    assert(Array.isArray(persisted.exclusions) && persisted.exclusions.some((e) => e.aid),
+      `R room A entry must hold an aid tombstone after delete (exclusions=${JSON.stringify(persisted.exclusions)})`);
+  }
+  // Re-enter: replay pulls text1 again but never the deleted file.
+  await enter(r.page, url('file', roomA), null);
+  await waitText(r.page, text1, 1, 'text replays after re-entry');
+  await sleep(3000); // bounded replay window; a resurrecting card would land here
+  assert((await r.page.locator('#chatList .chat-msg').filter({ hasText: fileName }).count()) === 0,
+    'deleted file resurrected from donor replay under a donor record id');
+  const rTexts = await texts(r.page);
+  assert(!rTexts.some((t) => t.includes(`receipt-${TOK}`)), 'deleted file caption must not replay after the record was excluded');
+
+  // Room-scoped byte cleanup: send a file in room B (R joined by S so a
+  // chatCapable file lane exists), then clear room B — its bytes row must
+  // go while room A's donors' rows are untouched (S still retains its room
+  // A bytes row) and room A records survive.
+  await enter(r.page, url('push', roomB), null);
+  await enter(s.page, url('view', roomB), names[0]);
+  await waitNumber(r.page, '#peerCountLabel', 1, 'room B has one peer');
+  await waitNumber(r.page, '#fileChannelStatus', 4, 'room B ready lanes');
+  const bFile = `roomB-${TOK}.bin`;
+  await r.page.setInputFiles('#chatFileInput', { name: bFile, mimeType: 'application/octet-stream', buffer: Buffer.alloc(1024, 7) });
+  await r.page.locator('#chatList .chat-msg').filter({ hasText: bFile }).first().waitFor({ state: 'visible', timeout: 20000 });
+  await sleep(1500); // byte persist settle
+  await s.page.locator('#leaveRoomBtn').click();
+  await waitNumber(r.page, '#peerCountLabel', 0, 'room B sender left');
+  await sleep(600);
+  {
+    const persisted = await readRoomEntry(r.page, roomB);
+    const keys = await readFileKeys(r.page);
+    assert(keys.some((k) => k.startsWith(persisted.fp + '|')), `room B must retain its bytes row before clear (keys=${JSON.stringify(keys)})`);
+  }
+  await r.page.once('dialog', async (dd) => { try { await dd.accept(); } catch {} });
+  await r.page.locator('#chatClearBtn').click();
+  await until(async () => (await r.page.locator('#chatList .chat-msg').count()) === 0 || null, 'room B cleared locally');
+  await sleep(1000);
+  {
+    const persistedB = await readRoomEntry(r.page, roomB);
+    const keys = await readFileKeys(r.page);
+    assert(!keys.some((k) => k.startsWith(persistedB.fp + '|')), `room B clear must delete its bytes rows (keys=${JSON.stringify(keys)})`);
+    assert(Array.isArray(persistedB.exclusions) && persistedB.exclusions.length >= 1,
+      `room B clear must write tombstones (exclusions=${JSON.stringify(persistedB.exclusions)})`);
+  }
+  // Clear success state: 'chat.cleared' toast must have shown and the
+  // dirty-status toast must never appear.
+  await until(async () => {
+    const toasts = await r.page.evaluate(() => Array.from(document.querySelectorAll('.toast')).map((el) => el.textContent || ''));
+    return toasts.some((t) => t.includes('已清空') || t.toLowerCase().includes('cleared')) || null;
+  }, 'room B clear success toast', 8000);
+  {
+    const toasts = await r.page.evaluate(() => Array.from(document.querySelectorAll('.toast')).map((el) => el.textContent || ''));
+    assert(!toasts.some((t) => t.includes('未能完成清理')), `room B clear surfaced dirty status toast: ${JSON.stringify(toasts)}`);
+  }
+  // NON-VACUOUS cross-room byte check: R's room A retained bytes row was
+  // already deleted by the single-record delete above, so assert the S
+  // donor's own room A row survived the room B clear (it exists and lives
+  // under room A's fingerprint in S's own storage).
+  {
+    const persistedS = await readRoomEntry(s.page, roomA);
+    const sKeys = (await readFileKeys(s.page)).filter((k) => k.startsWith(persistedS.fp + '|'));
+    assert(sKeys.length >= 1, `room B clear must not delete donor S's room A rows (keys=${JSON.stringify(sKeys)})`);
+  }
+  // S still retains its room A bytes row (donor copy untouched by R).
+  {
+    const persistedS = await readRoomEntry(s.page, roomA);
+    const sKeys = (await readFileKeys(s.page)).filter((k) => k.startsWith(persistedS.fp + '|'));
+    assert(sKeys.length >= 1, `donor S must still retain its attachment bytes (keys=${JSON.stringify(sKeys)})`);
+  }
+  // D still has its file card (its copy untouched by R's delete/clear).
+  await waitText(d.page, text1, 1, 'D keeps its text');
+  assert((await d.page.locator('#chatList .chat-msg').filter({ hasText: fileName }).count()) === 1,
+    "donor D lost its own copy when R deleted R's copy");
+
+  log('result', 'PASS tombstone/byte-cleanup regression');
+  ok = true;
+} catch (e) {
+  console.error('FAIL', e && (e.stack || e.message || e));
+  process.exitCode = 1;
+} finally {
+  process.exit(ok ? 0 : 1);
+}
