@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#EDEAE0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-DCmnBPLx8btC6SqIW5QqQMRFk1jTPfloxezxH4EcMhQ='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; worker-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-h1Vif1WHlZkOwhAU3gz7GA5x+MU5k/RluExPPEDjXsU='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; worker-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'">
   <title>v.donz.si — 纯静态超高清 WebRTC 多人视频与并发文件传输</title>
   <script src="i18n.js"></script>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23110F0C'/%3E%3Cg fill='none' stroke='%239C3A24' stroke-width='2'%3E%3Ccircle cx='32' cy='32' r='21' opacity='.35'/%3E%3Ccircle cx='32' cy='32' r='13' opacity='.65'/%3E%3Ccircle cx='32' cy='32' r='5' opacity='.9'/%3E%3C/g%3E%3Ccircle cx='32' cy='32' r='2.5' fill='%23D2764F'/%3E%3C/svg%3E">
@@ -1752,6 +1752,8 @@
         chatSyncIn: null, // Incoming replay session: { donorPeerId, expiresAt, seen:Set(rid) }
         chatSyncOut: new Map(), // remotePeerId -> { session }
         chatExclusions: null, // Local deletion tombstones for the active room: Map(rid -> { ts, aid? }); rid + durable-aid identity, survives "clear".
+        chatRestorePending: new Set(), // transferIds with an in-flight durable-bytes restore (dedupes concurrent card refreshes)
+        chatRestoreFailed: new Set(), // transferIds whose durable bytes could not be restored; card shows unavailable, no fake transfer row
       };
 
       // ============================================================
@@ -4570,7 +4572,11 @@
             // Durable local copy: after a reload (or on a replayed record) the
             // per-session transfer row is gone, but the 48h retained bytes
             // are still in IndexedDB — restore them into a fresh transfer.
-            if (tid && state.chatRoomCtx) {
+            // A failed restore is memoized (never a fake transfer row): show
+            // the unavailable wording and do NOT retrigger the restore.
+            if (tid && state.chatRestoreFailed.has(tid)) {
+              el.textContent = t('chat.file.unavailable');
+            } else if (tid && state.chatRoomCtx) {
               restoreChatAttachment(tid).catch(() => {});
               el.textContent = t('chat.history.loading');
             } else {
@@ -4604,65 +4610,63 @@
       async function restoreChatAttachment(transferId) {
         const rec = state.chatRecords.find((r) => r.file && r.file.transferId === transferId);
         if (!rec || !rec.file.aid || state.transfers.has(transferId)) return;
+        // One in-flight restore per transfer id: a second card refresh while the
+        // IDB read is pending must not duplicate the work.
+        if (state.chatRestorePending.has(transferId) || state.chatRestoreFailed.has(transferId)) return;
+        state.chatRestorePending.add(transferId);
         const ctx = state.chatRoomCtx;
         const sameRoom = () => state.chatRoomCtx === ctx && state.runId === myRun && state.roomId === myRoom && state.mode === myMode;
         const myRun = state.runId;
         const myRoom = state.roomId;
         const myMode = state.mode;
-        const stored = await loadChatAttachmentBytes(ctx, rec.file.aid);
-        // Failure path: the durable bytes are gone (pruned/evicted/cleared)
-        // or the row's length no longer matches the record. If this is still
-        // the same room/run, mark the card UNAVAILABLE (not stuck on
-        // "Loading…") — its hidden button stays hidden. A room-switch or a
-        // stale async response must NOT touch the DOM of another room.
-        // Zero-byte blobs are valid (size===0 is success, not failure).
-        if (!stored || stored.blob.size !== rec.file.size) {
-          if (sameRoom()) {
-            const tObj = {
-              id: transferId,
-              seq: 0,
-              name: rec.file.name,
-              size: rec.file.size,
-              mime: rec.file.mime,
-              totalChunks: 0,
-              dir: 'recv',
-              received: 0,
-              chunks: [],
-              startedAt: performance.now(),
-              done: false,
-              failed: true,
-              blobUrl: null,
-              chat: true
-            };
-            state.transfers.set(transferId, tObj);
-            renderTransfers();
-            refreshChatFileCards();
+        try {
+          const stored = await loadChatAttachmentBytes(ctx, rec.file.aid);
+          // Failure path: the durable bytes are gone (pruned/evicted/cleared)
+          // or the row's length no longer matches the record. If this is still
+          // the same room/run AND the record still exists, memoize the failure
+          // so the card shows UNAVAILABLE (not stuck on "Loading…") without a
+          // fake dir:'recv' transfer row (which would render a bogus 0% row and
+          // permanently consume FILE_RECEIVE_MAX_COUNT/TOTAL slots).
+          // Zero-byte blobs are valid (size===0 is success, not failure).
+          if (!stored || stored.blob.size !== rec.file.size) {
+            const stillListed = state.chatRecords.some((r) => r.file && r.file.transferId === transferId);
+            if (sameRoom() && stillListed) {
+              state.chatRestoreFailed.add(transferId);
+              refreshChatFileCards();
+            }
+            return;
           }
-          return;
+          if (!sameRoom()) return;
+          // Same stale-async guard as the failure path: a clear/delete while the
+          // IDB read was pending must not leave an orphan completed transfer
+          // after its record is gone. Match BOTH the session-local transfer id
+          // and the durable aid this restore was for.
+          if (!state.chatRecords.some((r) => r.file && r.file.transferId === transferId && r.file.aid === rec.file.aid)) return;
+          const meta = rec.file;
+          const tObj = {
+            id: transferId,
+            seq: 0,
+            name: meta.name,
+            size: meta.size,
+            mime: meta.mime,
+            totalChunks: 0,
+            dir: 'recv',
+            received: meta.size,
+            chunks: [],
+            startedAt: performance.now(),
+            done: true,
+            blobUrl: URL.createObjectURL(stored.blob),
+            chat: true
+          };
+          state.transfers.set(transferId, tObj);
+          renderTransfers();
+          // The restored transfer arrived AFTER the card rendered; re-run the
+          // card pass so the status text flips to Done and the download button
+          // becomes visible (without this the button stays hidden forever).
+          refreshChatFileCards();
+        } finally {
+          state.chatRestorePending.delete(transferId);
         }
-        if (!sameRoom()) return;
-        const meta = rec.file;
-        const tObj = {
-          id: transferId,
-          seq: 0,
-          name: meta.name,
-          size: meta.size,
-          mime: meta.mime,
-          totalChunks: 0,
-          dir: 'recv',
-          received: meta.size,
-          chunks: [],
-          startedAt: performance.now(),
-          done: true,
-          blobUrl: URL.createObjectURL(stored.blob),
-          chat: true
-        };
-        state.transfers.set(transferId, tObj);
-        renderTransfers();
-        // The restored transfer arrived AFTER the card rendered; re-run the
-        // card pass so the status text flips to Done and the download button
-        // becomes visible (without this the button stays hidden forever).
-        refreshChatFileCards();
       }
 
       // Replay bytes arrive on filePc while their card comes from the ctrl
@@ -4751,6 +4755,9 @@
         const rec = state.chatRecords.find((r) => r.id === id);
         state.chatRecords = state.chatRecords.filter((r) => r.id !== id);
         if (state.chatSeen) state.chatSeen.delete(id);
+        // Drop this attachment's failed-restore memo with the record it
+        // described; the pending memo is cleaned by the restore's own finally.
+        if (rec && rec.file && rec.file.transferId) state.chatRestoreFailed.delete(rec.file.transferId);
         const node = els.chatList ? els.chatList.querySelector('[data-chat-id="' + CSS.escape(id) + '"]') : null;
         if (node) node.remove();
         updateChatEmptyState();
@@ -5039,7 +5046,7 @@
             return {
               id: rec.id, from: rec.from, fromShort: rec.fromShort || chatPeerShort(rec.from),
               name: rec.name, text: rec.text, ts: rec.ts, kind: 'text',
-              file: null, mine: rec.mine === true, read: true,
+              file: null, mine: false, read: true, // replayed records are never the local user's own messages
             };
           }
           const aid = rec.file.aid || '';
@@ -5077,7 +5084,7 @@
             id: rec.id, from: rec.from, fromShort: rec.fromShort || chatPeerShort(rec.from),
             name: rec.name, text: rec.text || '', ts: rec.ts, kind: 'file',
             file: { transferId: tObj.id, aid, name: meta.name, size: meta.size, mime: meta.mime },
-            mine: rec.mine === true, read: true,
+            mine: false, read: true, // replayed records are never the local user's own messages
           };
         } catch (_) { return null; }
       }
@@ -5885,6 +5892,8 @@
         endChatSyncIn('clear');
         state.chatRecords = [];
         state.chatSeen = new Set();
+        state.chatRestoreFailed.clear();
+        state.chatRestorePending.clear();
         for (const key of Array.from(state.chatSyncOut.keys())) state.chatSyncOut.delete(key);
         // Exclusions/tombstones survive the clear: peers must not resurrect
         // records the user cleared within the 48h sync window.
@@ -8850,6 +8859,8 @@
         state.chatExclusions = null;
         state.chatLastStatusKey = '';
         state.transfers.clear();
+        state.chatRestoreFailed.clear();
+        state.chatRestorePending.clear();
         state.sendQueue.length = 0;
         if (els.transferList) els.transferList.innerHTML = '';
         state.viewQualityPreferences.clear();

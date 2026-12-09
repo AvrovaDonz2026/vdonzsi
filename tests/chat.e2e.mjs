@@ -275,6 +275,13 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
   await Promise.all([p1, p2, p3].map((p) => waitNumber(p.page, '#fileChannelStatus', 8, 'ready lanes = 8')));
   const lanesThree = await Promise.all([p1, p2, p3].map((p) => numberIn(p.page, '#fileChannelStatus')));
   await waitText(p3.page, text1, 1, 'late joiner replayed earlier history exactly once');
+  // Replayed records are donor-relative: the late joiner must see the
+  // ORIGINAL sender's name, never the "You" self-label the donor's own
+  // durable copy carries (restoreChatRecordForLocal must not adopt mine).
+  {
+    const replayedName = await senderName(p3.page, text1);
+    assert(replayedName === names[0], `P3 replayed text must show original sender ${names[0]}, got "${replayedName}"`);
+  }
   // Historical attachment replay on P3: exactly ONE card, downloadable, and
   // byte/hash equal to the original — the replay must deliver the durable
   // record metadata AND the bytes through the established file path.
@@ -282,6 +289,12 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
     const count3 = await p3.page.locator('#chatList .chat-msg').filter({ hasText: histName }).count();
     assert(count3 === 1, `late joiner got ${count3} historical attachment cards, want exactly 1`);
     const msg = p3.page.locator('#chatList .chat-msg').filter({ hasText: histName }).first();
+    {
+      // .chat-text of a file card is its caption; the filename lives in
+      // .chat-file-meta, so the label lookup keys on histCaption.
+      const replayedName = await senderName(p3.page, histCaption);
+      assert(replayedName === names[0], `P3 replayed file card must show original sender ${names[0]}, got "${replayedName}"`);
+    }
     await msg.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 60000 });
     dlBase[2] = downloads[2];
     assert(downloads[2] - dlBase[2] === 0, `P3 auto-downloaded the replayed attachment (n=${downloads[2] - dlBase[2]}, t=${Date.now() - t0}ms)`);
@@ -614,7 +627,7 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
           return { status: el.textContent || '', hidden: !b || b.classList.contains('hidden') };
         }));
       return states.length === fileCardCount
-        && states.every((s) => s.hidden && s.status.includes('文件通道不可用') || s.status.includes('File channel unavailable')) || null;
+        && states.every((s) => s.hidden && (s.status.includes('文件通道不可用') || s.status.includes('File channel unavailable'))) || null;
     }, 'missing-bytes cards reach unavailable status without download buttons', 15000);
     // The counter already includes this test's earlier deliberate clicks;
     // the missing-bytes restore itself must not ADD any download.
@@ -622,6 +635,24 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
     // And the app's localized string is the exact one the failure path sets.
     const exact = await p1.page.evaluate(() => Array.from(document.querySelectorAll('#chatList [data-chat-file-status]')).map((el) => el.textContent));
     assert(exact.every((s) => s.includes('文件通道不可用') || s.includes('unavailable')), 'unavailable status text not the chat-card unavailable label');
+    // The failed restore must stay OUT of the transfer list: no fake
+    // dir:'recv' row (bogus 0% bar, "Failed") for these attachments. Those
+    // rows would also permanently consume FILE_RECEIVE_MAX_COUNT/TOTAL
+    // receiver slots. The page reloaded before any restore, so no legitimate
+    // transfer row for these names can exist either.
+    const restoreNames = await p1.page.evaluate(() =>
+      Array.from(document.querySelectorAll('#chatList [data-chat-file-status]'))
+        .map((el) => (el.parentElement?.querySelector('.chat-file-meta')?.textContent || '').split(' · ')[0])
+        .filter(Boolean));
+    assert(restoreNames.length > 0, 'no attachment names to check against the transfer list');
+    const failedRestoreRows = await p1.page.evaluate((names) =>
+      Array.from(document.querySelectorAll('#transferList .transfer-item')).filter((el) => {
+        const rowName = el.querySelector('.transfer-name')?.textContent || '';
+        const speed = el.querySelector('[data-speed]')?.textContent || '';
+        return names.some((n) => rowName.includes(n)) && /Failed|传输失败/.test(speed);
+      }).map((el) => el.querySelector('.transfer-name')?.textContent || ''), restoreNames);
+    assert(failedRestoreRows.length === 0,
+      `missing-bytes restore left fake failed receive rows in #transferList: ${JSON.stringify(failedRestoreRows)}`);
   }
 
   const burst = Array.from({ length: 12 }, (_, i) => `burst-${String(i).padStart(2, '0')}-${'x'.repeat(190)}`);
