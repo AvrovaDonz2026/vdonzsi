@@ -225,7 +225,8 @@
       'file.send.done': '文件发送完成 ({n}路): {name}',
       'file.send.aborted': '发送中断：{name}',
       'file.not.ready': '并发文件通道尚未就绪，请等待 P2P 连接完成',
-      // Chat (encrypted on-device cookie history; live-only fan-out)
+      'file.too.large': '文件过大，超过 512 MB 接收上限，已跳过',
+      // Chat (encrypted IndexedDB history; live-only fan-out)
       'chat.title': '房间聊天',
       'chat.empty': '暂无消息。发送第一条消息吧。',
       'chat.placeholder': '输入消息，Enter 发送',
@@ -592,7 +593,8 @@
       'file.send.done': 'File sent ({n} lanes): {name}',
       'file.send.aborted': 'Send interrupted: {name}',
       'file.not.ready': 'File lanes are not ready yet; wait for the P2P connection',
-      // Chat (encrypted on-device cookie history; live-only fan-out)
+      'file.too.large': 'File too large — over the 512 MB receive cap, skipped',
+      // Chat (encrypted IndexedDB history; live-only fan-out)
       'chat.title': 'Room chat',
       'chat.empty': 'No messages yet. Send the first one.',
       'chat.placeholder': 'Type a message, Enter to send',
