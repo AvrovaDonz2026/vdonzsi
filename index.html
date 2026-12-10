@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#EDEAE0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-h1Vif1WHlZkOwhAU3gz7GA5x+MU5k/RluExPPEDjXsU='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; worker-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-8XjFV0sIjGk50jbqtzffn8yvL20GB6Hx7sYSRY76Q90='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; worker-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'">
   <title>v.donz.si — 纯静态超高清 WebRTC 多人视频与并发文件传输</title>
   <script src="i18n.js"></script>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23110F0C'/%3E%3Cg fill='none' stroke='%239C3A24' stroke-width='2'%3E%3Ccircle cx='32' cy='32' r='21' opacity='.35'/%3E%3Ccircle cx='32' cy='32' r='13' opacity='.65'/%3E%3Ccircle cx='32' cy='32' r='5' opacity='.9'/%3E%3C/g%3E%3Ccircle cx='32' cy='32' r='2.5' fill='%23D2764F'/%3E%3C/svg%3E">
@@ -1615,6 +1615,8 @@
       const ICE_GATHER_TIMEOUT_MS = 2800;
       const P2P_CONNECT_TIMEOUT_MS = 15000; // Restored: 15s strict P2P watchdog (bind + manual-answer paths depend on it).
       const ICE_DISCONNECT_GRACE_MS = 12000; // Sustained 'disconnected' longer than this is treated as a dead peer (transient blips recover inside the window).
+      const CTRL_PING_INTERVAL_MS = 4000; // Ctrl heartbeat: one tiny dc-ping per tick; peer replies dc-pong (nothing else).
+      const PING_GRACE_MS = 12000; // No dc-pong for this long (≈ two missed pings) → same failure path as the ICE grace.
       const PEER_LEAVE_FLUSH_MS = 150; // Deliberate leave: brief window for the bounded peer-leave ctrl message to flush before teardown closes the channels.
       const TRACKER_CONNECT_TIMEOUT_MS = 10000; // Bounded per-attempt WS CONNECTING deadline
       const TRACKER_RETRY_BASE_MS = 2000; // Exponential backoff base on transport failure
@@ -1659,7 +1661,7 @@
       const CHAT_SYNC_MAX_RECORDS = 200; // History replay covers every retained non-expired record, byte-batched.
       const CHAT_SYNC_BATCH_MAX_BYTES = 12 * 1024; // Per ctrl batch: one DC message must stay far below the ~256 KiB channel limit.
       const CHAT_SYNC_BATCH_MAX_RECORDS = 50; // Records per batch; total replay is the full retained set, split across batches.
-      const CHAT_SYNC_OFFER_WINDOW_MS = 1500; // Collect offers this long, then pick exactly one donor (smallest peerId).
+      const CHAT_SYNC_OFFER_WINDOW_MS = 3000; // Collect offers this long, then pick exactly one donor (smallest peerId). A donor whose offer is delayed behind the shared persist lock (IDB read + room decrypt + post-write prune) still joins the pick inside this window, so the deterministic smallest-peerId choice actually holds.
       const CHAT_SYNC_MAX_ATTEMPTS = 3; // Donor left mid-replay: bounded retries with the next offer, then give up quietly.
       const CHAT_SYNC_ATTACHMENT_MAX = 512 * 1024 * 1024; // Per-attachment replay cap (mirrors FILE_RECEIVE_MAX_SIZE).
       const CHAT_SYNC_EXPIRY_MS = 60000; // Per-donor bounded replay window (set when the pull goes out).
@@ -2725,6 +2727,10 @@
           connected: false,
           watchdog: null,
           disconnectTimer: null, // Sustained-ICE-disconnected grace timer; armed on 'disconnected', cancelled on recovery/cleanup
+          pingTimer: null, // Ctrl heartbeat interval; started at ctrl open, cleared on close/cleanup
+          lastPong: 0, // Timestamp of the last dc-pong reply (0 = no roundtrip yet; first tick baseline)
+          boundAt: Date.now(), // Original bind age: heartbeat's never-opened-channel deadline anchor (NOT reset by handover/adoption)
+          everOpenedCtrl: false, // Set once the ctrl channel first opens; absence branch only applies while false
           device: null, // Self-reported coarse receiver device: { os, browser, app }
           deviceSent: false, // latest 'device-info' accepted by send() on this ctrl channel (sync below owns retries)
           deviceInfoReceived: false,
@@ -2801,12 +2807,15 @@
             // Transient 'disconnected' usually recovers; only a SUSTAINED
             // disconnect (grace window) is promoted to failure below. The
             // timer is bound to this exact session object and re-checks both
-            // session identity and live ICE state before acting.
+            // session identity and live state before acting — EITHER state
+            // machine being disconnected/failed suffices (they can disagree;
+            // a pc stuck in connectionState 'disconnected' is equally dead).
             clearTimeout(session.disconnectTimer);
             session.disconnectTimer = setTimeout(() => {
               session.disconnectTimer = null;
               if (!isCurrentPeerSession(session)) return;
-              if (pc.iceConnectionState !== 'disconnected' && pc.iceConnectionState !== 'failed') return;
+              const iceSt = pc.iceConnectionState, connSt = pc.connectionState;
+              if (iceSt !== 'disconnected' && iceSt !== 'failed' && connSt !== 'disconnected' && connSt !== 'failed') return;
               triggerP2pFailure(session, t('p2p.fail.state'));
             }, ICE_DISCONNECT_GRACE_MS);
           } else if (st === 'closed') {
@@ -2824,6 +2833,21 @@
             // Grace is preserved: 'disconnected' connection state alone never
             // expires a peer, and delayed public presence packets never do.
             triggerP2pFailure(session, t('p2p.fail.state'));
+          } else if (cst === 'disconnected') {
+            // Chrome can report 'disconnected' on connectionState while the
+            // ICE handler never fires (the two state machines disagree —
+            // crbug 41453618), so a sustained disconnect reported HERE must
+            // arm the SAME bounded grace timer the ICE handler uses: one
+            // timer, either machine's recovery edge clears it, and the
+            // callback re-checks BOTH machines before promoting to failure.
+            clearTimeout(session.disconnectTimer);
+            session.disconnectTimer = setTimeout(() => {
+              session.disconnectTimer = null;
+              if (!isCurrentPeerSession(session)) return;
+              const iceSt = pc.iceConnectionState, connSt = pc.connectionState;
+              if (iceSt !== 'disconnected' && iceSt !== 'failed' && connSt !== 'disconnected' && connSt !== 'failed') return;
+              triggerP2pFailure(session, t('p2p.fail.state'));
+            }, ICE_DISCONNECT_GRACE_MS);
           }
         });
 
@@ -2898,6 +2922,15 @@
             attachStreamToPc(pc, state.localStream);
           }
         }
+
+        // The FINAL bound object always owns a heartbeat timer: when the
+        // ctrl channel arrives via pc.ondatachannel AFTER this call (inbound
+        // path), setupCtrlChannel ran for a binding whose object may since
+        // have been replaced — arming here guarantees the live object is
+        // never timerless (armCtrlHeartbeat clears the target's own timer
+        // first, so the single-timer invariant holds; a session replaced
+        // LATER is handled by the tick's isCurrentPeerSession guard).
+        armCtrlHeartbeat(session);
 
         return session;
       }
@@ -2975,8 +3008,15 @@
         clearTimeout(session.watchdog);
         clearTimeout(session.viewQualityTimer);
         clearTimeout(session.disconnectTimer);
+        if (session.pingTimer) { clearInterval(session.pingTimer); session.pingTimer = null; }
         clearTimeout(session.displayNameSyncTimer);
         clearTimeout(session.deviceInfoSyncTimer);
+        // A donor whose session is torn down cannot finish its replay: with
+        // the peer gone, no further batch/chunk can arrive, so let the
+        // failover path start NOW instead of waiting out the full silence
+        // window. (Leaving/clearing runs its own endChatSyncIn('clear')
+        // and pre-empts this.)
+        if (state.chatSyncIn && state.chatSyncIn.donorPeerId === remotePeerId) endChatSyncIn('expired');
         teardownVoicePeer(session);
         // Trickle ownership dies with the bound session: stop scheduled
         // flushes and queued applies so nothing lingers or replays.
@@ -3155,6 +3195,7 @@
           if (ctrlOpenHandled || dc.readyState !== 'open') return;
           ctrlOpenHandled = true;
           if (!isCurrentPeerSession(session)) return;
+          session.everOpenedCtrl = true; // liveness: proves this channel WAS open (transient closes are not deaths)
           updateFileChannelBadge();
           sendDeviceInfo(session);
           sendDeviceInfoSyncRequest(session);
@@ -3190,9 +3231,8 @@
           // guard).
           sendChatHello(session);
           sendVoiceState(session);
-          if (!session.chatSyncRequested && state.chatRoomCtx && (!state.chatSyncIn || historySyncBytesSettled(state.chatSyncIn))) {
-            session.chatSyncRequested = true;
-            requestChatHistoryFromPeers();
+          if (!session.chatSyncRequested && state.chatRoomCtx) {
+            maybeRequestChatHistory();
           }
           updateChatStatus();
           updateVoiceUI();
@@ -3204,16 +3244,125 @@
         // path once for an already-open channel so the latest saved display
         // name (and device info) still propagates to this peer.
         if (dc.readyState === 'open') handleCtrlOpen();
+        // Bounded ctrl heartbeat (silent-death detection): Chrome delivers
+        // NO state edge when a peer process is killed outright (SCTP/DTLS
+        // never notice; consent expiry can lag far beyond the room's
+        // bounded windows), so liveness is tracked HERE. Every 4s a tiny
+        // {dc-ping} goes out and the peer replies {dc-pong} (nothing else).
+        // lastPong is initialized at channel open and refreshed ONLY on
+        // dc-pong replies; two missed rounds (~12s, the ICE grace) without
+        // one promote the session to failure through the SAME
+        // triggerP2pFailure path — peer drop + chat failover follow.
+        // Arming ALSO happens at the end of bindPeerSession (final-bound
+        // object always owns a timer even when setupCtrlChannel ran for a
+        // predecessor binding); armCtrlHeartbeat is idempotent per session.
+        armCtrlHeartbeat(session);
         dc.onclose = () => {
-          if (!isCurrentPeerSession(session)) return;
+          // Stale-binding close promotion, keyed by PC IDENTITY (not
+          // channel readiness): the earlier guard returned on the DYING
+          // channel (its readyState is always 'closed' at close time, so
+          // neither liveOpen nor dcOpen ever held) and the silent-kill
+          // deadlock was proven — the peer stayed in state.peers forever
+          // and the wantAids retry never fired. Rules:
+          //  1. No live binding → nothing to promote (peer already gone).
+          //  2. live.pc !== session.pc → the close belongs to a DIFFERENT
+          //     (old) PC; the live session rides a new PC whose own
+          //     lifecycle handles itself. Never promote from it.
+          //  3. live.dcCtrl points at another channel → an independent
+          //     successor exists; this stale close must not kill it.
+          //  4. Otherwise the live binding rides the SAME PC/channel as
+          //     this close → adopt and run the full close body (the close
+          //     event itself is conclusive for silent kills: the ICE
+          //     machines stay 'connected' on loopback forever).
+          if (!isCurrentPeerSession(session)) {
+            const live = state.peers.get(session.remotePeerId);
+            if (!live) return;
+            if (live.pc !== session.pc) return;
+            if (live.dcCtrl && live.dcCtrl !== dc) return;
+            live.dcCtrl = dc;
+            session = live;
+          }
+          // Expected teardown (deliberate leave / room switch / replace)
+          // bumps state.runId BEFORE the channels close: a close from an old
+          // run is ordinary bookkeeping, never a peer death — the cleanup
+          // paths own it. A silent process kill never changes runId, so the
+          // promotion below still fires for exactly the unexpected case.
+          if (session.runId !== state.runId) return;
+          if (session.pingTimer) { clearInterval(session.pingTimer); session.pingTimer = null; }
+          // If the CLOSING session is the replay's donor and the replay has
+          // unfinished bytes, end the replay session BEFORE
+          // failIncomingFiles/settle: endChatSyncIn('expired') collects the
+          // pending placeholders while they are still !failed and emits the
+          // wantAids retry — failIncomingFiles would mark them failed
+          // FIRST, the expired collector would then find nothing
+          // (!done && !failed), unresolved.length === 0, and the retry
+          // would never be sent (the exact silent-kill deadlock the
+          // liveness work chased). cleanupPeer keeps the same hook as a
+          // backstop for the other death orders; both orders are now safe.
+          if (state.chatSyncIn && state.chatSyncIn.donorPeerId === session.remotePeerId
+            && !state.chatSyncIn.doneReceived
+            && (state.chatSyncIn.pendingHistIds || []).some((tid) => {
+              const t = state.transfers.get(tid);
+              // Any UNFINISHED pending item (failed counts: failed means
+              // bytes missing, which is exactly what a retry must serve)
+              // makes this sync incomplete.
+              return t && !t.done;
+            })) {
+            endChatSyncIn('expired');
+          }
           settleAllFileReceipts(session);
           failIncomingFiles(session);
           updateFileChannelBadge();
+          // The ctrl channel IS the transport's only observable here: after
+          // a silent process kill the ICE/connection machines can stay
+          // 'connected' forever (no disconnect/failed edge ever arrives —
+          // zombie-open file lanes prove this), so arming the disconnect
+          // grace would deadlock: its recheck requires a state that never
+          // comes, and the closed channel kills the heartbeat that could
+          // otherwise re-arm it. A channel close on the LIVE binding is
+          // itself conclusive — the heartbeat staleness path remains the
+          // FASTER silent-kill detector while the channel is still open.
+          // (Recovery is unaffected: a genuine reconnect builds a NEW
+          // channel and session; a closed channel never 'recovers'.)
+          clearTimeout(session.disconnectTimer);
+          triggerP2pFailure(session, t('p2p.fail.state'));
         };
         dc.onmessage = async (ev) => {
-          if (!isCurrentPeerSession(session)) return;
+          // Rebind takeover: when a binding was REPLACED (state.peers holds a
+          // newer session object for this peer), frames that still arrive on
+          // THIS closure's channel belong to the LIVE binding — the pc and
+          // its datachannels were carried over, only the session object
+          // changed. Dropping them silently loses exactly the frames sent in
+          // that window (a newcomer's chat-sync-request was observed lost
+          // this way). Resolve the local `session` to the live object and
+          // adopt the channel ONLY if this channel is still open and the
+          // live binding has no open successor (a frame on a stale channel
+          // with its own open successor is a true duplicate and is dropped).
+          if (!isCurrentPeerSession(session)) {
+            const live = state.peers.get(session.remotePeerId);
+            if (!live) return;
+            const liveOpen = live.dcCtrl && live.dcCtrl.readyState === 'open';
+            const dcOpen = dc.readyState === 'open';
+            if (liveOpen || !dcOpen) return;
+            live.dcCtrl = dc; // adopt this open channel into the live binding
+            session = live;
+          }
+          // Self-heal: a session rebound WITHOUT a new ctrl datachannel edge
+          // (no second setupCtrlChannel run) must still get a heartbeat —
+          // any ctrl traffic on the live binding re-arms it if missing.
+          if (!session.pingTimer) armCtrlHeartbeat(session);
           let msg;
           try { msg = JSON.parse(ev.data); } catch (_) { return; }
+          if (msg.type === 'dc-ping') {
+            // Heartbeat reply ONLY (nothing else): the requester's liveness
+            // is proven by THIS exact response shape.
+            try { dc.send(JSON.stringify({ type: 'dc-pong' })); } catch (_) {}
+            return;
+          }
+          if (msg.type === 'dc-pong') {
+            session.lastPong = Date.now();
+            return;
+          }
           if (msg.type === 'viewer-quality-request') {
             await handleViewerQualityRequest(session, msg);
             return;
@@ -3269,9 +3418,8 @@
             // partial history) asks every capable peer; bounded to once per
             // session pair and while no replay is in progress. The request
             // carries the requester's known ids so donors skip them.
-            if (session.chatCapable && !session.chatSyncRequested && state.chatRoomCtx && (!state.chatSyncIn || historySyncBytesSettled(state.chatSyncIn))) {
-              session.chatSyncRequested = true;
-              requestChatHistoryFromPeers();
+            if (session.chatCapable && !session.chatSyncRequested && state.chatRoomCtx) {
+              maybeRequestChatHistory();
             }
           } else if (msg.type === 'chat-message') {
             handleChatMessage(session, msg);
@@ -3401,6 +3549,78 @@
             if (tObj && failIncomingFile(session, tObj)) renderTransfers();
           }
         };
+      }
+      // Arms (or re-arms) the ctrl heartbeat for ONE session. Idempotent per
+      // session: an existing timer on THIS session object is cleared first,
+      // so a self-heal call from dc.onmessage can never stack a second
+      // interval on the same live binding (single-timer invariant).
+      function armCtrlHeartbeat(session) {
+        if (!session) return;
+        // Arm EVEN WITHOUT a channel: a peer killed before/during channel
+        // establishment never produces a channel, frame or close event — the
+        // interval itself is then the only detector (boundAt deadline below
+        // covers the never-opened case). The tick handles a null dcCtrl.
+        if (!session.boundAt) session.boundAt = Date.now();
+        if (session.pingTimer) { clearInterval(session.pingTimer); session.pingTimer = null; }
+        session.lastPong = 0;
+        session.pingTimer = setInterval(() => {
+          if (!isCurrentPeerSession(session)) {
+            // Stale-object tick: do NOT just self-clear — hand the heartbeat
+            // to the LIVE binding for this peer. A rebind replaces the
+            // session in state.peers without re-running setupCtrlChannel,
+            // so the live object otherwise ends up timerless (the probe
+            // timeline showed exactly that silent gap). If the live object
+            // has no OPEN channel while this stale closure does, adopt the
+            // channel first (dcCtrl only — lastPong is NOT carried over: it
+            // stays the live object's own value). Then re-arm REGARDLESS of
+            // an existing live timer: armCtrlHeartbeat clears the live
+            // object's own timer first, keeping the single-timer invariant.
+            const live = state.peers.get(session.remotePeerId);
+            if (live) {
+              const staleOpen = session.dcCtrl && session.dcCtrl.readyState === 'open' ? session.dcCtrl : null;
+              const liveOpen = live.dcCtrl && live.dcCtrl.readyState === 'open' ? live.dcCtrl : null;
+              if (staleOpen && !liveOpen) live.dcCtrl = staleOpen;
+              armCtrlHeartbeat(live);
+            }
+            clearInterval(session.pingTimer);
+            session.pingTimer = null;
+            return;
+          }
+          // Guard 2 with zombie adoption: the live binding may hold a
+          // null/closed dcCtrl while the actual open channel rides on an
+          // older closure (a dead peer never sends frames, so the onmessage
+          // takeover never runs to fix it). Adopt the open channel — dcCtrl
+          // only; lastPong is preserved as this session's own value — so
+          // the staleness check below can actually run.
+          if (!session.dcCtrl || session.dcCtrl.readyState !== 'open') {
+            const live = state.peers.get(session.remotePeerId);
+            const cand = live && live.dcCtrl && live.dcCtrl.readyState === 'open' ? live.dcCtrl : null;
+            if (!cand) {
+              // NO open channel anywhere for this peer. boundAt is the
+              // ORIGINAL bind age (never reset by handover/adopt): a peer
+              // whose ctrl channel never opened (killed pre-connect) gets
+              // one grace window, then is conclusively dead — this deadline
+              // also covers connected-true sessions whose channel vanished.
+              if (session.boundAt && Date.now() - session.boundAt > PING_GRACE_MS) {
+                clearInterval(session.pingTimer);
+                session.pingTimer = null;
+                triggerP2pFailure(session, t('p2p.fail.state'));
+              }
+              return; // still within the bind-age bound: keep waiting
+            }
+            if (live) live.dcCtrl = cand;
+            session.dcCtrl = cand;
+          }
+          const last = session.lastPong || 0;
+          if (last && Date.now() - last > PING_GRACE_MS) {
+            clearInterval(session.pingTimer);
+            session.pingTimer = null;
+            triggerP2pFailure(session, t('p2p.fail.state'));
+            return;
+          }
+          if (!last) { session.lastPong = Date.now(); } // first tick: baseline before any pong
+          try { session.dcCtrl.send(JSON.stringify({ type: 'dc-ping' })); } catch (_) {}
+        }, CTRL_PING_INTERVAL_MS);
       }
 
       // ===== Receiver monitor (push side) =====
@@ -3921,7 +4141,25 @@
         };
 
         dc.onmessage = (ev) => {
-          if (!isCurrentPeerSession(session)) return;
+          // Rebind takeover (mirror of the ctrl-channel one): chunks arriving
+          // on this lane belong to the LIVE binding for the peer — resolve
+          // the local `session` to it and adopt the lane, so a transfer
+          // straddling a rebind keeps receiving bytes. A lane that already
+          // has its own open successor on the live object is a stale
+          // duplicate and is dropped.
+          if (!isCurrentPeerSession(session)) {
+            const live = state.peers.get(session.remotePeerId);
+            if (!live) return;
+            const liveLane = Array.from(live.fileChannels.values()).find((c) => c === dc);
+            if (!liveLane && Array.from(live.fileChannels.values()).some((c) => c.readyState === 'open' && c !== dc && dc.label && c.label === dc.label)) return;
+            if (!liveLane) {
+              // Adopt this lane into the live binding's map (same label slot).
+              const m = (dc.label || '').match(/^file-(\d+)$/);
+              if (m) live.fileChannels.set(Number.parseInt(m[1], 10), dc);
+              else return;
+            }
+            session = live;
+          }
           if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength < FILE_HEADER_SIZE) return;
           const dv = new DataView(ev.data);
           const seq = dv.getUint32(0, true);
@@ -3944,6 +4182,10 @@
             tObj.receivedChunks++;
             tObj.received += payload.byteLength;
             renderTransferProgress(tObj);
+            // Any replay bytes are donor liveness: restart the replay's
+            // silence watchdog so a slow-but-streaming donor keeps its
+            // bounded window.
+            if (state.chatSyncIn && tObj.histAid) armChatSyncSilence(state.chatSyncIn);
             if (tObj.receivedChunks >= tObj.totalChunks) {
               finalizeIncomingFile(session, tObj);
             }
@@ -3966,6 +4208,13 @@
           const senderName = sanitizeChatName(msg.senderName);
           const ts = Number.isSafeInteger(msg.ts) && msg.ts > 0 ? msg.ts : Date.now();
           const isHistoryReplay = msg.hist === true;
+          // Validated durable attachment id, computed once: chatAid feeds
+          // the live-card linkage; histAid makes the SAME id visible to the
+          // failover machinery (endChatSyncIn collector / needsBytes /
+          // knownAids missing-detection all read histAid — without it the
+          // active r_ row was invisible to the retry and unresolved stayed
+          // empty; final45 proof).
+          const chatAid = typeof msg.aid === 'string' && /^[a-z0-9_]{8,48}$/.test(msg.aid) ? msg.aid : '';
           const tObj = {
             id: 'r_' + randomString(10),
             seq,
@@ -3982,7 +4231,8 @@
             blobUrl: null,
             chat: true,
             hist: isHistoryReplay,
-            chatAid: typeof msg.aid === 'string' && /^[a-z0-9_]{8,48}$/.test(msg.aid) ? msg.aid : '',
+            chatAid,
+            histAid: isHistoryReplay ? chatAid : '',
             chatCaption: caption || '',
             chatSenderName: senderName,
             chatTs: ts
@@ -4081,6 +4331,8 @@
         if (state.chatSyncIn && historySyncBytesSettled(state.chatSyncIn)) {
           endChatSyncIn('settled');
           scheduleChatPersist();
+        } else if (tObj.histAid) {
+          armChatSyncSilence(state.chatSyncIn); // donor settle = liveness
         }
         if (!tObj.chat) {
           triggerDownload(tObj.blobUrl, tObj.name);
@@ -4107,6 +4359,8 @@
         if (state.chatSyncIn && historySyncBytesSettled(state.chatSyncIn)) {
           endChatSyncIn('settled');
           scheduleChatPersist();
+        } else if (tObj.histAid) {
+          armChatSyncSilence(state.chatSyncIn); // donor settle = liveness
         }
         return true;
       }
@@ -4452,8 +4706,11 @@
       function sanitizeChatText(raw) {
         if (typeof raw !== 'string') return '';
         const normalized = raw.replace(/\r\n?/g, '\n');
-        const cleaned = normalized.replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, '').trim();
-        return Array.from(cleaned).slice(0, CHAT_TEXT_MAX_CODEPOINTS).join('').trim();
+        // Boundary-only ZWSP strip: U+200B is invisible and survives
+        // .trim(), so ZWSP-only input must not render as an (empty-looking)
+        // message. Interior ZWSP in real text is preserved exactly.
+        const cleaned = normalized.replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, '').replace(/^\u200B+|\u200B+$/g, '').trim();
+        return Array.from(cleaned).slice(0, CHAT_TEXT_MAX_CODEPOINTS).join('').replace(/^\u200B+|\u200B+$/g, '').trim();
       }
       function sanitizeChatName(raw) {
         if (typeof raw !== 'string') return '';
@@ -4686,15 +4943,23 @@
             return;
           }
           // Remember the placeholder id being replaced, then drop it from
-          // the replay-settle watch list.
+          // the replay-settle watch list and WATCH THE REPLACEMENT: the
+          // in-flight bytes transfer that just arrived is now the record's
+          // settle evidence (done/failed on it settles or fails the replay
+          // session), so a donor that drops mid-transfer is detected.
           const placeholderTid = rec.file.transferId;
           rec.file.transferId = tObj.id;
           if (state.chatSyncIn && state.chatSyncIn.pendingHistIds) {
             state.chatSyncIn.pendingHistIds = state.chatSyncIn.pendingHistIds.filter((tid) => tid !== placeholderTid);
+            state.chatSyncIn.pendingHistIds.push(tObj.id);
           }
-          // Drop the orphan placeholder row from the transfer list.
+          if (state.chatSyncIn) armChatSyncSilence(state.chatSyncIn);
+          // Drop the orphan placeholder row from the transfer list. A
+          // placeholder the PREVIOUS donor left FAILED (endChatSyncIn marks
+          // unresolved placeholders failed before the failover retry) goes
+          // too — its replacement carries the real bytes under the same aid.
           const ph = placeholderTid && state.transfers.get(placeholderTid);
-          if (ph && ph.histAwait) {
+          if (ph && (ph.histAwait || (ph.failed && ph.histAid))) {
             state.transfers.delete(placeholderTid);
             renderTransfers();
           }
@@ -4822,6 +5087,23 @@
           for (const id of (Array.isArray(msg.known) ? msg.known : []).slice(0, CHAT_SYNC_MAX_RECORDS * 4)) {
             if (typeof id === 'string' && id && id.length <= 80) known.add(id);
           }
+          // Content cursor: durable attachment ids the requester ALREADY
+          // holds (its own live/replayed copies + tombstones). A record
+          // carrying one of these aids is content the requester has — never
+          // re-offer/re-replay it, regardless of its local record id.
+          const knownAids = new Set();
+          for (const aid of (Array.isArray(msg.knownAids) ? msg.knownAids : []).slice(0, CHAT_SYNC_MAX_RECORDS * 4)) {
+            if (typeof aid === 'string' && aid && aid.length <= 48) knownAids.add(aid.toLowerCase());
+          }
+          // Retry targets: aids whose bytes the requester is explicitly
+          // asking for. They OVERRIDE the cursors below — the requester may
+          // already hold the record (first donor died before its bytes),
+          // but it is missing exactly these bytes, so the record MUST be
+          // counted/offered.
+          const wantAids = new Set();
+          for (const aid of (Array.isArray(msg.wantAids) ? msg.wantAids : []).slice(0, CHAT_SYNC_MAX_RECORDS * 4)) {
+            if (typeof aid === 'string' && aid && aid.length <= 48) wantAids.add(aid.toLowerCase());
+          }
           const ctx = state.chatRoomCtx;
           if (!ctx) { // nothing retained (fresh profile): an explicit empty offer
             try { session.dcCtrl.send(JSON.stringify({ type: 'chat-sync-offer', rid: msg.rid, count: 0 })); } catch (_) {}
@@ -4841,10 +5123,22 @@
             // Room-level expiry only: individual record age is irrelevant
             // while the room's shared deadline is live.
             const count = stored && Array.isArray(stored.records)
-              ? stored.records.filter((r) => r && typeof r.id === 'string'
-                && !excl.has(r.id)
-                && !(r.kind === 'file' && r.file && r.file.aid && exclAids.has(r.file.aid))
-                && !known.has(r.id)).length
+              ? stored.records.filter((r) => {
+                if (!r || typeof r.id !== 'string') return false;
+                const aid = r.kind === 'file' && r.file ? r.file.aid : null;
+                // Local tombstones (rid OR aid) always win — deleted
+                // content is never re-offered, wanted or not.
+                if (excl.has(r.id)) return false;
+                if (aid && exclAids.has(aid)) return false;
+                if (aid && chatAidExcluded(aid)) return false;
+                // A wanted aid is offered even when the record id or the
+                // aid is already in the requester's cursors: it holds the
+                // record but is MISSING these bytes (first donor died
+                // mid-transfer).
+                if (aid && wantAids.has(aid)) return true;
+                if (aid && knownAids.has(aid)) return false;
+                return !known.has(r.id);
+              }).length
               : 0;
             try { session.dcCtrl.send(JSON.stringify({ type: 'chat-sync-offer', rid: msg.rid, count })); } catch (_) {}
           }).catch(() => {});
@@ -4855,7 +5149,10 @@
           const syncIn = state.chatSyncIn;
           if (!syncIn || !msg || msg.rid !== syncIn.rid) return;
           if (!session || !isCurrentPeerSession(session)) return;
-          if (typeof msg.count !== 'number' || !(msg.count > 0)) return;
+          if (typeof msg.count !== 'number' || !(msg.count > 0)) {
+            if (msg.count === 0) syncIn.offerZero.add(session.remotePeerId); // explicit "nothing retained": never a retry candidate
+            return;
+          }
           syncIn.offers.set(session.remotePeerId, msg.count);
         } catch (_) {}
       }
@@ -4870,6 +5167,22 @@
           for (const id of (Array.isArray(msg.known) ? msg.known : []).slice(0, CHAT_SYNC_MAX_RECORDS * 4)) {
             if (typeof id === 'string' && id && id.length <= 80) known.add(id);
           }
+          // Content cursor on the pull too: a record whose durable aid the
+          // requester already holds is content it has — never replay it,
+          // whatever its local record id (mirrors the offer-side filter).
+          const knownAids = new Set();
+          for (const aid of (Array.isArray(msg.knownAids) ? msg.knownAids : []).slice(0, CHAT_SYNC_MAX_RECORDS * 4)) {
+            if (typeof aid === 'string' && aid && aid.length <= 48) knownAids.add(aid.toLowerCase());
+          }
+          // Failover cursor: byte-ONLY replay. The requester lists the
+          // durable attachment ids whose bytes it is still missing after a
+          // failed donor; records NOT carrying those aids are skipped (the
+          // requester already holds them), and file records carrying a
+          // wanted aid replay their card AND bytes even when the requester
+          // marked the first donor's record id known.
+          const wantAids = Array.isArray(msg.wantAids)
+            ? new Set(msg.wantAids.filter((a) => typeof a === 'string' && a && a.length <= 48).slice(0, CHAT_SYNC_MAX_RECORDS * 2))
+            : null;
           const sessionKey = session.remotePeerId + ':' + msg.rid;
           if (state.chatSyncOut.has(sessionKey)) return; // one replay per requester
           state.chatSyncOut.set(sessionKey, { startedAt: Date.now() });
@@ -4885,6 +5198,27 @@
             return bytes ? await decryptChatRecords(ctx, bytes) : null;
           }).then(async (stored) => {
             if (!stored || !Array.isArray(stored.records)) return;
+            // The lock chain is ASYNC: a rebind between pull arrival and
+            // this resolution replaces the binding in state.peers, and the
+            // batch-send guards below would fail silently on the stale
+            // closure (proven by the frame trace: the pull arrived, no
+            // batch left). Re-resolve to the live binding — the ctrl
+            // CHANNEL (dc) is the transport and still open; the replay
+            // must continue on it regardless of which session object owns
+            // it. Re-check liveness by channel, not by session identity.
+            if (!isCurrentPeerSession(session)) {
+              const live = state.peers.get(session.remotePeerId);
+              if (live && live.dcCtrl === session.dcCtrl && live.dcCtrl && live.dcCtrl.readyState === 'open') {
+                session = live;
+              } else if (live && live.dcCtrl && live.dcCtrl.readyState === 'open') {
+                // The live binding adopted a DIFFERENT channel: the old one
+                // is a zombie — the replay cannot continue on it.
+                return;
+              } else {
+                // No live binding with an open channel: the transport died.
+                return;
+              }
+            }
             const excl = chatExclusionsFromRoom(stored && stored.exclusions);
             const exclAids = new Set(Array.from(excl.values()).map((v) => (v && typeof v === 'object' ? v.aid : null)).filter(Boolean));
             // The requester's `known` ids are the ONLY content filter (plus
@@ -4894,10 +5228,24 @@
             // retention cap on both ends. A tombstoned durable aid excludes
             // EVERY record carrying it (its own id AND its aid).
             const all = stored.records
-              .filter((r) => r && typeof r.id === 'string' && !excl.has(r.id)
-                && !(r.kind === 'file' && r.file && r.file.aid && exclAids.has(r.file.aid))
-                && !(r.kind === 'file' && r.file && r.file.aid && chatAidExcluded(r.file.aid))
-                && !known.has(r.id))
+              .filter((r) => {
+                if (!r || typeof r.id !== 'string') return false;
+                const aid = r.kind === 'file' && r.file ? r.file.aid : null;
+                if (excl.has(r.id)) return false;
+                if (aid && exclAids.has(aid)) return false;
+                if (aid && chatAidExcluded(aid)) return false;
+                // A wanted aid overrides the cursors (record id may already
+                // be known; the bytes are what is missing) — same rule as
+                // the offer-count filter above. wantAids is null on a
+                // normal FIRST pull (no retry): guard it — an unguarded
+                // wantAids.has(aid) here threw a TypeError on every
+                // historical attachment, the .catch(() => {}) swallowed
+                // it, and the whole replay died with zero batches
+                // (final44/45 proof).
+                if (aid && wantAids && wantAids.has(aid)) return true;
+                if (aid && knownAids.has(aid)) return false;
+                return !known.has(r.id);
+              })
               .sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0))
               .slice(-CHAT_SYNC_MAX_RECORDS);
             // Replay order: EVERY record (text and file) first goes out as a
@@ -4918,6 +5266,13 @@
             }
             if (batch.length) batches.push(batch);
             const fileRecs = all.filter((r) => r.kind === 'file' && r.file);
+            // Empty `all` (known increased between offer and pull): without
+            // this the requester would sit in its replay session until the
+            // watchdog — an explicit empty done frame settles it instantly.
+            if (!batches.length && !fileRecs.length) {
+              try { session.dcCtrl.send(JSON.stringify({ type: 'chat-history', rid: msg.rid, batch: [], done: true })); } catch (_) {}
+              return;
+            }
             for (let i = 0; i < batches.length; i++) {
               if (!isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
               session.dcCtrl.send(JSON.stringify({ type: 'chat-history', rid: msg.rid, batch: batches[i], done: i === batches.length - 1 && fileRecs.length === 0 }));
@@ -4936,11 +5291,19 @@
         try {
           const syncIn = state.chatSyncIn;
           if (!syncIn || !msg || msg.rid !== syncIn.rid || !session || session.remotePeerId !== syncIn.donorPeerId) return;
+          // Only the donor's CURRENT live session may replay: a stale or
+          // rebound ctrl channel must not push history into this member.
+          if (!isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
           if (!Array.isArray(msg.batch)) return;
           if (Date.now() > syncIn.expiresAt) { endChatSyncIn('expired'); return; } // bounded replay window
           for (const raw of msg.batch.slice(0, CHAT_SYNC_BATCH_MAX_RECORDS)) {
             const rec = sanitizeStoredChatRecord(raw, false);
             if (!rec || syncIn.seen.has(rec.id)) continue;
+            // Failover retry: accept cards for the wanted aids and any
+            // text/meta; a file record whose bytes were already supplied
+            // (or that is not on the missing list) is skipped — the donor
+            // resends it only if the donor's known-cursor allows it.
+            if (syncIn.wantAids && rec.kind === 'file' && rec.file && rec.file.aid && !syncIn.wantAids.has(rec.file.aid)) continue;
             // Two donors replaying the same attachment produce DIFFERENT
             // local record ids but the SAME durable aid; dedup file records
             // by aid so the newcomer keeps exactly one card per file.
@@ -4948,16 +5311,46 @@
               // Dedup across replay sessions AND against this member's own
               // live card: a live-received file card carries a receiver-local
               // record id the donor cannot know, so the durable aid is the
-              // only global key. Skip the record entirely — the existing
-              // card already points at completed local bytes.
-              if (syncIn.seenAid.has(rec.file.aid)) continue;
-              if (state.chatRecords.some((r) => r.kind === 'file' && r.file && r.file.aid === rec.file.aid)) continue;
+              // only global key. Skip the record entirely — UNLESS this is a
+              // wantAids retry for THAT aid: the existing card may point at
+              // a FAILED/missing-bytes transfer (donor died mid-send), and
+              // the retried record + bytes must flow so the card can be
+              // repointed to fresh, complete bytes. (The seenAid guard only
+              // protects against a second FULL copy inside one round.)
+              const wanted = syncIn.wantAids && syncIn.wantAids.has(rec.file.aid);
+              const existingCard = state.chatRecords.some((r) => r.kind === 'file' && r.file && r.file.aid === rec.file.aid);
+              if (existingCard) {
+                const prev = state.chatRecords.find((r) => r.kind === 'file' && r.file && r.file.aid === rec.file.aid);
+                const prevT = prev && prev.file.transferId && state.transfers.get(prev.file.transferId);
+                const bytesHeld = prevT && prevT.done && (prevT.blobUrl || prevT.dir === 'send');
+                if (!bytesHeld && !wanted) continue; // metadata-only/failed card without a retry: keep skipping
+                if (bytesHeld) continue; // genuinely complete: never re-replay
+                // wanted & bytes missing: fall through — the record is
+                // re-ingested under the SAME durable identity (aid), the
+                // card is repointed by linkHistoryBytesToRecord.
+              }
+              if (!wanted && syncIn.seenAid.has(rec.file.aid)) continue;
               syncIn.seenAid.add(rec.file.aid);
             }
             syncIn.seen.add(rec.id);
             const restored = restoreChatRecordForLocal(rec);
             if (restored) {
-              appendChatRecord(restored); // LOCALLY ONLY — never fanOutChatRecord here
+              // The placeholder is the ONLY settle watch item a failover
+              // retry tracks; drop it silently when the card cannot exist
+              // locally (tombstoned / already known / over cap) — never let
+              // a dead placeholder pin the replay session or a retry.
+              if (chatRecordExcluded(restored) || state.chatSeen.has(restored.id)) {
+                const phTid = restored.file && restored.file.transferId;
+                if (phTid && state.transfers.get(phTid) && state.transfers.get(phTid).histAwait) state.transfers.delete(phTid);
+                if (syncIn.pendingHistIds) syncIn.pendingHistIds = syncIn.pendingHistIds.filter((tid) => tid !== phTid);
+              }
+              if (!appendChatRecord(restored)) {
+                // Record rejected at intake (excluded/seen): the placeholder
+                // it was created for must go too — it will never settle.
+                const phTid = restored.file && restored.file.transferId;
+                if (phTid && state.transfers.get(phTid) && state.transfers.get(phTid).histAwait) state.transfers.delete(phTid);
+                if (syncIn.pendingHistIds) syncIn.pendingHistIds = syncIn.pendingHistIds.filter((tid) => tid !== phTid);
+              }
               persistChatRecordForSend();
             }
           }
@@ -4969,6 +5362,9 @@
             syncIn.doneReceived = true;
             setChatStatus('chat.sync.done');
           }
+          // The donor proved liveness with this batch; restart the silence
+          // measurement so a slow donor is not cut off mid-replay.
+          armChatSyncSilence(syncIn);
         } catch (_) {}
       }
       // A replay session ends only when its donor's text/meta replay is done
@@ -5007,10 +5403,14 @@
         if (!syncIn) return;
         state.chatSyncIn = null;
         if (syncIn.timer) { clearTimeout(syncIn.timer); }
+        if (syncIn.silenceTimer) { clearTimeout(syncIn.silenceTimer); syncIn.silenceTimer = null; }
         // A replay that ended settled BUT left an unresolved histAwait
         // placeholder behaves exactly like an expiry: mark it failed
-        // honestly and retry with the next donor once.
-        if (reason === 'settled' && historySyncPlaceholderUnresolved(syncIn)) reason = 'expired';
+        // honestly and retry with the next donor once. The same applies
+        // when every pending item IS settled but one or more settled as
+        // FAILED (bytes never existed locally): without this the session
+        // closes 'settled' with failed attachments and no failover.
+        if (reason === 'settled' && (historySyncPlaceholderUnresolved(syncIn) || (syncIn.pendingHistIds || []).some((tid) => (state.transfers.get(tid) || {}).failed))) reason = 'expired';
         // Expiry (or a donor that finished its META replay while one or more
         // attachment placeholders stayed unresolved): mark each unresolved
         // placeholder honestly FAILED (its bytes never existed locally — no
@@ -5021,9 +5421,25 @@
           const unresolved = [];
           for (const tid of syncIn.pendingHistIds || []) {
             const t = state.transfers.get(tid);
-            if (t && !t.done && !t.failed) {
+            if (!t || t.done) continue;
+            // Collect BOTH orders: not-yet-failed placeholders are marked
+            // failed here; ALREADY-failed ones (failIncomingFiles ran
+            // first — the ctrl-onclose path ends the session before
+            // settling) still carry histAid and MUST join needsBytes,
+            // otherwise unresolved.length === 0 and the wantAids retry
+            // never fires. A completed transfer is never re-collected.
+            if (!t.failed) {
               t.failed = true;
               t.histAwait = false;
+            }
+            if (t.histAid) unresolved.push(t);
+          }
+          // The donor's OWN transfer row (dir recv, real byte transfer) also
+          // goes with its session: without this the failed row lingers as a
+          // stuck percentage in the transfer list.
+          for (const t of state.transfers.values()) {
+            if (t.dir === 'recv' && t.histAid && !t.done && !t.failed && !t.histAwait) {
+              t.failed = true;
               unresolved.push(t);
             }
           }
@@ -5032,8 +5448,22 @@
           if (unresolved.length && state.chatRoomCtx && (syncIn.attempt || 0) + 1 < CHAT_SYNC_MAX_ATTEMPTS) {
             const tried = new Set(syncIn.triedDonors || []);
             if (syncIn.donorPeerId) tried.add(syncIn.donorPeerId);
+            // Failover re-runs the full offer round: only peers still in the
+            // room can answer, and a fresh offer proves a candidate holds
+            // retained history (a prior zero offer is never re-tried; a peer
+            // who left is gone). The retry carries the missing aids so the
+            // next donor replays ONLY those records, card + bytes.
+            const needsBytes = new Set(unresolved.map((t) => t.histAid).filter(Boolean));
             setTimeout(() => {
-              try { requestChatHistoryFromPeers({ attempt: (syncIn.attempt || 0) + 1, known: syncIn.known, triedDonors: tried }); } catch (_) {}
+              try {
+                requestChatHistoryFromPeers({
+                  attempt: (syncIn.attempt || 0) + 1,
+                  known: syncIn.known,
+                  knownAids: syncIn.knownAids,
+                  triedDonors: tried,
+                  wantAids: needsBytes,
+                });
+              } catch (_) {}
             }, CHAT_SYNC_RETRY_DELAY_MS);
           }
         }
@@ -5078,7 +5508,8 @@
           };
           state.transfers.set(tObj.id, tObj);
           if (state.chatSyncIn) {
-            (state.chatSyncIn.pendingHistIds = state.chatSyncIn.pendingHistIds || []).push(tObj.id);
+            const pend = (state.chatSyncIn.pendingHistIds = state.chatSyncIn.pendingHistIds || []);
+            if (!pend.includes(tObj.id)) pend.push(tObj.id);
           }
           return {
             id: rec.id, from: rec.from, fromShort: rec.fromShort || chatPeerShort(rec.from),
@@ -5094,6 +5525,29 @@
       // this is how records missed while offline get backfilled. `retry`
       // carries the bounded attempt counter and cursor across retries; a
       // fresh request starts at attempt 0.
+      // Idempotent history-request trigger. The ctrl-open and chat-hello
+      // paths only fire when state.chatRoomCtx is already set, but the ctx
+      // is assigned at the END of loadChatForRoom (startup prune + IDB
+      // decrypt + legacy migration) — a peer's ctrl can beat it, in which
+      // case BOTH paths silently skipped and nothing ever re-fires (the
+      // observed late-joiner hole). Call this once the room load has
+      // completed: it fires exactly when the run/room still matches, at
+      // least one open chat-capable peer has not yet been asked, and no
+      // replay session is in flight — then marks the eligible peers asked
+      // so concurrent ctrl-open callbacks cannot start duplicate rounds.
+      function maybeRequestChatHistory() {
+        if (state.mode === 'home' || !state.roomId || !state.chatRoomCtx) return;
+        if (state.chatSyncIn && !historySyncBytesSettled(state.chatSyncIn)) return;
+        let eligible = false;
+        state.peers.forEach((session) => {
+          if (session.dcCtrl && session.dcCtrl.readyState === 'open' && session.chatCapable === true
+            && !session.chatSyncRequested) {
+            session.chatSyncRequested = true;
+            eligible = true;
+          }
+        });
+        if (eligible) requestChatHistoryFromPeers();
+      }
       function requestChatHistoryFromPeers(retry) {
         if (state.mode === 'home' || !state.roomId) return;
         const ctx = state.chatRoomCtx;
@@ -5101,19 +5555,60 @@
         const rid = randomString(32);
         const attempt = (retry && Number.isSafeInteger(retry.attempt)) ? retry.attempt : 0;
         if (attempt >= CHAT_SYNC_MAX_ATTEMPTS) { setChatStatus('chat.sync.none'); return; }
-        const known = (retry && Array.isArray(retry.known))
-          ? retry.known.slice(0, CHAT_SYNC_MAX_RECORDS * 2)
-          : (() => {
-              const excl = state.chatExclusions;
-              return Array.from(new Set([
-                ...state.chatRecords.slice(-CHAT_SYNC_MAX_RECORDS).map((r) => r.id),
-                ...(excl ? Array.from(excl.keys()).slice(-CHAT_SYNC_MAX_RECORDS) : []),
-              ])).slice(0, CHAT_SYNC_MAX_RECORDS * 2);
-            })();
-        state.chatSyncIn = { rid, attempt, known, triedDonors: (retry && retry.triedDonors) || new Set(), offers: new Map(), seen: new Set(), seenAid: new Set(), donorPeerId: null, timer: null };
+        // Cursor: the accepted durable record ids (text AND completed file
+        // meta — the donor replays a file's card from the ctrl batch, so its
+        // record id is what `known` must cover) plus the local tombstone ids.
+        // Recomputed on every retry: a failover request must carry everything
+        // this member has since accepted, not the first attempt's snapshot —
+        // a stale cursor would re-send already-replayed records and duplicate
+        // cards under a second donor's local ids (dedup is by OUR ids only).
+        const excl = state.chatExclusions;
+        const known = Array.from(new Set([
+          ...state.chatRecords.slice(-CHAT_SYNC_MAX_RECORDS).map((r) => r.id),
+          ...(excl ? Array.from(excl.keys()).slice(-CHAT_SYNC_MAX_RECORDS) : []),
+        ])).slice(0, CHAT_SYNC_MAX_RECORDS * 2);
+        // Content cursor (durable attachment ids): each peer stores its own
+        // copy of a replayed record under a LOCAL id, so record ids alone
+        // cannot express "I already hold this content" — without an aid
+        // cursor a peer that independently received the same file offers and
+        // re-replays it back (mutual replays, wasted transfers, wrong donor
+        // picks). Caps and dedup mirror `known`.
+        // Content cursor (durable attachment ids). CRITICAL nuance: an aid
+        // is only "held" if its bytes actually exist locally — a record
+        // whose transfer FAILED or is still awaiting bytes (histAwait)
+        // means the requester wants THOSE bytes, so the aid must NOT be in
+        // the cursor (otherwise donors filter the record out and the
+        // wantAids retry can never serve it — the final34f deadlock).
+        const missingAids = new Set(Array.from(state.transfers.values())
+          .filter((t) => (t.failed || t.histAwait) && t.histAid)
+          .map((t) => t.histAid.toLowerCase()));
+        const knownAids = Array.from(new Set([
+          ...state.chatRecords.slice(-CHAT_SYNC_MAX_RECORDS)
+            .map((r) => (r.kind === 'file' && r.file && typeof r.file.aid === 'string' && !missingAids.has(r.file.aid.toLowerCase()) ? r.file.aid.toLowerCase() : null))
+            .filter(Boolean),
+          ...(excl ? Array.from(excl.values())
+            .map((v) => (v && typeof v === 'object' && typeof v.aid === 'string' ? v.aid.toLowerCase() : null))
+            .filter(Boolean) : []),
+        ])).slice(0, CHAT_SYNC_MAX_RECORDS * 2);
+        // Failover targets: durable attachment ids the retry must bring
+        // BYTES for. Carried on BOTH frames: the pull frame (donor replays
+        // exactly those records) AND the request frame — the offer COUNT
+        // must count a record as wanted even when its id is already in the
+        // requester's `known` (the first donor delivered the record but
+        // died before its bytes: the surviving donor holds the SAME record
+        // id and would otherwise offer 0 and never be picked).
+        const wantAids = (retry && retry.wantAids instanceof Set) ? retry.wantAids
+          : (retry && Array.isArray(retry.wantAids) ? new Set(retry.wantAids) : null);
+        state.chatSyncIn = {
+          rid, attempt, known, knownAids, triedDonors: (retry && retry.triedDonors) || new Set(), offers: new Map(),
+          seen: new Set(), seenAid: new Set(), donorPeerId: null, offerZero: new Set(),
+          timer: null, silenceTimer: null,
+          pickExt: 0, // One-shot donor-pick extension used (bounded: ≤ 1 per attempt)
+          wantAids: wantAids || null,
+        };
         state.chatSyncIn.timer = setTimeout(() => pickChatSyncDonor(), CHAT_SYNC_OFFER_WINDOW_MS);
         for (const se of openCtrlSessions()) {
-          try { se.dcCtrl.send(JSON.stringify({ type: 'chat-sync-request', v: 1, rid, known })); } catch (_) {}
+          try { se.dcCtrl.send(JSON.stringify({ type: 'chat-sync-request', v: 1, rid, known, knownAids, wantAids: wantAids ? Array.from(wantAids) : undefined })); } catch (_) {}
         }
       }
       function pickChatSyncDonor() {
@@ -5124,8 +5619,40 @@
         const candidates = Array.from(syncIn.offers.entries())
           .filter(([pid]) => state.peers.has(pid) && !(syncIn.triedDonors && syncIn.triedDonors.has(pid)))
           .sort((a, b) => a[0] < b[0] ? -1 : 1);
+        // One-shot pick extension: the deterministic choice is the smallest
+        // peerId among eligible donors, but a candidate whose offer is stuck
+        // behind the shared persist lock (IDB read + room decrypt + prune)
+        // can miss the fixed window — picking a larger peerId that answered
+        // early would silently break the documented ordering. If some
+        // currently-open, untried ctrl session has answered NEITHER with an
+        // offer NOR an explicit zero, wait ONE more window (total pick ≤ 2×
+        // CHAT_SYNC_OFFER_WINDOW_MS, bounded) before falling back to the
+        // candidates that did answer. After the extension the visible
+        // candidates win as before (an answer that never comes must not
+        // block the pull indefinitely).
+        if (candidates.length && !syncIn.pickExt) {
+          const answered = new Set([...syncIn.offers.keys(), ...syncIn.offerZero.keys()]);
+          const silent = openCtrlSessions()
+            .map((se) => se.remotePeerId)
+            .filter((pid) => state.peers.has(pid)
+              && !(syncIn.triedDonors && syncIn.triedDonors.has(pid))
+              && !answered.has(pid));
+          if (silent.length) {
+            syncIn.pickExt = 1;
+            syncIn.timer = setTimeout(() => pickChatSyncDonor(), CHAT_SYNC_OFFER_WINDOW_MS);
+            return;
+          }
+        }
         if (!candidates.length) {
+          // Every candidate EXPLICITLY reported an empty offer (fresh profile
+          // / everything known): there is genuinely no history to pull. No
+          // pointless failover round — settle this attempt immediately.
+          const hasCandidates = syncIn.offers.size > 0;
           endChatSyncIn('expired');
+          if (hasCandidates) {
+            setChatStatus('chat.sync.none');
+            return;
+          }
           if ((syncIn.attempt || 0) + 1 >= CHAT_SYNC_MAX_ATTEMPTS) {
             setChatStatus('chat.sync.none');
             return;
@@ -5133,19 +5660,42 @@
           // Retry with a carried, bounded attempt counter: a donor may have
           // left between offer and pull; each retry re-requests once. This
           // loop is strictly finite (attempt increments per retry).
-          requestChatHistoryFromPeers({ attempt: (syncIn.attempt || 0) + 1, known: syncIn.known });
+          requestChatHistoryFromPeers({ attempt: (syncIn.attempt || 0) + 1, known: syncIn.known, knownAids: syncIn.knownAids });
           return;
         }
         const [donor] = candidates[0];
         syncIn.donorPeerId = donor;
-        syncIn.expiresAt = Date.now() + 60000; // bounded replay window
+        syncIn.expiresAt = Date.now() + CHAT_SYNC_EXPIRY_MS; // bounded replay window
         const se = state.peers.get(donor);
         if (!se || !se.dcCtrl || se.dcCtrl.readyState !== 'open') {
           syncIn.offers.delete(donor);
           pickChatSyncDonor();
           return;
         }
-        try { se.dcCtrl.send(JSON.stringify({ type: 'chat-sync-pull', v: 1, rid: syncIn.rid, known: syncIn.known })); } catch (_) {}
+        // Progress-aware silence watchdog: expiresAt only bounds the window
+        // and is checked when a batch ARRIVES — a donor that vanished silently
+        // after the pull (no further packets) would otherwise leave the replay
+        // session open until every attachment timer fired, or forever when no
+        // attachment is in flight. Armed when the pull goes out; every
+        // accepted record, every arriving chunk and every donor-side settle
+        // (done/failed/abort) re-arms it. Large transfers keep re-arming by
+        // streaming, so genuinely progressing replays are never cut off.
+        try { se.dcCtrl.send(JSON.stringify({ type: 'chat-sync-pull', v: 1, rid: syncIn.rid, known: syncIn.known, knownAids: syncIn.knownAids, wantAids: syncIn.wantAids ? Array.from(syncIn.wantAids) : undefined })); } catch (_) {}
+        armChatSyncSilence(syncIn);
+      }
+      // Progress-aware replay watchdog. Fires only when the CURRENT donor
+      // sent NOTHING for CHAT_SYNC_EXPIRY_MS — no batches, no chunks, no
+      // settle. Every packet re-arms it, so genuinely streaming replays are
+      // never cut off; a donor that went silent with an open channel (hung
+      // tab, dead process ICE has not yet noticed) is bounded here, and a
+      // donor whose session died outright is bounded faster via cleanupPeer.
+      function armChatSyncSilence(syncIn) {
+        if (!syncIn || syncIn !== state.chatSyncIn || !syncIn.donorPeerId) return;
+        if (syncIn.silenceTimer) clearTimeout(syncIn.silenceTimer);
+        syncIn.silenceTimer = setTimeout(() => {
+          if (state.chatSyncIn !== syncIn) return;
+          endChatSyncIn('expired');
+        }, CHAT_SYNC_EXPIRY_MS);
       }
       // Donor: replay one retained attachment through the established filePc
       // machinery (same accept/assemble path as a live chat file — never
@@ -5153,9 +5703,12 @@
       // so the newcomer links the bytes to the replayed card.
       async function sendChatHistoryAttachment(session, ctx, storedRec, rid) {
         try {
-          if (!session || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
+          // Only the CURRENT, live requesting session may receive replay
+          // bytes: a stale or rebound peer session must never be addressed.
+          if (!session || !isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
           const stored = await waitChatAttachmentBytes(ctx, storedRec.file.aid, session);
           if (!stored) return; // pruned/absent, or bytes still mid-flight: skip silently
+          if (!isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
           const meta = {
             name: sanitizeIncomingFileName(storedRec.file.name),
             size: Number(storedRec.file.size),
@@ -5329,11 +5882,22 @@
       function sendChatFiles(fileList) {
         const files = Array.from(fileList || []);
         if (!files.length) return;
+        // Sender-side mirror of the receiver's per-file cap: a file above
+        // FILE_RECEIVE_MAX_SIZE can never be accepted, so reject it up front
+        // (one toast for the batch, no File reads) and keep sending the rest.
+        let oversize = 0;
+        const sendable = files.filter((file) => {
+          if (!(file && Number.isFinite(file.size) && file.size > FILE_RECEIVE_MAX_SIZE)) return true;
+          oversize++;
+          return false;
+        });
+        if (oversize) showToast(t('file.too.large'), 'err');
+        if (!sendable.length) return;
         const ready = getReadyFileSessions().filter((r) => r.session.chatCapable === true);
         if (!ready.length) { setChatStatus('chat.file.unavailable'); showToast(t('file.not.ready'), 'err'); return; }
         const caption = sanitizeChatText(els.chatInput ? els.chatInput.value : '');
         if (els.chatInput) els.chatInput.value = '';
-        createChatFileTransfers(files, caption);
+        createChatFileTransfers(sendable, caption);
       }
       function createChatFileTransfers(files, caption) {
         const senderName = sanitizeChatName(state.displayName);
@@ -5475,13 +6039,20 @@
           }).filter(Boolean)
           : [];
         // Every write refreshes the room's shared 48h deadline.
-        const payload = await encryptChatRecords(ctx, { records: snapshot, exclusions: excl, expiresAt: Date.now() + CHAT_RETENTION_MS });
+        const expiresAt = Date.now() + CHAT_RETENTION_MS;
+        const payload = await encryptChatRecords(ctx, { records: snapshot, exclusions: excl, expiresAt });
         try {
           await withChatPersistLock(async () => {
             const db = state.chatDb;
             if (!db) return;
+            // One tx, two puts: the sealed entry AND a plaintext `{ expiresAt }`
+            // sidecar under `expiry|<fp>` so the STARTUP pruner can expire this
+            // room from the homepage without holding this room's key. The
+            // sidecar is a lookup-only hint (no plaintext content); its key can
+            // never collide with a 24-hex-char fingerprint.
             const tx = db.transaction(CHAT_IDB_MSGS, 'readwrite');
             tx.objectStore(CHAT_IDB_MSGS).put(payload, ctx.fp);
+            tx.objectStore(CHAT_IDB_MSGS).put({ expiresAt }, chatExpirySidecarKey(ctx.fp));
             await idbTxComplete(tx);
           });
           state.chatStorageOk = true;
@@ -5499,6 +6070,10 @@
         if (!ctx || !ctx.key || !state.chatDb) return false;
         try {
           const total = blob.size;
+          // Per-attachment ceiling: anything at or above the aggregate
+          // retention cap can NEVER fit (the ceiling scan below cannot free
+          // enough), so bail before any scan or chunk allocation.
+          if (total > CHAT_RETENTION_MAX_FILE_BYTES) return false;
           // Aggregate ceiling across ALL rooms' retained attachments: oldest
           // rows (by at) are evicted first. A row that would put the origin
           // over the ceiling is rejected BEFORE allocation.
@@ -5721,8 +6296,12 @@
               if (!stored) { msgStore.delete(fp); continue; } // undecryptable: drop
               // Room-level deadline: records+blobs in this room share one
               // expiresAt (refreshed on every persist / leave / pagehide).
+              // LEGACY: no/0 deadline = UNMIGRATED entry, never an expiry —
+              // keep it (loadChatForRoom migrates it to now+retention right
+              // after this prune returns). Only an EXISTING past deadline
+              // is a genuine expiry.
               const expiresAt = Number(stored.expiresAt) || 0;
-              if (now >= expiresAt) { msgStore.delete(fp); expiredFps.add(fp); continue; }
+              if (expiresAt > 0 && now >= expiresAt) { msgStore.delete(fp); expiredFps.add(fp); continue; }
               // Over the per-room cap: keep the newest records and the
               // tombstones that belong to kept records' era.
               if (stored.records.length > CHAT_RETENTION_MAX_RECORDS) {
@@ -5753,6 +6332,69 @@
                 // No msg entry at all for this room (entry was cleared but
                 // this is not the active room): drop the orphaned blob.
                 fileStore.delete(k);
+              }
+            }
+            await idbTxComplete(tx);
+          });
+        } catch (_) {}
+      }
+      // ---- Expiry sidecar (plaintext, fingerprint-keyed) ----
+      // The room's 48h deadline normally rides INSIDE the AES-GCM sealed
+      // entry, so a fresh app start can only expire the room whose key it
+      // holds (the active one). `persistChatRoom` also writes a tiny
+      // plaintext sidecar under `expiry|<fp>` — a key no 24-hex-char
+      // fingerprint can collide with — carrying just `{ expiresAt }` in the
+      // SAME transaction. The startup pruner below then expires other
+      // rooms WITHOUT their keys (the ciphertext stays unreadable and
+      // untouched until it is dropped wholesale). Rooms persisted before
+      // this mechanism have no sidecar: they are left alone here and keep
+      // expiring on their next room access.
+      const CHAT_EXPIRY_SIDECAR_PREFIX = 'expiry|';
+      function chatExpirySidecarKey(fp) { return CHAT_EXPIRY_SIDECAR_PREFIX + fp; }
+      async function syncChatExpirySidecar(fp, expiresAt) {
+        if (!fp || !Number.isFinite(expiresAt) || expiresAt <= 0) return;
+        const db = state.chatDb;
+        if (!db) return;
+        try {
+          await withChatPersistLock(async () => {
+            const db2 = state.chatDb;
+            if (!db2) return;
+            const tx = db2.transaction(CHAT_IDB_MSGS, 'readwrite');
+            tx.objectStore(CHAT_IDB_MSGS).put({ expiresAt }, chatExpirySidecarKey(fp));
+            await idbTxComplete(tx);
+          });
+        } catch (_) {}
+      }
+      async function pruneExpiredRoomsAtStartup() {
+        const db = await openChatDb();
+        if (!db) return;
+        try {
+          await withChatPersistLock(async () => {
+            const db2 = state.chatDb;
+            if (!db2) return;
+            const now = Date.now();
+            const tx = db2.transaction([CHAT_IDB_MSGS, CHAT_IDB_FILES], 'readwrite');
+            const msgStore = tx.objectStore(CHAT_IDB_MSGS);
+            const keys = await idbRequest(msgStore.getAllKeys());
+            const expired = new Set();
+            for (const k of keys) {
+              const key = String(k);
+              // Fingerprint rows are exactly 24 hex chars; sidecar rows ride
+              // under the `expiry|` prefix and can never collide.
+              if (!/^[0-9a-f]{24}$/.test(key)) continue;
+              const side = await idbRequest(msgStore.get(chatExpirySidecarKey(key)));
+              if (!side || !side.expiresAt || now < Number(side.expiresAt)) continue;
+              msgStore.delete(key);
+              msgStore.delete(chatExpirySidecarKey(key));
+              expired.add(key);
+            }
+            if (expired.size) {
+              const fileStore = tx.objectStore(CHAT_IDB_FILES);
+              const fileKeys = await idbRequest(fileStore.getAllKeys());
+              for (const k of fileKeys) {
+                const key = String(k);
+                const rowFp = key.includes('|') ? key.slice(0, key.indexOf('|')) : '';
+                if (rowFp && expired.has(rowFp)) fileStore.delete(k);
               }
             }
             await idbTxComplete(tx);
@@ -5807,12 +6449,53 @@
         state.chatSeen = new Set(state.chatRecords.map((r) => r.id));
         state.chatExclusions = chatExclusionsFromRoom(stored && stored.exclusions);
         state.chatStorageOk = true;
+        // Sidecar reconciliation: the decrypted entry's deadline is
+        // authoritative — repair a missing or stale sidecar row so the
+        // STARTUP pruner keeps expiring this room from the homepage.
+        // LEGACY migration: an entry with NO expiresAt (or 0) is an
+        // UNMIGRATED room, not an expired one — treating it as expired
+        // would wipe valid history (and its retained attachment bytes)
+        // on first access. Migrate instead: refresh the deadline to
+        // now + retention and atomically update the encrypted entry AND
+        // the expiry sidecar. A deadline that EXISTS and is past is a
+        // genuine expiry and is still cleared normally.
+        if (stored) {
+          const legacyDeadline = !(Number(stored.expiresAt) > 0);
+          if (legacyDeadline) {
+            stored.expiresAt = Date.now() + CHAT_RETENTION_MS;
+            try {
+              await withChatPersistLock(async () => {
+                const db4 = state.chatDb;
+                if (!db4) return;
+                const payload = await encryptChatRecords(material, {
+                  records: stored.records,
+                  exclusions: stored.exclusions || [],
+                  expiresAt: stored.expiresAt,
+                });
+                const tx = db4.transaction(CHAT_IDB_MSGS, 'readwrite');
+                tx.objectStore(CHAT_IDB_MSGS).put(payload, material.fp);
+                tx.objectStore(CHAT_IDB_MSGS).put({ expiresAt: stored.expiresAt }, chatExpirySidecarKey(material.fp));
+                await idbTxComplete(tx);
+              });
+            } catch (_) { /* migration write failure: entry stays unmigrated; retried on next access */ }
+          } else {
+            syncChatExpirySidecar(material.fp, stored.expiresAt);
+          }
+        }
         renderChatMessages();
         updateChatStatus();
         // Migration: bring this room's legacy 90-day cookie entry into the
         // durable store once. Never touch another room's cookie entry here —
         // each room migrates its own on access.
         try { await migrateLegacyCookieRoom(myRoom, material); } catch (_) {}
+        // The ctx is now set: fire the history request if a ctrl-open /
+        // chat-hello callback was skipped while the load was in flight
+        // (peer connected before the ctx existed). Cross-room async
+        // completion is guarded: the run/room/mode identity was re-checked
+        // above (and the helper itself is a no-op otherwise).
+        if (state.runId === myRun && state.roomId === myRoom && state.mode === myMode) {
+          maybeRequestChatHistory();
+        }
       }
       async function migrateLegacyCookieRoom(roomToken, material) {
         const raw = chatCookieReadRaw();
@@ -7237,7 +7920,51 @@
       function startStatsLoop() {
         stopStatsLoop();
         let tickRunning = false;
+        // Liveness runs BEFORE the tickRunning gate: a hung getStats on a
+        // dead peer's pc (killed process, zombie 'connected') can block the
+        // stats tick indefinitely — the liveness authority must not share
+        // that gate (final28: the whole loop stalled behind one hung poll).
+        const livenessPass = () => {
+          // ---- Liveness AUTHORITY (stats loop) ----
+          // Per-closure heartbeat intervals can be cleared and never re-armed
+          // by rebind churn (the observed silent-death hole), so the ~1s
+          // stats loop iterates state.peers directly — it cannot be cleared
+          // away. Checks per session, guarded to the live binding:
+          // (a) armed + channel open → pong staleness promotes to failure;
+          // (b) no timer at all → self-heal re-arm (stateless, churn-proof);
+          // (c) NEVER-opened channel only: the never-opened silent kill
+          //     produces no close event and no frames, so the bind-age bound
+          //     is conclusive for it. A channel that OPENED and later closed
+          //     is NOT covered here — renegotiation/rebind closes channels
+          //     transiently (final27 regression), and that case is handled
+          //     by the onclose promotion + heartbeat staleness instead.
+          try {
+            state.peers.forEach((session) => {
+              if (!isCurrentPeerSession(session)) return;
+              const channelOpen = session.dcCtrl && session.dcCtrl.readyState === 'open';
+              if (channelOpen) {
+                // Channel-based, not session.connected-based: after rebind
+                // churn the live binding's OWN pc may never have connected
+                // while an adopted (zombie-open) channel still works — the
+                // pongs on it are the truth, not the ICE flag (final29: the
+                // connected=false skip silently exempted the only live
+                // channel).
+                if (!session.pingTimer) armCtrlHeartbeat(session); // self-heal
+                const last = session.lastPong || 0;
+                if (last && Date.now() - last > PING_GRACE_MS) {
+                  triggerP2pFailure(session, t('p2p.fail.state'));
+                  return;
+                }
+              } else if (!session.everOpenedCtrl && Date.now() - (session.boundAt || Date.now()) > PING_GRACE_MS) {
+                triggerP2pFailure(session, t('p2p.fail.state'));
+                return;
+              }
+            });
+          } catch (_) {}
+        };
+        livenessPass();
         state.statsTimer = setInterval(async () => {
+          livenessPass();
           if (tickRunning) return;
           tickRunning = true;
           const runId = state.runId;
@@ -8826,7 +9553,16 @@
         stopStatsLoop();
         stopDiscoveryNotice();
         const finishPeerCleanup = () => {
-          leavingSessions.forEach(([id, session]) => cleanupPeer(id, session));
+          // Cleanup by PEER ID only: the captured session objects may have
+          // been replaced by rebind churn between capture and this deferred
+          // call (the observed P3 timeline showed room-A→C transitions with
+          // NO clear events at all — cleanupPeer's identity check
+          // (state.peers.get(id) !== session) silently skipped every
+          // rebind-carried session, leaving stale heartbeats dead and the
+          // fresh binding's handshake delayed). Dropping the expectedSession
+          // arg cleans whatever object currently holds the id — the id-keyed
+          // maps (peers, tiles, voice) are what matter at room teardown.
+          leavingSessions.forEach(([id]) => cleanupPeer(id));
         };
         if (leaveSent) setTimeout(finishPeerCleanup, PEER_LEAVE_FLUSH_MS);
         else finishPeerCleanup();
@@ -9459,6 +10195,11 @@
       // 13. Init
       // ============================================================
       els.roomInput.value = generateMnemonicToken(10);
+
+      // Expired-room startup pruning (homepage, no room key needed): the
+      // plaintext expiry sidecars carry the deadlines; see
+      // pruneExpiredRoomsAtStartup / persistChatRoom.
+      pruneExpiredRoomsAtStartup();
 
       const initial = parseHash();
       enterMode(initial.mode, initial.roomId, initial.clean, initial.signal);

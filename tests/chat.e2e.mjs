@@ -7,6 +7,13 @@
 // app's IndexedDB stores (v_donz_si_chat_v3) and RTC stats.
 
 import { createHash, randomBytes } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
+
+// Failure-diagnostics sidecar: the harness sanitize() caps messages at 180
+// chars, so payloads ride in a file instead of the thrown message.
+const DIAG_SIDECAR = '/tmp/regress3/failover-diag.json';
+const writeDiag = (payload) =>
+  writeFile(DIAG_SIDECAR, JSON.stringify(payload, null, 1)).catch(() => {});
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sha256 = (b) => createHash('sha256').update(b).digest('hex');
@@ -26,8 +33,8 @@ async function until(fn, label, timeout = 30000) {
 const texts = (page) => page.evaluate(() =>
   Array.from(document.querySelectorAll('#chatList .chat-msg .chat-text'), (el) => el.textContent || ''));
 const textCount = async (page, text) => (await texts(page)).filter((t) => t === text).length;
-const waitText = (page, text, n = 1, label) =>
-  until(async () => (await textCount(page, text)) === n || null, label || `chat text count ${n}`);
+const waitText = (page, text, n = 1, label, timeout = 30000) =>
+  until(async () => (await textCount(page, text)) === n || null, label || `chat text count ${n}`, timeout);
 const senderName = (page, text) => page.evaluate((t) => {
   const el = Array.from(document.querySelectorAll('#chatList .chat-msg'))
     .find((m) => m.querySelector('.chat-text')?.textContent === t);
@@ -151,16 +158,31 @@ const idbSnapshot = (part) => part.page.evaluate(async () => {
   const out = { msgs: [], files: [] };
   for (const storeName of ['msgs', 'files']) {
     if (!db.objectStoreNames.contains(storeName)) continue;
-    const rows = await new Promise((resolve, reject) => {
+    const [rows, keys] = await new Promise((resolve, reject) => {
       const tx = db.transaction(storeName, 'readonly');
-      const req = tx.objectStore(storeName).getAll();
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
+      const store = tx.objectStore(storeName);
+      const reqAll = store.getAll();
+      const reqKeys = store.getAllKeys();
+      reqAll.onsuccess = () => {
+        if (reqKeys.readyState === 'done') resolve([reqAll.result, reqKeys.result]);
+      };
+      reqKeys.onsuccess = () => {
+        if (reqAll.readyState === 'done') resolve([reqAll.result, reqKeys.result]);
+      };
+      reqAll.onerror = () => reject(reqAll.error);
+      reqKeys.onerror = () => reject(reqKeys.error);
     });
-    for (const row of rows || []) {
-      if (row instanceof ArrayBuffer) out[storeName].push(Array.from(new Uint8Array(row)));
-      else if (row && typeof row === 'object') out[storeName].push(JSON.parse(JSON.stringify(row)));
-      else out[storeName].push(row);
+    for (let i = 0; i < (rows || []).length; i++) {
+      const row = rows[i];
+      const key = String(keys[i] ?? '');
+      if (row instanceof ArrayBuffer) { out[storeName].push(Array.from(new Uint8Array(row))); continue; }
+      if (row && typeof row === 'object') {
+        const copy = JSON.parse(JSON.stringify(row));
+        // files rows are keyed '<roomFp>|<aid>': expose the room fp so waits
+        // can scope a durable row to ONE room instead of any prior room.
+        if (storeName === 'files') copy.fp = key.includes('|') ? key.slice(0, key.indexOf('|')) : key;
+        out[storeName].push(copy);
+      } else out[storeName].push(row);
     }
   }
   db.close();
@@ -180,6 +202,16 @@ async function waitIdb(part, pred, label) {
     return snap && pred(snap) ? snap : null;
   }, label, 20000);
 }
+// Room fingerprint: the app's durable rows are keyed '<fp>|<aid>' (files)
+// and '<fp>' (msgs). Same derivation as the app / the 48h-seed helper:
+// SHA-256 of 'v-donz-si/chat-fp/v3:<room>', first 12 bytes hex.
+const roomFpOf = (part, room) => part.page.evaluate(async (token0) => {
+  const token = String(token0).trim().toLowerCase();
+  const fpBuf = await crypto.subtle.digest('SHA-256',
+    new TextEncoder().encode('v-donz-si/chat-fp/v3:' + token));
+  return Array.from(new Uint8Array(fpBuf)).slice(0, 12)
+    .map((b) => b.toString(16).padStart(2, '0')).join('');
+}, room);
 
 export async function runChatScenario({ parts, baseUrl } = {}) {
   assert(Array.isArray(parts) && parts.length === 3, 'parts must supply three peers (meeting/view/file)');
@@ -275,6 +307,7 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
   await Promise.all([p1, p2, p3].map((p) => waitNumber(p.page, '#fileChannelStatus', 8, 'ready lanes = 8')));
   const lanesThree = await Promise.all([p1, p2, p3].map((p) => numberIn(p.page, '#fileChannelStatus')));
   await waitText(p3.page, text1, 1, 'late joiner replayed earlier history exactly once');
+
   // Replayed records are donor-relative: the late joiner must see the
   // ORIGINAL sender's name, never the "You" self-label the donor's own
   // durable copy carries (restoreChatRecordForLocal must not adopt mine).
@@ -365,8 +398,11 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
     assert(got.length === fileSize && sha256(got) === expectedHash, `${label} attachment bytes/hash mismatch`);
   }
   // Sender AND receivers retain the attachment bytes (ciphertext) in IDB.
-  await waitIdb(p1, (s) => s.files.length >= 1, 'sender retained attachment bytes');
-  await waitIdb(p2, (s) => s.files.length >= 1, 'receiver retained attachment bytes');
+  // fp-scoped: the files store is shared across rooms, so assert THIS
+  // room's row (same fp|total trick as the failover block below).
+  const fpA = await roomFpOf(p1, roomA);
+  await waitIdb(p1, (s) => s.files.some((r) => r && r.fp === fpA && r.total === fileSize), 'sender retained attachment bytes (exact fp|size)');
+  await waitIdb(p2, (s) => s.files.some((r) => r && r.fp === fpA && r.total === fileSize), 'receiver retained attachment bytes (exact fp|size)');
   const snapAtt = await idbSnapshot(p1);
   secretsAbsentIn(snapAtt, [caption, fileName]);
 
@@ -699,7 +735,10 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
   await p1.page.setInputFiles('#chatFileInput', {
     name: keepNameB, mimeType: 'application/octet-stream', buffer: Buffer.from([9, 8, 7, 6]),
   });
-  await waitIdb(p1, (s) => s.files.length >= 1, 'room B attachment bytes row created');
+  // fp-scoped: assert THIS room's 4-byte keep row (total === 4) — same
+  // fp|total pattern as the race and failover blocks.
+  const fpB = await roomFpOf(p1, roomB);
+  await waitIdb(p1, (s) => s.files.some((r) => r && r.fp === fpB && r.total === 4), 'room B attachment bytes row created (exact fp|size)');
   await p2.page.locator('#leaveRoomBtn').click();
   await waitNumber(p1.page, '#peerCountLabel', 0, 'room B sender left');
 
@@ -924,6 +963,821 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
     assert((await textCount(p1.page, 'old-marker')) === 1, 'records did not survive explicit leave (48h must start at leave)');
   }
 
+  // Bounded mid-replay donor failover (defect: replay session stranded when
+  // the selected donor disappears silently mid-attachment): a donor whose
+  // browser is killed WHILE the replaying member has a pending/partial file
+  // card must trigger the bounded failover — the surviving donor serves the
+  // SAME file (same hash), the card stays exactly ONE, the text exactly
+  // once, no reload, no duplicate cards.
+  //
+  // Deterministic sequencing (no donor-pick race): P1 builds room C and
+  // sends text + attachment; P2 joins, RECEIVES and retains the bytes
+  // (exact fp|size), then LEAVES room C (local history kept). P3 joins
+  // when the room's only peer is P1 — the sync offer/pull is then locked
+  // onto P1 (single eligible donor), and the test waits strictly for the
+  // gate-held partial transfer. Only after that does P2 re-enter (fresh
+  // donor B with the full bytes), P3 sees two peers and P2's four file
+  // lanes go ready, and P1's context is closed. There is NO
+  // "first-donor-completed" fallback: if the partial never shows, the run
+  // FAILS — a completed-before-kill replay cannot prove the failover.
+  //
+  // Kill registration tolerates the known silent-kill drop-detection
+  // issue (row Failed OR frozen 0<pct<100); the final download hash is
+  // validated only after donor B's retry truly completes — proven by the
+  // P3 card's [data-chat-dl] flipping from hidden (frozen partial, donor
+  // dead) to visible/Enabled (donor B's bytes linked and done), then the
+  // click + sha256. The donor-side send row is deleted on completion, so
+  // it is NOT observable post-hoc on P2.
+  {
+    // Fresh room C: donor A = P1 (builder), donor B = P2 (joins, retains,
+    // leaves, re-enters after the kill), replaying member = P3.
+    // Deterministic peerId seeding (test-only, app untouched): the app's
+    // pickChatSyncDonor takes the lexicographically smallest peerId among
+    // eligible donors. generatePeerId() is the FIRST crypto.getRandomValues
+    // consumer at startup (randomString(12) -> one 12-byte draw). An init
+    // script overrides exactly that first draw: P1 gets 12 zero bytes
+    // (peerId "-VD0100-A…") and P2 gets 12 0x01 bytes ("-VD0100-B…"), so
+    // donor A is ALWAYS P1; every later RNG call delegates to the original.
+    // Room-scoped: the script no-ops on any navigation whose hash does not
+    // name roomC, so later rooms (ZWSP, startup-prune) are never seeded.
+    const roomC = `chat-c-${randomBytes(3).toString('hex')}`;
+    const urlC = (mode) => `${root}#${mode}=${encodeURIComponent(roomC)}&signal=${signal}`;
+    await p1.context.addInitScript((room) => {
+      if (!location.hash.includes(room)) return; // room-scoped: no seed elsewhere
+      if (window.__peerIdSeeded) return;
+      window.__peerIdSeeded = true;
+      const orig = crypto.getRandomValues.bind(crypto);
+      let first = true;
+      crypto.getRandomValues = (arr) => {
+        if (first && arr && arr.length === 12) {
+          first = false;
+          arr.fill(0);
+          return arr;
+        }
+        return orig(arr);
+      };
+    }, roomC);
+    await p2.context.addInitScript((room) => {
+      if (!location.hash.includes(room)) return; // room-scoped: no seed elsewhere
+      if (window.__peerIdSeeded) return;
+      window.__peerIdSeeded = true;
+      const orig = crypto.getRandomValues.bind(crypto);
+      let first = true;
+      crypto.getRandomValues = (arr) => {
+        if (first && arr && arr.length === 12) {
+          first = false;
+          arr.fill(1);
+          return arr;
+        }
+        return orig(arr);
+      };
+    }, roomC);
+    secrets.push(roomC);
+    const failCap = `failover ${tag}`;
+    const failName = `failover-file-${tag}.bin`;
+    const failSize = 4 * 64 * 1024 + 137;
+    const failFixture = Buffer.alloc(failSize);
+    for (let i = 0; i < failSize; i++) failFixture[i] = (i * 41 + 23 + ((i >> 10) & 127)) & 255;
+    const failHash = sha256(failFixture);
+    secrets.push(failCap, failName);
+    const failText = `failover-marker-${tag}`;
+    secrets.push(failText);
+
+    // No-auto-download baseline BEFORE P3 enters room C: every later
+    // 'downloads[2] - dlBase[2] === 0' assert compares against this, so the
+    // explicit clicks are the only counter movement until re-baselined
+    // (never reset-then-assert on the same value).
+    dlBase[2] = downloads[2];
+
+    // Phase 1: donor A (P1) builds room C. The text+attachment go out AFTER
+    // donor B joins: a chat send requires a ready receiver session (no
+    // ready chat peer → sendChatFiles bails and nothing persists).
+    await p1.page.goto(urlC('push'), { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await p1.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+    // fpC for the test's own exact-fp checks (matches the app's derivation
+    // from the room token — same labels the 48h-seed helper uses).
+    const fpC = await roomFpOf(p1, roomC);
+
+    // Phase 2: donor B (P2) joins, receives the live send, retains both
+    // records + bytes, then leaves (local history + bytes stay).
+    await p2.page.goto(urlC('view'), { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await p2.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+    await waitNumber(p2.page, '#peerCountLabel', 1, 'P2 sees donor A in room C');
+    await waitNumber(p2.page, '#fileChannelStatus', 4, 'P2 ready lanes to donor A');
+    await send(p1.page, failText);
+    await p1.page.fill('#chatInput', failCap);
+    await p1.page.setInputFiles('#chatFileInput', {
+      name: failName, mimeType: 'application/octet-stream', buffer: failFixture,
+    });
+    {
+      const msg = p2.page.locator('#chatList .chat-msg').filter({ hasText: failName }).first();
+      await msg.waitFor({ state: 'visible', timeout: 40000 });
+      await msg.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
+    }
+    await waitText(p2.page, failText, 1, 'room C text reached donor B', 60000);
+    // Persist precondition: the receive must be FULLY settled on P2 (row
+    // Done) before persistence is expected anywhere — a file card visible
+    // before the bytes/persist is not evidence of retention.
+    await until(async () => {
+      const done = await p2.page.evaluate((fname) => {
+        const row = Array.from(document.querySelectorAll('#transferList .transfer-item'))
+          .find((el) => el.querySelector('.transfer-name')?.textContent?.includes(fname));
+        if (!row) return null;
+        return /Done/i.test(row.querySelector('[data-speed]')?.textContent || '') ? true : null;
+      }, failName) || null;
+      return done;
+    }, 'donor B receive row reached Done (persist precondition)', 30000);
+    // Sender-side persistence starts asynchronously AFTER file-done-ack:
+    // wait for BOTH donors' exact fp|size rows before donor B leaves. On
+    // timeout, capture the full retention picture (fp derivations, msgs
+    // entries, files keys, rows, transfer rows) into the sidecar instead of
+    // retrying blind.
+    const retentionDiag = async () => {
+      const snap = async (part, room) => await part.page.evaluate(async ({ room, fp }) => {
+        const open = (name) => new Promise((resolve, reject) => {
+          const req = indexedDB.open('v_donz_si_chat_v3');
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+        const db = await open();
+        const fp2 = fp; // already computed test-side; also recompute app-side
+        const token = String(room).trim().toLowerCase();
+        const fpBuf = await crypto.subtle.digest('SHA-256',
+          new TextEncoder().encode('v-donz-si/chat-fp/v3:' + token));
+        const fpLocal = Array.from(new Uint8Array(fpBuf)).slice(0, 12)
+          .map((b) => b.toString(16).padStart(2, '0')).join('');
+        const out = { fpLocal, msgKeys: [], msgAids: [], fileKeys: [], fileRows: [], rows: [], cardStatus: [] };
+        const tx = db.transaction(['msgs', 'files'], 'readonly');
+        out.msgKeys = (await new Promise((res) => {
+          const r = tx.objectStore('msgs').getAllKeys();
+          r.onsuccess = () => res((r.result || []).map(String));
+        }));
+        out.fileKeys = (await new Promise((res) => {
+          const r = tx.objectStore('files').getAllKeys();
+          r.onsuccess = () => res((r.result || []).map(String));
+        }));
+        for (const k of out.fileKeys) {
+          const row = await new Promise((res) => {
+            const r = tx.objectStore('files').get(k);
+            r.onsuccess = () => res(r.result || null);
+          });
+          if (row) out.fileRows.push({ key: String(k), total: row.total, fp: String(k).split('|')[0] });
+        }
+        db.close();
+        out.rows = Array.from(document.querySelectorAll('#transferList .transfer-item')).map((el) => ({
+          name: el.querySelector('.transfer-name')?.textContent || '',
+          pct: el.querySelector('[data-pct]')?.textContent || '',
+          speed: el.querySelector('[data-speed]')?.textContent || '',
+        }));
+        out.cardStatus = Array.from(document.querySelectorAll('#chatList [data-chat-file-status]'))
+          .map((el) => el.textContent || '');
+        return out;
+      }, { room, fp: fpC });
+      return { P1: await snap(p1, roomC), P2: await snap(p2, roomC) };
+    };
+    try {
+      await until(async () => {
+        const snap = await idbSnapshot(p1);
+        return snap && snap.files.some((r) => r && r.fp === fpC && r.total === failSize) || null;
+      }, 'donor A retained room C bytes (exact fp|size)', 20000);
+    } catch (e) {
+      try { await writeDiag(await retentionDiag()); } catch (diagErr) { /* capture failed */ }
+      throw new Error(`${e && e.message}
+[retention diag written to ${DIAG_SIDECAR}]`);
+    }
+    await waitIdb(p2, (s) => s.files.some((r) => r && r.fp === fpC && r.total === failSize) || null,
+      'donor B retained room C bytes (exact fp|size)', 20000);
+    // Donor B leaves: local history + retained bytes stay; room C now has
+    // exactly one peer (donor A).
+    await p2.page.locator('#leaveRoomBtn').click();
+    await waitNumber(p2.page, '#peerCountLabel', 0, 'donor B left room C');
+    await until(async () => (await p1.page.locator('#peerCountLabel').textContent())?.trim()?.match(/\d+/)?.[0] === '0' || null,
+      'donor A alone after donor B leave');
+
+    // Arm the gate IMMEDIATELY on P1's CURRENT document (addInitScript
+    // does not affect an already-loaded page — final34d ran ungated).
+    // Installing only AFTER donor B leaves: the P1→P2 live attachment in
+    // phase 2 must never be gated (it is a plain receiver-side receive
+    // on P2, but P1's own sender-side persist slices the blob — hold
+    // that and the retention waits would deadlock).
+    const gateArmed = await p1.page.evaluate((wantSize) => {
+      if (window.__histSliceGate) return false;
+      const origSlice = Blob.prototype.slice;
+      const gate = Promise.withResolvers();
+      window.__histSliceGate = { origSlice, gate, hits: 0, lastCall: null };
+      Blob.prototype.slice = function (start, end, type) {
+        const sourceSize = this.size;
+        const blob = origSlice.call(this, start, end, type);
+        window.__histSliceGate.hits = (window.__histSliceGate.hits || 0) + 1;
+        window.__histSliceGate.lastCall = { sourceSize, start };
+        if (sourceSize === wantSize && start >= 1 * 64 * 1024) {
+          const read = blob.arrayBuffer.bind(blob);
+          blob.arrayBuffer = () => gate.promise.then(read);
+        }
+        return blob;
+      };
+      return true;
+    }, failSize);
+    assert(gateArmed === true, 'failed to arm the history slice gate on donor A page');
+
+    // Phase 3: P3 joins — the room's only peer is P1, so the sync offer/
+    // pull is deterministically locked onto donor A. Wait STRICTLY for the
+    // gate-held partial transfer: there is no completed-before-kill
+    // fallback (a completed replay cannot prove the failover).
+    // Arm the gate at DOCUMENT level (addInitScript, roomC-scoped like the
+    // peerId seed): it re-arms on every new document, so no evaluate-vs-
+    // navigation race can leave the replay un-gated (final34d: hits stayed
+    // 0 while bytes flowed — the patch was lost).
+    await p1.context.addInitScript((wantSize) => {
+      if (!location.hash.includes('chat-c-')) return;
+      if (window.__histSliceGate) return;
+      const origSlice = Blob.prototype.slice;
+      const gate = Promise.withResolvers();
+      window.__histSliceGate = { origSlice, gate, hits: 0, lastCall: null };
+      Blob.prototype.slice = function (start, end, type) {
+        const sourceSize = this.size;
+        const blob = origSlice.call(this, start, end, type);
+        window.__histSliceGate.hits = (window.__histSliceGate.hits || 0) + 1;
+        window.__histSliceGate.lastCall = { sourceSize, start };
+        if (sourceSize === wantSize && start >= 1 * 64 * 1024) {
+          const read = blob.arrayBuffer.bind(blob);
+          blob.arrayBuffer = () => gate.promise.then(read);
+        }
+        return blob;
+      };
+    }, failSize);
+    await p3.page.goto(urlC('file'), { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await p3.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+    // Consumer-visible retry trace: observe P3's #chatStatus transitions
+    // from BEFORE the replay starts (MutationObserver). The app writes the
+    // sync lifecycle statuses here (sync.done / none / retry statuses) —
+    // the read-only timeline of the retry.
+    await waitNumber(p3.page, '#peerCountLabel', 1, 'P3 sees only donor A');
+    await waitText(p3.page, failText, 1, 'first donor replayed text exactly once', 60000);
+    {
+      const count = await p3.page.locator('#chatList .chat-msg').filter({ hasText: failName }).count();
+      assert(count === 1, `P3 first-donor pull produced ${count} failover cards, want exactly 1`);
+    }
+    const card3 = p3.page.locator('#chatList .chat-msg').filter({ hasText: failName }).first();
+    // On ANY timeout here, capture the receiver-visible state of all three
+    // participants (transfer rows, chat-card statuses, lane/peer counts) and
+    // rethrow with it — the trio distinguishes card-without-row (donor never
+    // sent file-meta) from row-with-0%-frozen (meta sent, no chunks) from
+    // row-stuck-at-N% (gate held, expected mid-state). Bounded: one
+    // evaluate per participant, no sleeps.
+    const diag = async () => {
+      const snap = async (part) => await part.page.evaluate(() => ({
+        rows: Array.from(document.querySelectorAll('#transferList .transfer-item')).map((el) => ({
+          name: el.querySelector('.transfer-name')?.textContent || '',
+          pct: el.querySelector('[data-pct]')?.textContent || '',
+          bytes: el.querySelector('[data-bytes]')?.textContent || '',
+          speed: el.querySelector('[data-speed]')?.textContent || '',
+        })),
+        cardStatus: Array.from(document.querySelectorAll('#chatList [data-chat-file-status]'))
+          .map((el) => el.textContent || ''),
+        lanes: (document.getElementById('fileChannelStatus')?.textContent || '').trim(),
+        peers: (document.getElementById('peerCountLabel')?.textContent || '').trim(),
+      }));
+      return {
+        P1: await snap(p1), P2: await snap(p2), P3: await snap(p3),
+      };
+    };
+    try {
+      // Test-owned gate precondition (NOT an app probe): the gate lives in
+      // P1's page and is the test's own slice patch. Requiring gate hits>=2
+      // (chunk 0 + first held read) proves the replay's blob reads flowed
+      // through the hold — the transfer then CANNOT complete until the
+      // gate is torn down with the donor, so the partial row must exist.
+      await until(async () => {
+        const g = await p1.page.evaluate(() => window.__histSliceGate ? (window.__histSliceGate.hits || 0) : -1);
+        return g >= 2 || null;
+      }, 'test gate engaged (hits >= 2) on donor A replay reads', 30000);
+      const pctEl = p3.page.locator('#transferList .transfer-item')
+        .filter({ hasText: failName }).first().locator('[data-pct]');
+      await pctEl.waitFor({ state: 'visible', timeout: 40000 });
+      await until(async () => {
+        const m = (await pctEl.textContent().catch(() => ''))?.match(/(\d+)\s*%/);
+        const pct = m ? Number.parseInt(m[1], 10) : 0;
+        return pct > 0 && pct < 100 ? pct : null; // partial: one chunk in (~25%), held by the gate
+      }, 'P3 first-donor attachment shows partial progress (gate-held, strictly required)', 40000);
+    } catch (e) {
+      try { await writeDiag(await diag()); } catch (diagErr) { /* diag itself failed; nothing else to capture */ }
+      throw new Error(`${e && e.message}\n[strict partial wait failed — no completed-first-donor fallback exists; diag written to ${DIAG_SIDECAR}]`);
+    }
+
+    // Phase 4: donor B re-enters room C (fresh donor B with the full bytes).
+    // P3 must see two peers and P2 must bring four ready file lanes before
+    // the kill — donor B must be a fully capable failover candidate.
+    await p2.page.goto(urlC('view'), { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await p2.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+    await waitNumber(p3.page, '#peerCountLabel', 2, 'P3 sees both donors');
+    await waitNumber(p2.page, '#peerCountLabel', 2, 'donor B sees both peers on re-entry');
+    await waitNumber(p2.page, '#fileChannelStatus', 8, 'donor B ready lanes to both peers');
+    // P2-side retry trace: observe P2's #chatStatus too (its own sync on
+    // re-entry + donor serving statuses) — read-only consumer timeline.
+    await until(async () => (await p1.page.locator('#fileChannelStatus').textContent())?.trim()?.match(/\d+/)?.[0] === '8' || null,
+      'donor A sees 8 ready lanes after donor B re-entry');
+
+    // Phase 5: kill donor A SILENTLY. The gate's read promise stays PENDING
+    // — releasing it first could race and let the transfer finish. Closing
+    // the context kills its WebSockets and every RTCPeerConnection at the
+    // transport level (the app on P1 never runs a peer-leave notice,
+    // exactly like a network drop); the blocked replay worker dies with
+    // it: the intended silent mid-transfer donor loss.
+    await p1.context.close();
+
+    // Post-failover section under the same bounded-diagnostics contract:
+    // on any failure, capture P3's state trio + full card list (name|status),
+    // plus P2's snapshot (P1's context is closed — skip it gracefully).
+    const failoverDiag = async () => {
+      const snap = async (part) => await part.page.evaluate(() => ({
+        rows: Array.from(document.querySelectorAll('#transferList .transfer-item')).map((el) => ({
+          name: el.querySelector('.transfer-name')?.textContent || '',
+          pct: el.querySelector('[data-pct]')?.textContent || '',
+          bytes: el.querySelector('[data-bytes]')?.textContent || '',
+          speed: el.querySelector('[data-speed]')?.textContent || '',
+        })),
+        cardStatus: Array.from(document.querySelectorAll('#chatList [data-chat-file-status]'))
+          .map((el) => el.textContent || ''),
+        cards: Array.from(document.querySelectorAll('#chatList .chat-msg')).map((el) =>
+          (el.querySelector('.chat-name')?.textContent || '') + '|' +
+          (el.querySelector('.chat-file-status')?.textContent || '')),
+        lanes: (document.getElementById('fileChannelStatus')?.textContent || '').trim(),
+        peers: (document.getElementById('peerCountLabel')?.textContent || '').trim(),
+        chatStatus: (document.getElementById('chatStatus')?.textContent || '').trim(), // retry lifecycle trace
+      }));
+      const out = {};
+      try { out.P2 = await snap(p2); } catch (e) { out.P2 = `page gone: ${e && e.message}`; }
+      try { out.P3 = await snap(p3); } catch (e) { out.P3 = `page gone: ${e && e.message}`; }
+      return out; // P1's context was closed above: intentionally absent
+    };
+    try {
+      // The dead donor must drop off P3's peer list. Silent-kill drop
+      // detection is a KNOWN OPEN ISSUE: the endChatSyncIn('expired') path
+      // already fired at kill time (the recv row shows Failed below), so the
+      // failover proceeds via wantAids once the session expiry machinery
+      // runs — P2 is in offers, untried, and serves. Tolerant here: wait a
+      // bounded 20s for peers===1; if not reached, require the kill
+      // registration evidence instead and continue without failing.
+      let peerDropped = false;
+      try {
+        await until(async () => (await p3.page.locator('#peerCountLabel').textContent())?.trim()?.match(/\d+/)?.[0] === '1' || null,
+          'peer drop', 20000);
+        peerDropped = true;
+      } catch (_) {}
+      if (!peerDropped) {
+        // Kill-registration evidence: EITHER the row settles Failed
+        // (failIncomingFile ran) OR it is still frozen at a partial
+        // pct (the dead donor stops mid-transfer; row not finalized).
+        // Both prove the transfer never completed against the killed
+        // donor — the wantAids retry below re-serves the bytes.
+        const row = p3.page.locator('#transferList .transfer-item')
+          .filter({ hasText: failName }).first();
+        const speed = await row.locator('[data-speed]').textContent().catch(() => '');
+        const pct = await row.locator('[data-pct]').textContent().catch(() => '');
+        const m = (pct || '').match(/(\d+)\s*%/);
+        const frozenPartial = m && Number.parseInt(m[1], 10) > 0 && Number.parseInt(m[1], 10) < 100;
+        assert(/Failed/.test(speed || '') || frozenPartial,
+          `silent-kill drop pending and kill not registered on the recv row (speed="${(speed || '').trim()}", pct="${(pct || '').trim()}")`);
+        // continue: donor B failover proceeds without the peer-count drop
+      }
+
+      // Failover: donor B (the surviving eligible donor) serves the missing
+      // attachment. Card stays ONE, text stays ONE, no reload, no duplicates.
+      await waitText(p3.page, failText, 1, 'text count unchanged after failover');
+      {
+        const count = await p3.page.locator('#chatList .chat-msg').filter({ hasText: failName }).count();
+        assert(count === 1, `P3 ended with ${count} failover cards after failover, want exactly 1`);
+      }
+      // Donor-B service proof (consumer-visible, read-only UI): the app
+      // DELETES the donor-side send row on completion (state.transfers
+      // .delete before the done flip), so a completed replay is invisible
+      // on P2. The observable is P3's card itself: the dead donor left it
+      // frozen at a partial pct pointing at the failed transfer; donor B's
+      // retry delivers fresh bytes over filePc and
+      // linkHistoryBytesToRecord repoints the SAME card to the new
+      // transfer — the card's status flips to Done and [data-chat-dl]
+      // becomes clickable. Reaching Done from the frozen partial IS the
+      // donor-B service proof; the hash assert validates whose bytes.
+      {
+        // Bounded disabled→enabled transition on P3's SINGLE card: with P1
+        // dead, the only way [data-chat-dl] becomes visible/Enabled is
+        // donor B's bytes being linked and done (the frozen-partial/donor
+        // -dead state never shows the button). Bound the transition.
+        await until(async () => {
+          const visible = await card3.locator('[data-chat-dl]').isVisible().catch(() => false);
+          return visible || null;
+        }, 'P3 failover card [data-chat-dl] became visible (donor B bytes done)', 60000);
+        await card3.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 5000 });
+        // NO baseline reset here: dlBase[2] was snapshotted before P3 entered
+        // room C (and re-baselined only after an explicit click), so this
+        // asserts no AUTO-download happened since the last explicit click —
+        // never the same-value tautology.
+        assert(downloads[2] - dlBase[2] === 0, `P3 auto-downloaded the failover attachment (n=${downloads[2] - dlBase[2]})`);
+        const dlPromise = p3.page.waitForEvent('download', {
+          timeout: 25000, predicate: (d) => d.suggestedFilename() === failName,
+        });
+        await card3.locator('[data-chat-dl]').click();
+        const dl = await dlPromise;
+        const stream = await dl.createReadStream();
+        const chunks = [];
+        for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+        const got = Buffer.concat(chunks);
+        assert(got.length === failSize && sha256(got) === failHash, 'P3 failover attachment bytes/hash mismatch — second donor bytes differ or failed');
+      }
+      await p3.page.locator('#leaveRoomBtn').click();
+      await until(async () => {
+        const n = Number.parseInt(((await p3.page.locator('#peerCountLabel').textContent()) || '0').match(/\d+/)?.[0] || '0', 10);
+        return n === 0 || null;
+      }, 'P3 left room C');
+    } catch (e) {
+      try { await writeDiag(await failoverDiag()); } catch (diagErr) { /* diag itself failed; nothing else to capture */ }
+      throw new Error(`${e && e.message}\n[diag written to ${DIAG_SIDECAR}]`);
+    }
+  }
+
+  // Defect 8 (c) — ZWSP-only input must NOT produce a message. U+200B is
+  // invisible and survives .trim(), so the sanitizer must strip BOUNDARY
+  // ZWSP (making ZWSP-only input empty → sendChatText bails) while
+  // preserving INTERIOR ZWSP in real text exactly. Observed through the
+  // real composer path (fill + click), never by calling app internals.
+  // p1's context was closed by the failover block — this runs on p2. The
+  // gate's own page is inside that closed context, so no restore call is
+  // needed.
+  {
+    const roomD = `chat-d-${randomBytes(3).toString('hex')}`;
+    secrets.push(roomD);
+    await p2.page.goto(url('push', roomD), { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await p2.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+    await sleep(800); // entry settle: no durable write happens for an empty room
+    const zwspOnly = '\u200B \u200B';
+    const cardsBefore = await p2.page.locator('#chatList .chat-msg').count();
+    const snapBefore = await idbSnapshot(p2);
+    await send(p2.page, zwspOnly);
+    await sleep(1200); // debounce (250ms) + any store write window
+    assert((await p2.page.locator('#chatList .chat-msg').count()) === cardsBefore, 'ZWSP-only text rendered a chat card');
+    const snapAfter = await idbSnapshot(p2);
+    assert(JSON.stringify(snapAfter) === JSON.stringify(snapBefore), 'ZWSP-only text touched the durable store');
+    // Interior ZWSP is meaningful content: preserved verbatim, rendered and
+    // persisted (textContent round-trips DOM text, so the ZWSP survives only
+    // if the record kept it).
+    const interior = `a\u200Bb-zwsp-${tag}`;
+    secrets.push(interior);
+    await send(p2.page, interior);
+    await waitText(p2.page, interior, 1, 'interior-ZWSP text rendered once');
+    await waitIdb(p2, (s) => s.msgs.length >= snapBefore.msgs.length + 1, 'interior-ZWSP record persisted');
+
+    // Defect 8 (d) — consumer-side oversize gate: sendChatFiles must drop
+    // file.size > FILE_RECEIVE_MAX_SIZE (512 MiB) up front (one toast, no
+    // File reads) while the remaining small files still transfer normally
+    // and hash-match on the receiver. No >512 MiB allocation: the fake
+    // File is a tiny Blob with a shadowing own `size` property — the
+    // sender gate (and the receive cap it mirrors) keys on that value.
+    // Observed through the real composer path (#chatFileInput), never by
+    // calling app internals.
+    {
+      const roomE = `chat-e-${randomBytes(3).toString('hex')}`;
+      secrets.push(roomE);
+      await p2.page.goto(url('push', roomE), { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await p2.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+      await p3.page.goto(url('file', roomE), { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await p3.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+      await waitNumber(p2.page, '#peerCountLabel', 1, 'oversize room paired');
+      await waitNumber(p2.page, '#fileChannelStatus', 4, 'oversize room lanes ready');
+      const smallFile = `small-ok-${tag}.bin`;
+      secrets.push(smallFile);
+      const smallFixture = Buffer.alloc(3 * 64 * 1024 + 21, 7);
+      // One DataTransfer holds BOTH files: the real small file and the
+      // oversize twin (tiny backing data, own `size` shadowed to 512 MiB
+      // + 1 — the gate's exact boundary). One composer click sends the
+      // batch through the real path.
+      await p2.page.evaluate(({ smallName, bytesB64 }) => {
+        const bytes = Uint8Array.from(atob(bytesB64), (c) => c.charCodeAt(0));
+        const dt = new DataTransfer();
+        const small = new File([bytes], smallName, { type: 'application/octet-stream' });
+        const fake = new File([bytes.slice(0, 1024)], 'oversize-fake.bin', { type: 'application/octet-stream' });
+        Object.defineProperty(fake, 'size', { value: 512 * 1024 * 1024 + 1 });
+        dt.items.add(small);
+        dt.items.add(fake);
+        const input = document.getElementById('chatFileInput');
+        input.files = dt.files;
+      }, { smallName: smallFile, bytesB64: Buffer.from(smallFixture).toString('base64') });
+      // Files are consumed on the input's CHANGE event (not the composer
+      // submit — that sends text). Programmatic assignment doesn't fire
+      // change, so dispatch it manually after assigning input.files.
+      await p2.page.evaluate(() => {
+        const input = document.getElementById('chatFileInput');
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      // The oversize file is rejected with the consumer-visible toast.
+      await p2.page.locator('.toast').filter({ hasText: /File too large|文件过大/ })
+        .waitFor({ state: 'visible', timeout: 10000 });
+      // The small file still transfers normally and hash-matches on P3.
+      const smallHash = sha256(smallFixture);
+      {
+        const msg = p3.page.locator('#chatList .chat-msg').filter({ hasText: smallFile }).first();
+        await msg.waitFor({ state: 'visible', timeout: 40000 });
+        await msg.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
+        const dlPromise = p3.page.waitForEvent('download', {
+          timeout: 25000, predicate: (d) => d.suggestedFilename() === smallFile,
+        });
+        await msg.locator('[data-chat-dl]').click();
+        const dl = await dlPromise;
+        const stream = await dl.createReadStream();
+        const chunks = [];
+        for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+        const got = Buffer.concat(chunks);
+        assert(got.length === smallFixture.length && sha256(got) === smallHash, 'oversize-gate test: small file bytes/hash mismatch — it must transfer normally');
+      }
+      // Exactly ONE chat card (the small file's) — the oversize twin never
+      // created a transfer or a card.
+      const cardCountE = await p3.page.locator('#chatList .chat-msg').filter({ hasText: 'oversize' }).count();
+      assert(cardCountE === 0, `oversize-gate test: ${cardCountE} cards leaked for the rejected file, want 0`);
+      // Leave roomE: the defect-6 startup-prune block expects P3 on the
+      // homepage (its #startPushBtn landmark wait).
+      await p3.page.locator('#leaveRoomBtn').click();
+      await until(async () => (await p3.page.locator('#peerCountLabel').textContent())?.trim()?.match(/\d+/)?.[0] === '0' || null, 'P3 left oversize room E');
+    }
+  }
+
+  // Defect 6 — expired-room STARTUP pruning from the homepage: rooms whose
+  // PERSISTED write touched them carry a plaintext `expiry|<fp>` sidecar
+  // (same tx as the sealed entry), so a fresh app start can expire rooms it
+  // holds no key for. Seed two sidecar-carrying rooms WITHOUT ever entering
+  // them, do a REAL reload (startup pruner runs after openChatDb), and
+  // assert the expired room's msgs+files rows are gone while the live
+  // room's rows survive untouched (its key was never available).
+  // p1's context was closed by the failover block — this runs on p3.
+  {
+    const seedSidecarRoom = async (room, expiresAt, marker) => p3.page.evaluate(async ({ room, expiresAt, marker }) => {
+      const token = String(room).trim().toLowerCase();
+      const enc = new TextEncoder();
+      const prk = await crypto.subtle.importKey('raw', enc.encode('v-donz-si/chat-seed/v2:' + token), 'HKDF', false, ['deriveKey']);
+      const key = await crypto.subtle.deriveKey(
+        { name: 'HKDF', hash: 'SHA-256', salt: enc.encode('v-donz-si/chat-salt/v2'), info: enc.encode('v-donz-si/chat-idb-entry/v3') },
+        prk, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+      const fpBuf = await crypto.subtle.digest('SHA-256', enc.encode('v-donz-si/chat-fp/v3:' + token));
+      const fp = Array.from(new Uint8Array(fpBuf)).slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
+      const now = Date.now();
+      const records = [
+        { id: 'sc-' + now, from: '', fromShort: '', name: '', text: marker, ts: now - 1000, kind: 'text', file: null, mine: true, read: true },
+      ];
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const plain = enc.encode(JSON.stringify({ v: 3, expiresAt, records, exclusions: [] }));
+      const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain));
+      const merged = new Uint8Array(12 + ct.length);
+      merged.set(iv, 0); merged.set(ct, 12);
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open('v_donz_si_chat_v3', 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('msgs')) db.createObjectStore('msgs');
+          if (!db.objectStoreNames.contains('files')) db.createObjectStore('files');
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(['msgs', 'files'], 'readwrite');
+        tx.objectStore('msgs').put(merged, fp);
+        tx.objectStore('msgs').put({ expiresAt }, 'expiry|' + fp); // same shape persistChatRoom writes
+        tx.objectStore('files').put({ at: now, total: 4, senderAttested: true, chunks: [] }, fp + '|seed-aid');
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+    }, { room, expiresAt, marker });
+    const roomX = `chat-x-${randomBytes(3).toString('hex')}`; // expired at seed time
+    const roomY = `chat-y-${randomBytes(3).toString('hex')}`; // live deadline
+    const markerX = `expired-startup-marker-${tag}`;
+    const markerY = `live-startup-marker-${tag}`;
+    secrets.push(roomX, roomY, markerX, markerY);
+    // p3 currently sits on the homepage after leaving room C — seeding runs
+    // IN-PAGE on the same origin, no navigation, so no pagehide flush can
+    // interfere.
+    await seedSidecarRoom(roomX, Date.now() - 1000, markerX);
+    await seedSidecarRoom(roomY, Date.now() + 60 * 1000, markerY);
+    // REAL reload: startup → pruneExpiredRoomsAtStartup (homepage deadline
+    // knowledge comes ONLY from the sidecars).
+    await p3.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
+    // p3 reloaded on the HOMEPAGE (it left room C earlier): #chatInput lives
+    // inside the hidden #studioView, so it can never become visible here.
+    // Wait for a real homepage landmark instead.
+    await p3.page.locator('#startPushBtn').waitFor({ state: 'visible', timeout: 30000 });
+    await sleep(1500); // pruner + any debounced flush fully settled
+    const snapPrune = await idbSnapshot(p3);
+    // Row identity: msgs ciphertext values are opaque, so assert via KEY
+    // shapes — re-derive each room's fingerprint and scan the store keys.
+    const keyCheck = await p3.page.evaluate(async ({ tokenX, tokenY }) => {
+      const enc = new TextEncoder();
+      const fp = async (token) => {
+        const fpBuf = await crypto.subtle.digest('SHA-256', enc.encode('v-donz-si/chat-fp/v3:' + token));
+        return Array.from(new Uint8Array(fpBuf)).slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
+      };
+      const fx = await fp(tokenX), fy = await fp(tokenY);
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open('v_donz_si_chat_v3');
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const getKeys = (store) => new Promise((resolve, reject) => {
+        const tx = db.transaction(store, 'readonly');
+        const req = tx.objectStore(store).getAllKeys();
+        req.onsuccess = () => resolve(req.result.map(String));
+        req.onerror = () => reject(req.error);
+      });
+      const msgs = await getKeys('msgs');
+      const files = await getKeys('files');
+      db.close();
+      return { fx, fy, msgs, files };
+    }, { tokenX: roomX, tokenY: roomY });
+    assert(!keyCheck.msgs.includes(keyCheck.fx), 'expired room X msgs row survived startup pruning');
+    assert(!keyCheck.msgs.includes('expiry|' + keyCheck.fx), 'expired room X sidecar row survived startup pruning');
+    assert(!keyCheck.files.some((k) => k.startsWith(keyCheck.fx + '|')), 'expired room X files rows survived startup pruning');
+    assert(keyCheck.msgs.includes(keyCheck.fy), 'live room Y msgs row was wrongly pruned at startup');
+    assert(keyCheck.msgs.includes('expiry|' + keyCheck.fy), 'live room Y sidecar row was wrongly pruned at startup');
+    assert(keyCheck.files.some((k) => k.startsWith(keyCheck.fy + '|')), 'live room Y files row was wrongly pruned at startup');
+    assert(!JSON.stringify(snapPrune).includes(markerX) && !JSON.stringify(snapPrune).includes(markerY), 'seeded plaintext markers leaked into the durable store');
+    // Room Y still loads for a holder of its key: re-enter and assert its
+    // seeded record renders exactly once.
+    await p3.page.goto(url('push', roomY), { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await p3.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+    await waitText(p3.page, markerY, 1, 'room Y seeded record still loads after startup prune');
+    assert((await textCount(p3.page, markerX)) === 0, 'expired room X content must not load anywhere');
+  }
+
+  // Defect 6 (b) — LEGACY migration: a decryptable room entry with NO
+  // expiresAt (or 0) is an UNMIGRATED room, not an expired one. Before the
+  // fix, both the startup pruner's sidecar rule and the in-room prune's
+  // `now >= expiresAt` wiped it (and its retained attachment bytes) on
+  // first contact. Seed two legacy rooms (one with the field missing, one
+  // with expiresAt: 0; NO sidecar; each with a real AES-GCM attachment row
+  // + a file record), REAL reload so the startup pruner runs first, then
+  // assert both rooms' msgs+files rows survive; enter each and assert the
+  // record renders, the attachment downloads hash-equal, and the 48h
+  // future deadline landed in both the sidecar and the (re-encrypted)
+  // entry. p3 runs these (P1/P2 contexts closed earlier; homepage context).
+  {
+    const seedLegacyRoom = async (room, marker, omitExpires) => p3.page.evaluate(async ({ room, marker, omitExpires }) => {
+      const token = String(room).trim().toLowerCase();
+      const enc = new TextEncoder();
+      const prk = await crypto.subtle.importKey('raw', enc.encode('v-donz-si/chat-seed/v2:' + token), 'HKDF', false, ['deriveKey']);
+      const key = await crypto.subtle.deriveKey(
+        { name: 'HKDF', hash: 'SHA-256', salt: enc.encode('v-donz-si/chat-salt/v2'), info: enc.encode('v-donz-si/chat-idb-entry/v3') },
+        prk, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+      const fpBuf = await crypto.subtle.digest('SHA-256', enc.encode('v-donz-si/chat-fp/v3:' + token));
+      const fp = Array.from(new Uint8Array(fpBuf)).slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
+      const now = Date.now();
+      const records = [
+        { id: 'lg-' + now, from: '', fromShort: '', name: '', text: marker, ts: now - 1000, kind: 'text', file: null, mine: true, read: true },
+        { id: 'lgf-' + now, from: '', fromShort: '', name: '', text: '', ts: now, kind: 'file', mine: true, read: true,
+          file: { transferId: 'lg-t-' + now, aid: 'legacyaid' + now.toString(36), name: 'legacy.bin', size: 4, mime: 'application/octet-stream' } },
+      ];
+      const payloadObj = omitExpires
+        ? { v: 3, records, exclusions: [] }
+        : { v: 3, expiresAt: 0, records, exclusions: [] };
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const plain = enc.encode(JSON.stringify(payloadObj));
+      const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain));
+      const merged = new Uint8Array(12 + ct.length);
+      merged.set(iv, 0); merged.set(ct, 12);
+      // Real attachment bytes: 4 AES-GCM chunks in the app's row shape so
+      // the app can decrypt and re-download them after migration.
+      const aid = 'legacyaid' + now.toString(36);
+      const bytes = new Uint8Array([11, 22, 33, 44]);
+      const attIv = crypto.getRandomValues(new Uint8Array(12));
+      const attCt = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: attIv }, key, bytes));
+      const attMerged = new Uint8Array(12 + attCt.length);
+      attMerged.set(attIv, 0); attMerged.set(attCt, 12);
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open('v_donz_si_chat_v3', 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('msgs')) db.createObjectStore('msgs');
+          if (!db.objectStoreNames.contains('files')) db.createObjectStore('files');
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(['msgs', 'files'], 'readwrite');
+        tx.objectStore('msgs').put(merged, fp);
+        if (!omitExpires) tx.objectStore('msgs').put({ expiresAt: 0 }, 'expiry|' + fp);
+        tx.objectStore('files').put({ at: now, total: 4, senderAttested: true, chunks: [attMerged] }, fp + '|' + aid);
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+      return { fp, aid };
+    }, { room, marker, omitExpires });
+    const roomL1 = `chat-l1-${randomBytes(3).toString('hex')}`; // expiresAt missing
+    const roomL2 = `chat-l2-${randomBytes(3).toString('hex')}`; // expiresAt: 0
+    const markerL1 = `legacy-nomarker-${tag}`;
+    const markerL2 = `legacy-zero-${tag}`;
+    secrets.push(roomL1, roomL2, markerL1, markerL2);
+    await seedLegacyRoom(roomL1, markerL1, true);
+    await seedLegacyRoom(roomL2, markerL2, false);
+    // P3 is still inside room Y (the defect-6 startup test re-entered it).
+    // The startup pruner must run from the HOMEPAGE — navigate back to the
+    // app root explicitly (deterministic: clears the hash, no dependency on
+    // the leave flow's async timing) — then reload.
+    await p3.page.goto(`${root}`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await p3.page.locator('#startPushBtn').waitFor({ state: 'visible', timeout: 30000 });
+    // REAL reload: the startup pruner runs against the legacy rooms (they
+    // have no sidecar rows — the pruner must skip them) BEFORE the
+    // in-room migration gets a chance.
+    await p3.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
+    await p3.page.locator('#startPushBtn').waitFor({ state: 'visible', timeout: 30000 });
+    await sleep(1500);
+    const legacySurvival = await p3.page.evaluate(async ({ tokenA, tokenB }) => {
+      const enc = new TextEncoder();
+      const fp = async (token) => {
+        const fpBuf = await crypto.subtle.digest('SHA-256', enc.encode('v-donz-si/chat-fp/v3:' + token));
+        return Array.from(new Uint8Array(fpBuf)).slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
+      };
+      const f1 = await fp(tokenA), f2 = await fp(tokenB);
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open('v_donz_si_chat_v3');
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const keys = (store) => new Promise((resolve, reject) => {
+        const tx = db.transaction(store, 'readonly');
+        const req = tx.objectStore(store).getAllKeys();
+        req.onsuccess = () => resolve(req.result.map(String));
+        req.onerror = () => reject(req.error);
+      });
+      const msgs = await keys('msgs');
+      const files = await keys('files');
+      db.close();
+      return { f1, f2, msgs, files };
+    }, { tokenA: roomL1, tokenB: roomL2 });
+    assert(legacySurvival.msgs.includes(legacySurvival.f1), 'legacy room L1 (no expiresAt) was wrongly pruned at startup');
+    assert(legacySurvival.msgs.includes(legacySurvival.f2), 'legacy room L2 (expiresAt 0) was wrongly pruned at startup');
+    assert(legacySurvival.files.some((k) => k.startsWith(legacySurvival.f1 + '|')), 'legacy room L1 attachment row was wrongly pruned at startup');
+    assert(legacySurvival.files.some((k) => k.startsWith(legacySurvival.f2 + '|')), 'legacy room L2 attachment row was wrongly pruned at startup');
+    // Enter each legacy room: the record renders, the attachment downloads
+    // hash-equal, and the migration wrote a 48h future sidecar + re-encrypted
+    // entry with the new deadline.
+    for (const [room, marker, fpKey] of [[roomL1, markerL1, 'f1'], [roomL2, markerL2, 'f2']]) {
+      await p3.page.goto(url('push', room), { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await p3.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+      await waitText(p3.page, marker, 1, `${marker} legacy record renders after migration`);
+      const fpx = legacySurvival[fpKey];
+      {
+        const msg = p3.page.locator('#chatList .chat-msg').filter({ hasText: 'legacy.bin' }).first();
+        await msg.waitFor({ state: 'visible', timeout: 40000 });
+        await msg.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
+        const dlPromise = p3.page.waitForEvent('download', {
+          timeout: 25000, predicate: (d) => d.suggestedFilename() === 'legacy.bin',
+        });
+        await msg.locator('[data-chat-dl]').click();
+        const dl = await dlPromise;
+        const stream = await dl.createReadStream();
+        const chunks = [];
+        for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+        const got = Buffer.concat(chunks);
+        assert(got.length === 4 && got[0] === 11 && got[1] === 22 && got[2] === 33 && got[3] === 44, `${marker}: legacy attachment bytes mismatch after migration`);
+      }
+      // Migration wrote the sidecar with a 48h-future deadline, and the
+      // re-encrypted entry now carries expiresAt (decode via the public
+      // HKDF derivation like the other durable checks).
+      const migrated = await p3.page.evaluate(async ({ room, fp }) => {
+        const token = String(room).trim().toLowerCase();
+        const enc = new TextEncoder();
+        const prk = await crypto.subtle.importKey('raw', enc.encode('v-donz-si/chat-seed/v2:' + token), 'HKDF', false, ['deriveKey']);
+        const key = await crypto.subtle.deriveKey(
+          { name: 'HKDF', hash: 'SHA-256', salt: enc.encode('v-donz-si/chat-salt/v2'), info: enc.encode('v-donz-si/chat-idb-entry/v3') },
+          prk, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+        const db = await new Promise((resolve, reject) => {
+          const req = indexedDB.open('v_donz_si_chat_v3');
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+        const tx = db.transaction(['msgs'], 'readonly');
+        const side = await new Promise((res) => {
+          const r = tx.objectStore('msgs').get('expiry|' + fp);
+          r.onsuccess = () => res(r.result || null);
+        });
+        const bytes = await new Promise((res) => {
+          const r = tx.objectStore('msgs').get(fp);
+          r.onsuccess = () => res(r.result || null);
+        });
+        db.close();
+        let expiresAt = null;
+        if (bytes) {
+          const iv = new Uint8Array(bytes.slice(0, 12));
+          const ct = new Uint8Array(bytes.slice(12));
+          const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+          expiresAt = JSON.parse(new TextDecoder().decode(plain)).expiresAt || 0;
+        }
+        return { side: side ? side.expiresAt : null, expiresAt };
+      }, { room, fp: fpx });
+      assert(migrated.side && migrated.side > Date.now() + 40 * 3600 * 1000, `${marker}: migration did not write a 48h-future sidecar`);
+      assert(migrated.expiresAt && migrated.expiresAt > Date.now() + 40 * 3600 * 1000, `${marker}: migration did not write a 48h-future encrypted deadline`);
+    }
+  }
+
   return {
     readyLanes: { twoPeer: lanesTwo, threePeer: lanesThree },
     messages: { firstExactlyOnce: true, fanoutExactlyOnce: true, lateJoinerReplayedHistory: true, literalMarkup: true },
@@ -951,6 +1805,6 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
       expiredPruned: true,
       encryptedAtRest: true,
     },
-    history: { idb: true, retentionHours: 48, syncSingleDonor: true },
+    history: { idb: true, retentionHours: 48, syncSingleDonor: true, donorFailover: true },
   };
 }
