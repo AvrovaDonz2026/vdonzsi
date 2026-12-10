@@ -2043,6 +2043,16 @@ try {
     const { runChatScenario } = await import('./chat.e2e.mjs');
     evidence.phases.chat = (await runChatScenario({ parts: parts.slice(0, 3), baseUrl })) || { ok: true };
     log('chat', 'PASS chat scenario (default local, reused pages)');
+    // The chat failover arm closed P1's context mid-transfer (silent donor
+    // kill, chat.e2e.mjs). runFileFanout needs four live { page, context }
+    // slots with harness instrumentation, so rebuild the P1 participant
+    // (createParticipant rewrites parts[0] with a fresh browser/context/
+    // instrumented page, plus the local relay seeds) and dispose of the
+    // orphaned browser from the closed context. ONLY_CHAT keeps the kill
+    // unrepaired — nothing runs after it in that mode.
+    const staleP1 = parts[0];
+    await createParticipant(1, null);
+    try { await staleP1.browser.close(); } catch {}
     phase = 'file-fanout';
     const { runFileFanout } = await import('./file-fanout.e2e.mjs');
     evidence.phases.fileFanout = (await runFileFanout({ parts, baseUrl, relayUrl, scratchDir })) || { ok: true };
