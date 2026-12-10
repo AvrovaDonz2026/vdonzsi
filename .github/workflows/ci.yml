@@ -37,7 +37,9 @@ jobs:
       - run: npm test
         env:
           VDS_EVIDENCE_PATH: ${{ runner.temp }}/vds-evidence.json
+      - run: npm run test:late-join
       - run: npm run test:tombstone
+      - run: npm run test:ordering
       - name: Upload evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4

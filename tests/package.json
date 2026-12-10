@@ -7,7 +7,8 @@
     "test": "node meeting.e2e.mjs",
     "test:late-join": "node late-join-name.e2e.mjs",
     "test:chat": "node meeting.e2e.mjs --chat",
-    "test:tombstone": "node chat-tombstone.e2e.mjs"
+    "test:tombstone": "node chat-tombstone.e2e.mjs",
+    "test:ordering": "node chat-ordering.e2e.mjs"
   },
   "dependencies": {
     "playwright": "1.62.0",
