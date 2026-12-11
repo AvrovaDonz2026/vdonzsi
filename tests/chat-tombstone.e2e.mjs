@@ -198,8 +198,8 @@ try {
   // Durable-store reads (public WebCrypto + IndexedDB only; app labels).
   // Every read runs INSIDE a page's JS context (browser-only APIs); the
   // helper mirrors the app's HKDF/SHA-256 derivation labels exactly.
-  async function readRoomEntry(page, room) {
-    return page.evaluate(async (roomToken) => {
+  async function readRoomEntry(page, room, seed = null) {
+    return page.evaluate(async ({ roomToken, seed }) => {
       const token = String(roomToken).trim().toLowerCase();
       const enc = new TextEncoder();
       const prk = await crypto.subtle.importKey('raw', enc.encode('v-donz-si/chat-seed/v2:' + token), 'HKDF', false, ['deriveKey']);
@@ -208,6 +208,15 @@ try {
         prk, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
       const fpBuf = await crypto.subtle.digest('SHA-256', enc.encode('v-donz-si/chat-fp/v3:' + token));
       const fp = Array.from(new Uint8Array(fpBuf)).slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
+      const expiryKey = 'expiry|' + fp;
+      let seededEntry = null;
+      if (seed) {
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const plain = enc.encode(JSON.stringify({ records: seed.records, exclusions: seed.exclusions || [], expiresAt: seed.expiresAt }));
+        const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain));
+        seededEntry = new Uint8Array(iv.length + cipher.length);
+        seededEntry.set(iv); seededEntry.set(cipher, iv.length);
+      }
       const db = await new Promise((resolve, reject) => {
         const req = indexedDB.open('v_donz_si_chat_v3', 1);
         req.onupgradeneeded = () => {
@@ -219,11 +228,22 @@ try {
         req.onerror = () => reject(req.error);
       });
       try {
-        const entry = await new Promise((resolve, reject) => {
-          const tx = db.transaction('msgs', 'readonly');
-          const req = tx.objectStore('msgs').get(fp);
-          req.onsuccess = () => resolve(req.result);
-          req.onerror = () => reject(req.error);
+        const { entry, sidecar } = await new Promise((resolve, reject) => {
+          const tx = db.transaction('msgs', seededEntry ? 'readwrite' : 'readonly');
+          const store = tx.objectStore('msgs');
+          if (seededEntry) {
+            store.put(seededEntry, fp);
+            store.delete(expiryKey);
+          }
+          let entry = null;
+          let sidecar = null;
+          const entryReq = store.get(fp);
+          const sidecarReq = store.get(expiryKey);
+          entryReq.onsuccess = () => { entry = entryReq.result; };
+          sidecarReq.onsuccess = () => { sidecar = sidecarReq.result; };
+          tx.oncomplete = () => resolve({ entry, sidecar });
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error || new Error('chat IDB transaction aborted'));
         });
         if (!entry) return null;
         const bytes = entry instanceof ArrayBuffer ? new Uint8Array(entry)
@@ -231,9 +251,9 @@ try {
           : null;
         if (!bytes || bytes.length < 13) return null;
         const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(0, 12) }, key, bytes.slice(12));
-        return { fp, ...JSON.parse(new TextDecoder().decode(plain)) };
+        return { fp, ...JSON.parse(new TextDecoder().decode(plain)), sidecar };
       } finally { db.close(); }
-    }, room);
+    }, { roomToken: room, seed });
   }
   async function readFileKeys(page) {
     return page.evaluate(() => new Promise((resolve, reject) => {
@@ -459,6 +479,96 @@ try {
   assert((await d.page.locator('#chatList .chat-msg').filter({ hasText: fileName }).count()) === 1,
     "donor D lost its own copy when R deleted R's copy");
 
+  // Legacy IndexedDB migration races a load-boundary clear and live messages.
+  // Seed the durable entry through browser WebCrypto/IDB, then exercise the
+  // real hashchange and send/clear controls before the room context exists.
+  {
+    const legacy = await createPage();
+    const legacyRoom = `legacy-migration-${TOK}`;
+    const legacyText = `legacy-kept-${TOK}`;
+    const temporaryText = `legacy-cleared-${TOK}`;
+    const postClearText = `legacy-post-clear-${TOK}`;
+    const excludedText = `legacy-excluded-${TOK}`;
+    const excludedFileCaption = `legacy-file-excluded-${TOK}`;
+    const excludedFileName = `legacy-excluded-${TOK}.bin`;
+    const validId = `legacy-valid-${TOK}`;
+    const excludedTextId = `legacy-text-id-${TOK}`;
+    const excludedFileId = `legacy-file-copy-${TOK}`;
+    const fileTombstoneId = `legacy-file-tomb-${TOK}`;
+    const excludedAid = `legacy-aid-${TOK}`;
+    await legacy.page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await legacy.page.locator('#chatInput').waitFor({ state: 'attached', timeout: 30000 });
+    const seed = await readRoomEntry(legacy.page, legacyRoom, {
+      expiresAt: 0,
+      records: [
+        { id: validId, from: 'legacy-peer', fromShort: 'legacy', name: 'Legacy', text: legacyText, ts: Date.now() - 2000, kind: 'text', file: null, mine: false, read: false },
+        { id: excludedTextId, from: 'legacy-peer', fromShort: 'legacy', name: 'Legacy', text: excludedText, ts: Date.now() - 1500, kind: 'text', file: null, mine: false, read: false },
+        { id: excludedFileId, from: 'legacy-peer', fromShort: 'legacy', name: 'Legacy', text: excludedFileCaption, ts: Date.now() - 1000, kind: 'file', file: { aid: excludedAid, name: excludedFileName, size: 12, mime: 'application/octet-stream' }, mine: false, read: false },
+      ],
+      exclusions: [
+        { id: excludedTextId, ts: Date.now() - 500 },
+        { id: fileTombstoneId, ts: Date.now() - 400, aid: excludedAid },
+      ],
+    });
+    assert(seed && seed.expiresAt === 0 && !seed.sidecar, 'legacy seed must have a zero deadline and no expiry sidecar');
+    legacy.page.once('dialog', async (dialog) => { await dialog.accept(); });
+    const { temporaryId, postClearId } = await legacy.page.evaluate(({ roomUrl, temporaryText, postClearText }) => {
+      history.replaceState(null, '', roomUrl);
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+      const input = document.querySelector('#chatInput');
+      const send = (text) => {
+        input.value = text;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        document.querySelector('#chatSendBtn').click();
+        const row = Array.from(document.querySelectorAll('#chatList .chat-msg'))
+          .find((el) => (el.querySelector('.chat-text')?.textContent || '') === text);
+        if (!row) throw new Error('send did not render its chat row');
+        return row.dataset.chatId;
+      };
+      const temporaryId = send(temporaryText);
+      document.querySelector('#chatClearBtn').click();
+      if (document.querySelectorAll('#chatList .chat-msg').length) throw new Error('clear did not synchronously remove the pre-context message');
+      const postClearId = send(postClearText);
+      return { temporaryId, postClearId };
+    }, { roomUrl: `${baseUrl}#push=${encodeURIComponent(legacyRoom)}&signal=manual`, temporaryText, postClearText });
+    assert(temporaryId && postClearId && temporaryId !== postClearId, 'load-boundary messages must have distinct DOM record ids');
+    await legacy.page.waitForFunction(({ kept, post }) => {
+      const visible = Array.from(document.querySelectorAll('#chatList .chat-text'), (el) => el.textContent || '');
+      return visible.includes(kept) && visible.includes(post);
+    }, { kept: legacyText, post: postClearText }, { timeout: 30000 });
+    const visibleRows = await legacy.page.evaluate(() => Array.from(document.querySelectorAll('#chatList .chat-msg'), (row) => ({
+      id: row.dataset.chatId,
+      text: row.querySelector('.chat-text')?.textContent || '',
+      file: row.querySelector('.chat-file-meta')?.textContent || '',
+    })));
+    assert(!visibleRows.some((row) => row.id === excludedTextId || row.id === excludedFileId), `excluded legacy rows rendered: ${JSON.stringify(visibleRows)}`);
+    assert(!visibleRows.some((row) => [temporaryText, excludedText, excludedFileCaption].includes(row.text)), `cleared/excluded legacy text rendered: ${JSON.stringify(visibleRows)}`);
+    assert(!visibleRows.some((row) => row.file.includes(excludedFileName)), `excluded legacy file card rendered: ${JSON.stringify(visibleRows)}`);
+    const migrated = await readRoomEntry(legacy.page, legacyRoom);
+    assert(migrated && migrated.expiresAt > 0, 'legacy entry must migrate to a positive retention deadline');
+    const now = Date.now();
+    const retentionMs = 48 * 60 * 60 * 1000;
+    assert(migrated.expiresAt >= now + retentionMs - 60000 && migrated.expiresAt <= now + retentionMs,
+      `legacy deadline must refresh to about 48 hours (expiresAt=${migrated.expiresAt}, now=${now})`);
+    assert(migrated.sidecar && migrated.sidecar.expiresAt === migrated.expiresAt,
+      `legacy migration must write the matching expiry sidecar (entry=${migrated.expiresAt}, sidecar=${JSON.stringify(migrated.sidecar)})`);
+    const migratedTexts = migrated.records.filter((rec) => rec.kind === 'text').map((rec) => rec.text);
+    assert(migrated.records.some((rec) => rec.id === validId) && migrated.records.some((rec) => rec.id === postClearId)
+      && migratedTexts.includes(legacyText) && migratedTexts.includes(postClearText),
+      `migration must preserve eligible legacy history and post-clear live text (records=${JSON.stringify(migrated.records)})`);
+    assert(!migrated.records.some((rec) => rec.id === temporaryId || rec.id === excludedTextId || rec.id === excludedFileId)
+      && !migrated.records.some((rec) => rec.file && rec.file.aid === excludedAid)
+      && !migratedTexts.includes(temporaryText) && !migratedTexts.includes(excludedText) && !migratedTexts.includes(excludedFileCaption),
+      `migration must not persist cleared or excluded records (records=${JSON.stringify(migrated.records)})`);
+    assert(Array.isArray(migrated.exclusions)
+      && migrated.exclusions.some((entry) => entry.id === excludedTextId)
+      && migrated.exclusions.some((entry) => entry.id === fileTombstoneId && entry.aid === excludedAid)
+      && migrated.exclusions.some((entry) => entry.id === temporaryId)
+      && !migrated.exclusions.some((entry) => entry.id === postClearId),
+      `migration must retain seeded and newly cleared exclusions (exclusions=${JSON.stringify(migrated.exclusions)})`);
+    await legacy.close();
+    log('legacy-migration', 'PASS zero-deadline migration preserves eligible history/live text and tombstones');
+  }
   log('result', 'PASS tombstone/byte-cleanup regression');
   ok = true;
 } catch (e) {

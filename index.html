@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#EDEAE0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-4lUGWTDul4YQHYon2QdJTBWScLSQxAuR+CTfNLLtHSk='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; worker-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-K3dHLyH42/YHQlM0wBJlyFI9KpL1TdNsUizv50fzXeY='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; worker-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'">
   <title>v.donz.si — 纯静态超高清 WebRTC 多人视频与并发文件传输</title>
   <script src="i18n.js"></script>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23110F0C'/%3E%3Cg fill='none' stroke='%239C3A24' stroke-width='2'%3E%3Ccircle cx='32' cy='32' r='21' opacity='.35'/%3E%3Ccircle cx='32' cy='32' r='13' opacity='.65'/%3E%3Ccircle cx='32' cy='32' r='5' opacity='.9'/%3E%3C/g%3E%3Ccircle cx='32' cy='32' r='2.5' fill='%23D2764F'/%3E%3C/svg%3E">
@@ -6058,16 +6058,21 @@
       }
       async function persistChatRoom(ctx, records, exclusions) {
         if (!ctx || !ctx.key || !ctx.fp || !state.chatDb) return;
-        const snapshot = records.map(persistedChatRecord);
+        // Only legacy IndexedDB migration omits records: it snapshots the active
+        // room under the persist lock and skips the write after a room switch.
+        const migrationSnapshot = records === undefined;
+        const snapshot = migrationSnapshot ? null : records.map(persistedChatRecord);
         // Every write refreshes the room's shared 48h deadline.
         const expiresAt = Date.now() + CHAT_RETENTION_MS;
         try {
           await withChatPersistLock(async () => {
             const db = state.chatDb;
             if (!db) return;
-            // Resolve exclusions inside the queue. An old-room flush retains
-            // its passed map after the active room has moved on.
-            const current = state.chatRoomCtx === ctx ? state.chatExclusions : exclusions;
+            // Resolve active-room state inside the queue. An old-room flush retains
+            // its passed snapshot and exclusion map after the active room moves on.
+            const active = state.chatRoomCtx === ctx;
+            if (migrationSnapshot && !active) return;
+            const current = active ? state.chatExclusions : exclusions;
             const excl = current
               ? Array.from(current.entries()).map(([id, value]) => {
                 const ts = chatExclusionTimestamp(value);
@@ -6077,7 +6082,8 @@
                 return entry;
               }).filter(Boolean)
               : [];
-            const payload = await encryptChatRecords(ctx, { records: snapshot, exclusions: excl, expiresAt });
+            const currentRecords = migrationSnapshot ? state.chatRecords.map(persistedChatRecord) : snapshot;
+            const payload = await encryptChatRecords(ctx, { records: currentRecords, exclusions: excl, expiresAt });
             // One tx, two puts: the sealed entry AND a plaintext `{ expiresAt }`
             // sidecar under `expiry|<fp>` so the STARTUP pruner can expire this
             // room from the homepage without holding this room's key. The
@@ -6482,14 +6488,17 @@
         if (state.chatRoomCtx !== material || state.roomId !== myRoom) return;
         const stored = entryBytes ? await decryptChatRecords(material, entryBytes) : null;
         if (state.chatRoomCtx !== material || state.roomId !== myRoom) return;
-        // Merge: stored history first (receipt order preserved), then any
-        // live records that arrived during decrypt and aren't stored yet.
-        const live = state.chatRecords.slice();
+        // Merge exclusions first so a stale durable or live copy cannot
+        // resurrect a locally deleted record.
+        state.chatExclusions = mergeChatExclusions(
+          chatExclusionsFromRoom(stored && stored.exclusions), state.chatExclusions);
+        // No await or mutation occurs during this synchronous merge.
+        const live = state.chatRecords;
         const merged = [];
         const seen = new Set();
         for (const raw of (stored && Array.isArray(stored.records) ? stored.records : [])) {
           const rec = sanitizeStoredChatRecord(raw, false);
-          if (rec && !seen.has(rec.id)) {
+          if (rec && !chatRecordExcluded(rec) && !seen.has(rec.id)) {
             // The durable record stores the durable attachment id but NOT a
             // per-session transferId (that dies with the page). Give every
             // restored file record a fresh session-local id so the card's
@@ -6499,12 +6508,10 @@
           }
         }
         for (const rec of live) {
-          if (rec && !seen.has(rec.id)) { seen.add(rec.id); merged.push(rec); }
+          if (rec && !chatRecordExcluded(rec) && !seen.has(rec.id)) { seen.add(rec.id); merged.push(rec); }
         }
         state.chatRecords = merged.slice(-CHAT_RETENTION_MAX_RECORDS);
         state.chatSeen = new Set(state.chatRecords.map((r) => r.id));
-        state.chatExclusions = mergeChatExclusions(
-          chatExclusionsFromRoom(stored && stored.exclusions), state.chatExclusions);
         state.chatStorageOk = true;
         // Sidecar reconciliation: the decrypted entry's deadline is
         // authoritative — repair a missing or stale sidecar row so the
@@ -6519,22 +6526,8 @@
         if (stored) {
           const legacyDeadline = !(Number(stored.expiresAt) > 0);
           if (legacyDeadline) {
-            stored.expiresAt = Date.now() + CHAT_RETENTION_MS;
-            try {
-              await withChatPersistLock(async () => {
-                const db4 = state.chatDb;
-                if (!db4) return;
-                const payload = await encryptChatRecords(material, {
-                  records: stored.records,
-                  exclusions: stored.exclusions || [],
-                  expiresAt: stored.expiresAt,
-                });
-                const tx = db4.transaction(CHAT_IDB_MSGS, 'readwrite');
-                tx.objectStore(CHAT_IDB_MSGS).put(payload, material.fp);
-                tx.objectStore(CHAT_IDB_MSGS).put({ expiresAt: stored.expiresAt }, chatExpirySidecarKey(material.fp));
-                await idbTxComplete(tx);
-              });
-            } catch (_) { /* migration write failure: entry stays unmigrated; retried on next access */ }
+            await persistChatRoom(material);
+            if (state.chatRoomCtx !== material) return;
           } else {
             syncChatExpirySidecar(material.fp, stored.expiresAt);
           }
