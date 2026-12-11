@@ -360,25 +360,34 @@ try {
   const rTexts = await texts(r.page);
   assert(!rTexts.some((t) => t.includes(`receipt-${TOK}`)), 'deleted file caption must not replay after the record was excluded');
 
-  // Room-scoped byte cleanup: send a file in room B (R joined by S so a
-  // chatCapable file lane exists), then clear room B — its bytes row must
-  // go while room A's donors' rows are untouched (S still retains its room
-  // A bytes row) and room A records survive.
+  // Room-scoped byte cleanup: send an old text and file in room B (R joined
+  // by S so a chatCapable file lane exists), then clear room B — its bytes
+  // row must go while room A's donors' rows are untouched.
   await enter(r.page, url('push', roomB), null);
   await enter(s.page, url('view', roomB), names[0]);
   await waitNumber(r.page, '#peerCountLabel', 1, 'room B has one peer');
   await waitNumber(r.page, '#fileChannelStatus', 4, 'room B ready lanes');
+  const bOldText = `roomB-old-${TOK}`;
+  const bPeerAfterClearText = `roomB-peer-after-clear-${TOK}`;
+  const bPostClearText = `roomB-post-clear-${TOK}`;
+  await send(r.page, bOldText);
+  await waitText(r.page, bOldText, 1, 'room B old text sent');
+  await waitText(s.page, bOldText, 1, 'room B old text reaches donor');
   const bFile = `roomB-${TOK}.bin`;
   await r.page.setInputFiles('#chatFileInput', { name: bFile, mimeType: 'application/octet-stream', buffer: Buffer.alloc(1024, 7) });
   await r.page.locator('#chatList .chat-msg').filter({ hasText: bFile }).first().waitFor({ state: 'visible', timeout: 20000 });
-  await sleep(1500); // byte persist settle
+  await sleep(1500); // byte and record persistence settle
   await s.page.locator('#leaveRoomBtn').click();
   await waitNumber(r.page, '#peerCountLabel', 0, 'room B sender left');
   await sleep(600);
+  const persistedBeforeClear = await readRoomEntry(r.page, roomB);
+  const bOldRecord = persistedBeforeClear.records.find((rec) => rec.kind === 'text' && rec.text === bOldText);
+  const bFileRecord = persistedBeforeClear.records.find((rec) => rec.kind === 'file' && rec.file && rec.file.name === bFile);
+  assert(bOldRecord && bFileRecord && bFileRecord.file.aid,
+    `room B must persist the old text and file before clear (records=${JSON.stringify(persistedBeforeClear.records)})`);
   {
-    const persisted = await readRoomEntry(r.page, roomB);
     const keys = await readFileKeys(r.page);
-    assert(keys.some((k) => k.startsWith(persisted.fp + '|')), `room B must retain its bytes row before clear (keys=${JSON.stringify(keys)})`);
+    assert(keys.some((k) => k.startsWith(persistedBeforeClear.fp + '|')), `room B must retain its bytes row before clear (keys=${JSON.stringify(keys)})`);
   }
   await r.page.once('dialog', async (dd) => { try { await dd.accept(); } catch {} });
   await r.page.locator('#chatClearBtn').click();
@@ -388,8 +397,9 @@ try {
     const persistedB = await readRoomEntry(r.page, roomB);
     const keys = await readFileKeys(r.page);
     assert(!keys.some((k) => k.startsWith(persistedB.fp + '|')), `room B clear must delete its bytes rows (keys=${JSON.stringify(keys)})`);
-    assert(Array.isArray(persistedB.exclusions) && persistedB.exclusions.length >= 1,
-      `room B clear must write tombstones (exclusions=${JSON.stringify(persistedB.exclusions)})`);
+    assert(Array.isArray(persistedB.exclusions) && persistedB.exclusions.some((e) => e.id === bOldRecord.id)
+      && persistedB.exclusions.some((e) => e.id === bFileRecord.id && e.aid === bFileRecord.file.aid),
+      `room B clear must persist old record and aid tombstones (exclusions=${JSON.stringify(persistedB.exclusions)})`);
   }
   // Clear success state: 'chat.cleared' toast must have shown and the
   // dirty-status toast must never appear.
@@ -401,16 +411,44 @@ try {
     const toasts = await r.page.evaluate(() => Array.from(document.querySelectorAll('.toast')).map((el) => el.textContent || ''));
     assert(!toasts.some((t) => t.includes('未能完成清理')), `room B clear surfaced dirty status toast: ${JSON.stringify(toasts)}`);
   }
-  // NON-VACUOUS cross-room byte check: R's room A retained bytes row was
-  // already deleted by the single-record delete above, so assert the S
-  // donor's own room A row survived the room B clear (it exists and lives
-  // under room A's fingerprint in S's own storage).
+  // S rejoins as a donor after clear and sends a new peer record; R then
+  // sends locally too, exercising persistChatRecordForSend before leave.
+  await enter(s.page, url('view', roomB), null);
+  await waitNumber(r.page, '#peerCountLabel', 1, 'room B donor rejoins after clear');
+  await waitNumber(s.page, '#fileChannelStatus', 4, 'room B donor lanes after clear');
+  await send(s.page, bPeerAfterClearText);
+  await waitText(r.page, bPeerAfterClearText, 1, 'new peer text reaches clearer');
+  await send(r.page, bPostClearText);
+  await waitText(s.page, bPostClearText, 1, 'post-clear text reaches donor');
+  await r.page.locator('#leaveRoomBtn').click();
+  await waitNumber(s.page, '#peerCountLabel', 0, 'room B clearer leaves');
+  await sleep(1200); // leave flush settles
+  await enter(r.page, url('push', roomB), null);
+  await waitNumber(r.page, '#peerCountLabel', 1, 'room B clearer re-enters');
+  await waitNumber(r.page, '#fileChannelStatus', 4, 'room B re-entry lanes');
+  await waitText(r.page, bPeerAfterClearText, 1, 'peer text survives re-entry');
+  await waitText(r.page, bPostClearText, 1, 'post-clear text survives re-entry');
+  await sleep(2500); // bounded donor replay window
+  assert((await textCount(r.page, bOldText)) === 0, 'cleared room B text resurrected after re-entry');
+  assert((await r.page.locator('#chatList .chat-msg').filter({ hasText: bFile }).count()) === 0,
+    'cleared room B file resurrected after re-entry');
+  {
+    const persistedB = await readRoomEntry(r.page, roomB);
+    const durableTexts = persistedB.records.filter((rec) => rec.kind === 'text').map((rec) => rec.text);
+    assert(durableTexts.includes(bPeerAfterClearText) && durableTexts.includes(bPostClearText),
+      `room B must retain both new texts (records=${JSON.stringify(persistedB.records)})`);
+    assert(!durableTexts.includes(bOldText), `room B durable history resurrected cleared text (records=${JSON.stringify(persistedB.records)})`);
+    assert(Array.isArray(persistedB.exclusions) && persistedB.exclusions.some((e) => e.id === bOldRecord.id)
+      && persistedB.exclusions.some((e) => e.id === bFileRecord.id && e.aid === bFileRecord.file.aid),
+      `room B leave/re-entry lost old tombstones (exclusions=${JSON.stringify(persistedB.exclusions)})`);
+  }
+  // Room-scoped cleanup must not touch the donor's other-room rows or its
+  // own room A record and attachment copy.
   {
     const persistedS = await readRoomEntry(s.page, roomA);
     const sKeys = (await readFileKeys(s.page)).filter((k) => k.startsWith(persistedS.fp + '|'));
     assert(sKeys.length >= 1, `room B clear must not delete donor S's room A rows (keys=${JSON.stringify(sKeys)})`);
   }
-  // S still retains its room A bytes row (donor copy untouched by R).
   {
     const persistedS = await readRoomEntry(s.page, roomA);
     const sKeys = (await readFileKeys(s.page)).filter((k) => k.startsWith(persistedS.fp + '|'));

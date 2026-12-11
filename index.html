@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#EDEAE0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-K6THzmza08NKcKDWL2zOWYRfwdLMBTIIKmRqFDBg3x0='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; worker-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-4lUGWTDul4YQHYon2QdJTBWScLSQxAuR+CTfNLLtHSk='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; worker-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'">
   <title>v.donz.si — 纯静态超高清 WebRTC 多人视频与并发文件传输</title>
   <script src="i18n.js"></script>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23110F0C'/%3E%3Cg fill='none' stroke='%239C3A24' stroke-width='2'%3E%3Ccircle cx='32' cy='32' r='21' opacity='.35'/%3E%3Ccircle cx='32' cy='32' r='13' opacity='.65'/%3E%3Ccircle cx='32' cy='32' r='5' opacity='.9'/%3E%3C/g%3E%3Ccircle cx='32' cy='32' r='2.5' fill='%23D2764F'/%3E%3C/svg%3E">
@@ -6059,24 +6059,25 @@
       async function persistChatRoom(ctx, records, exclusions) {
         if (!ctx || !ctx.key || !ctx.fp || !state.chatDb) return;
         const snapshot = records.map(persistedChatRecord);
-        // Tombstone values: legacy numeric ts or { ts, aid? } — normalized
-        // to the persisted { id, ts, aid? } shape with finite-ts validation.
-        const excl = exclusions
-          ? Array.from(exclusions.entries()).map(([id, value]) => {
-            const ts = (value && typeof value === 'object' ? value.ts : value);
-            if (!Number.isFinite(ts)) return null;
-            const entry = { id, ts };
-            if (value && typeof value === 'object' && value.aid) entry.aid = value.aid;
-            return entry;
-          }).filter(Boolean)
-          : [];
         // Every write refreshes the room's shared 48h deadline.
         const expiresAt = Date.now() + CHAT_RETENTION_MS;
-        const payload = await encryptChatRecords(ctx, { records: snapshot, exclusions: excl, expiresAt });
         try {
           await withChatPersistLock(async () => {
             const db = state.chatDb;
             if (!db) return;
+            // Resolve exclusions inside the queue. An old-room flush retains
+            // its passed map after the active room has moved on.
+            const current = state.chatRoomCtx === ctx ? state.chatExclusions : exclusions;
+            const excl = current
+              ? Array.from(current.entries()).map(([id, value]) => {
+                const ts = chatExclusionTimestamp(value);
+                if (!Number.isFinite(ts)) return null;
+                const entry = { id, ts };
+                if (value && typeof value === 'object' && value.aid) entry.aid = value.aid;
+                return entry;
+              }).filter(Boolean)
+              : [];
+            const payload = await encryptChatRecords(ctx, { records: snapshot, exclusions: excl, expiresAt });
             // One tx, two puts: the sealed entry AND a plaintext `{ expiresAt }`
             // sidecar under `expiry|<fp>` so the STARTUP pruner can expire this
             // room from the homepage without holding this room's key. The
@@ -6093,6 +6094,34 @@
           updateChatStatus();
           console.warn('chat history persist failed:', err && err.name);
         }
+      }
+      function chatExclusionTimestamp(value) {
+        return value && typeof value === 'object' ? value.ts : value;
+      }
+      // Merge tombstone sources by newest timestamp, keeping an attachment
+      // id when the newer copy omits it, and cap the result to the newest set.
+      function mergeChatExclusions(...sources) {
+        const merged = new Map();
+        for (const source of sources) {
+          const entries = source instanceof Map ? source.entries()
+            : Array.isArray(source) ? source.map((e) => [e && e.id, e]) : [];
+          for (const [id, value] of entries) {
+            if (typeof id !== 'string' || !id || id.length > 80) continue;
+            const ts = chatExclusionTimestamp(value);
+            const aid = value && typeof value === 'object' ? value.aid : undefined;
+            if (!Number.isFinite(ts) || (aid !== undefined && (typeof aid !== 'string' || aid.length > 48))) continue;
+            const previous = merged.get(id);
+            if (previous && previous.ts > ts) continue;
+            const tomb = { ts };
+            if (aid) tomb.aid = aid;
+            else if (previous && previous.aid) tomb.aid = previous.aid;
+            merged.set(id, tomb);
+          }
+        }
+        if (merged.size <= CHAT_EXCLUSIONS_MAX) return merged;
+        return new Map(Array.from(merged.entries())
+          .sort((a, b) => b[1].ts - a[1].ts)
+          .slice(0, CHAT_EXCLUSIONS_MAX));
       }
       // Attachment bytes: AES-GCM sealed per 1 MiB chunk. Stored under
       // roomFp|aid so records and blobs share one room scope. Quota failures
@@ -6262,15 +6291,10 @@
       // 48h horizon. Shape: Map(rid -> { ts, aid? }); persisted as
       // [{ id, ts, aid? }].
       function chatExclusionsFromRoom(roomExclusions) {
-        const map = new Map();
         const list = (roomExclusions || []).filter((e) => e && typeof e.id === 'string' && e.id && e.id.length <= 80
           && Number.isFinite(e.ts)
           && (e.aid === undefined || (typeof e.aid === 'string' && e.aid.length <= 48)));
-        // Newest tombstones win when over the cap.
-        for (const e of list.sort((a, b) => b.ts - a.ts).slice(0, CHAT_EXCLUSIONS_MAX)) {
-          map.set(e.id, e.aid ? { ts: e.ts, aid: e.aid } : { ts: e.ts });
-        }
-        return map;
+        return mergeChatExclusions(list);
       }
       // True when a record's durable attachment aid was locally deleted or
       // cleared: ANY incoming copy carrying that aid — whatever record id a
@@ -6479,7 +6503,8 @@
         }
         state.chatRecords = merged.slice(-CHAT_RETENTION_MAX_RECORDS);
         state.chatSeen = new Set(state.chatRecords.map((r) => r.id));
-        state.chatExclusions = chatExclusionsFromRoom(stored && stored.exclusions);
+        state.chatExclusions = mergeChatExclusions(
+          chatExclusionsFromRoom(stored && stored.exclusions), state.chatExclusions);
         state.chatStorageOk = true;
         // Sidecar reconciliation: the decrypted entry's deadline is
         // authoritative — repair a missing or stale sidecar row so the
@@ -6604,6 +6629,15 @@
         // Snapshot BEFORE wiping in-memory state: these records are what the
         // tombstones must cover.
         const clearedRecords = state.chatRecords.slice();
+        if (state.chatRoomCtx === ctx) {
+          clearTimeout(state.chatPersistTimer);
+          state.chatPersistTimer = null;
+          const exclusions = new Map(state.chatExclusions || []);
+          for (const t of chatTombstonesFromRecords(clearedRecords)) {
+            exclusions.set(t.id, t.aid ? { ts: t.ts, aid: t.aid } : { ts: t.ts });
+          }
+          state.chatExclusions = mergeChatExclusions(exclusions);
+        }
         endChatSyncIn('clear');
         state.chatRecords = [];
         state.chatSeen = new Set();
@@ -6625,6 +6659,7 @@
           // no longer referenced by a surviving record. Other rooms' rows
           // (and other members' copies) are unreachable by construction.
           const removedBytes = await removeChatAttachmentsForRoom(ctx, null);
+          if (state.chatRoomCtx !== ctx) return 'chat.history.unavailable';
           const prior = await withChatPersistLock(async () => {
             const db = state.chatDb;
             if (!db) return null;
@@ -6632,12 +6667,19 @@
             const bytes = await idbRequest(tx.objectStore(CHAT_IDB_MSGS).get(ctx.fp));
             return bytes ? await decryptChatRecords(ctx, bytes) : null;
           }).catch(() => null);
-          // Prior exclusions first, then this clear's tombstones (same rid
-          // cleared again → its newest ts wins; the aid rides along).
-          const exclusions = chatExclusionsFromRoom(prior && prior.exclusions);
-          for (const t of chatTombstonesFromRecords(clearedRecords)) exclusions.set(t.id, t.aid ? { ts: t.ts, aid: t.aid } : { ts: t.ts });
+          if (state.chatRoomCtx !== ctx) return 'chat.history.unavailable';
+          // Merge persisted tombstones into the already-published live map;
+          // keeping that object lets concurrent sends observe the same state.
+          const liveExclusions = state.chatExclusions;
+          const mergedExclusions = mergeChatExclusions(
+            chatExclusionsFromRoom(prior && prior.exclusions), liveExclusions);
+          liveExclusions.clear();
+          for (const [id, tomb] of mergedExclusions) liveExclusions.set(id, tomb);
           try {
-            await persistChatRoom(ctx, [], exclusions);
+            // Preserve any messages received during the clear window; the
+            // clear's record wipe happens only once, before the first await.
+            await persistChatRoom(ctx, state.chatRecords.slice(), state.chatExclusions);
+            if (state.chatRoomCtx !== ctx) return 'chat.history.unavailable';
             if (!state.chatStorageOk || !removedBytes) {
               const key = removedBytes ? 'chat.history.unavailable' : 'chat.storage.deleted.dirty';
               setChatStatus(key);
@@ -6645,6 +6687,7 @@
               return key;
             }
           } catch (_) {
+            if (state.chatRoomCtx !== ctx) return 'chat.history.unavailable';
             const key = removedBytes ? 'chat.history.unavailable' : 'chat.storage.deleted.dirty';
             setChatStatus(key);
             renderChatMessages();
