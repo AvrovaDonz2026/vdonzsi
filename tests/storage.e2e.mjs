@@ -215,7 +215,12 @@ try {
   for (const [name, engine] of engines) {
     let browser;
     try {
-      browser = await engine.launch({ args: name === 'chromium' ? ['--no-sandbox', '--disable-dev-shm-usage'] : [] });
+      // Full Chromium (channel 'chromium'), matching the meeting/late-join/
+      // signaling harnesses: CI installs with --no-shell, so the default
+      // headless_shell lookup would not exist. Firefox keeps its defaults.
+      browser = await engine.launch(name === 'chromium'
+        ? { channel: 'chromium', args: ['--no-sandbox', '--disable-dev-shm-usage'] }
+        : {});
     } catch (e) {
       // Required by default: a missing browser is a FAILURE, not a skip.
       throw new Error(`${name} unavailable (install it: npx playwright install ${name}): ${String(e && e.message || e).split('\n')[0]}`);
