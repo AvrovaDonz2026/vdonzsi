@@ -37,9 +37,22 @@ export const SIGNAL_ENDPOINTS = {
 
 const TOPIC_PREFIX = 'v-donz-si/';
 const MAX_EVENT_BODY = 64 * 1024; // NIP-01 max body we forward; larger events are rejected.
-const MAX_ENVELOPE = 48 * 1024;   // sealed AES-GCM envelope base64url bound before signaling.
+const MAX_ENVELOPE = 48 * 1024;   // Actual historical maximum: base64url characters emitted per sealed envelope.
+const MIN_ENVELOPE = 38;          // 28 binary bytes (12B IV + 16B GCM tag), base64url without padding.
+const MAX_ENVELOPE_BYTES = MAX_ENVELOPE * 3 / 4; // 49152 base64url chars decode to 36864 binary bytes.
+const MAX_ENVELOPE_PLAINTEXT_BYTES = MAX_ENVELOPE_BYTES - 12 - 16;
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
 
 function nowSeconds() { return Math.floor(Date.now() / 1000); }
+
+// Transport paths need only an O(1) type/size gate; the decrypt path opts
+// into the single O(n) base64url grammar scan immediately before decoding.
+function isSealedEnvelope(value, requireBase64Url = false) {
+  if (typeof value !== 'string' || value.length < MIN_ENVELOPE || value.length > MAX_ENVELOPE) return false;
+  return !requireBase64Url || (value.length % 4 !== 1 && BASE64URL_RE.test(value));
+}
 
 function encodeBase64Url(bytes) {
   let bin = '';
@@ -103,9 +116,15 @@ function openMqtt({ url, topic, onReady, onMessage, onClose }) {
         safeCall(onReady);
       });
     });
-    client.on('message', (_t, payload) => {
-      if (closed) return;
-      safeCall(onMessage, new TextDecoder().decode(payload));
+    client.on('message', (receivedTopic, payload) => {
+      if (closed || receivedTopic !== topic) return;
+      // MQTT delivers the base64url text as UTF-8 bytes. Reject other topics
+      // and out-of-bound payloads before decoding or allocating a string.
+      const length = payload && payload.byteLength;
+      if (!Number.isSafeInteger(length) || length < MIN_ENVELOPE || length > MAX_ENVELOPE) return;
+      let text;
+      try { text = utf8Decoder.decode(payload); } catch { return; }
+      if (isSealedEnvelope(text)) safeCall(onMessage, text);
     });
     client.on('close', fireClose);
     client.on('error', () => fireClose());
@@ -126,10 +145,26 @@ function openMqtt({ url, topic, onReady, onMessage, onClose }) {
 const NOSTR_EPHEMERAL_KIND_BASE = 20000; // kind 20000-29999 per NIP-01 ephemeral range
 const NOSTR_TOPIC_TAG = 't';
 
-function isEphemeralKind(kind) { return Number.isInteger(kind) && kind >= 20000 && kind < 30000; }
-
-const bytesToHex = b => [...b].map(x => x.toString(16).padStart(2, '0')).join('');
-const hexToBytes = h => { if (typeof h !== 'string' || h.length % 2) return null; const out = new Uint8Array(h.length / 2); for (let i = 0; i < out.length; i++) { const v = parseInt(h.slice(i * 2, i * 2 + 2), 16); if (Number.isNaN(v)) return null; out[i] = v; } return out; };
+function bytesToHex(bytes) {
+  let hex = '';
+  for (const byte of bytes) hex += byte.toString(16).padStart(2, '0');
+  return hex;
+}
+function hexToBytes(hex) {
+  if (typeof hex !== 'string' || hex.length % 2) return null;
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    const value = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    if (Number.isNaN(value)) return null;
+    out[i] = value;
+  }
+  return out;
+}
+function bytesEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
 
 function nostrKeyPair(mod) {
   const priv = mod.randomBytes(32);
@@ -139,35 +174,36 @@ function nostrKeyPair(mod) {
 
 function nostrEventId(mod, ev) {
   const serialized = JSON.stringify([0, ev.pubkey, ev.created_at, ev.kind, ev.tags, ev.content]);
-  return mod.sha256(new TextEncoder().encode(serialized));
+  return mod.sha256(utf8Encoder.encode(serialized));
 }
 
 function nostrSign(mod, priv, ev) {
-  const id = mod.sha256(new TextEncoder().encode(JSON.stringify([0, ev.pubkey, ev.created_at, ev.kind, ev.tags, ev.content])));
+  const id = mod.sha256(utf8Encoder.encode(JSON.stringify([0, ev.pubkey, ev.created_at, ev.kind, ev.tags, ev.content])));
   return { ...ev, id: bytesToHex(id), sig: bytesToHex(mod.schnorr.sign(id, priv)) };
 }
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const HEX128 = /^[0-9a-f]{128}$/;
 
-function verifyNostrEvent(mod, ev) {
+function verifyNostrEvent(mod, ev, expectedTopic) {
   try {
     if (!ev || typeof ev !== 'object') return null;
-    const kind = ev.kind;
-    if (!isEphemeralKind(kind)) return null;
-    if (typeof ev.content !== 'string' || ev.content.length > MAX_EVENT_BODY) return null;
-    if (!Array.isArray(ev.tags)) return null;
+    // The REQ proposes ONE ephemeral kind and ONE topic. Reject mismatches
+    // before hashing the event or invoking Schnorr verification.
+    if (ev.kind !== NOSTR_EPHEMERAL_KIND_BASE || !isSealedEnvelope(ev.content)) return null;
+    if (!Array.isArray(ev.tags) || typeof expectedTopic !== 'string' ||
+      !ev.tags.some(t => Array.isArray(t) && t[0] === NOSTR_TOPIC_TAG && t[1] === expectedTopic)) return null;
     if (typeof ev.created_at !== 'number' || !Number.isFinite(ev.created_at)) return null;
-    const topicTag = ev.tags.find(t => Array.isArray(t) && t[0] === NOSTR_TOPIC_TAG && typeof t[1] === 'string');
-    if (!topicTag) return null;
-    // Strictly lowercase hex, fixed sizes, before any crypto work.
-    if (!HEX64.test(ev.id) || !HEX64.test(ev.pubkey) || !HEX128.test(ev.sig)) return null;
-    const idCheck = nostrEventId(mod, { pubkey: ev.pubkey, created_at: ev.created_at, kind: ev.kind, tags: ev.tags, content: ev.content });
-    if (!idCheck || bytesToHex(idCheck) !== ev.id) return null;
+    // Require canonical, lowercase, fixed-width hex before any crypto work.
+    if (typeof ev.id !== 'string' || !HEX64.test(ev.id) ||
+      typeof ev.pubkey !== 'string' || !HEX64.test(ev.pubkey) ||
+      typeof ev.sig !== 'string' || !HEX128.test(ev.sig)) return null;
     const id = hexToBytes(ev.id);
     const pubBytes = hexToBytes(ev.pubkey);
     const sig = hexToBytes(ev.sig);
-    return { topic: topicTag[1], id, sig, pubBytes, content: ev.content };
+    const idCheck = nostrEventId(mod, { pubkey: ev.pubkey, created_at: ev.created_at, kind: ev.kind, tags: ev.tags, content: ev.content });
+    if (!idCheck || !bytesEqual(idCheck, id)) return null;
+    return { topic: expectedTopic, id, sig, pubBytes, content: ev.content };
   } catch { return null; }
 }
 
@@ -195,21 +231,17 @@ function openNostr({ url, topic, onReady, onMessage, onClose }) {
     ws.send(JSON.stringify(['REQ', subId, { kinds: [NOSTR_EPHEMERAL_KIND_BASE], ['#t']: [topic], limit: 0 }]));
   };
   ws.onmessage = (msg) => {
-    if (closed || !mod) return;
+    if (closed || !mod || !msg || typeof msg.data !== 'string' || msg.data.length > MAX_EVENT_BODY) return;
     let arr;
     try { arr = JSON.parse(msg.data); } catch { return; }
     if (!Array.isArray(arr)) return;
-    const [type, ...rest] = arr;
-    if (type === 'EOSE' && rest[0] === subId && !ready) { ready = true; safeCall(onReady); return; }
-    if (type === 'EVENT' && rest[0] === subId) {
-      const ev = rest[1];
-      const parsed = verifyNostrEvent(mod, ev);
-      if (!parsed) return;
-      if (parsed.topic !== topic) return;
-      if (!mod.schnorr.verify(parsed.sig, parsed.id, parsed.pubBytes)) return;
+    if (arr[0] === 'EOSE' && arr[1] === subId && !ready) { ready = true; safeCall(onReady); return; }
+    if (arr[0] === 'EVENT' && arr[1] === subId) {
+      const parsed = verifyNostrEvent(mod, arr[2], topic);
+      if (!parsed || !mod.schnorr.verify(parsed.sig, parsed.id, parsed.pubBytes)) return;
       safeCall(onMessage, parsed.content);
     }
-    if (type === 'CLOSED' && rest[0] === subId) {
+    if (arr[0] === 'CLOSED' && arr[1] === subId) {
       // Relay closed OUR subscription specifically — not usable; treat as failure (once).
       fireClose();
     }
@@ -242,8 +274,7 @@ const HKDF_INFO_TOPIC = new TextEncoder().encode('v-donz-si/signal-topic/v1');
 const HKDF_INFO_KEY = new TextEncoder().encode('v-donz-si/signal-key/v1');
 
 async function deriveRoomMaterial(normalizedRoomId) {
-  const enc = new TextEncoder();
-  const ikm = await crypto.subtle.digest('SHA-256', enc.encode('v-donz-si/room/' + normalizedRoomId));
+  const ikm = await crypto.subtle.digest('SHA-256', utf8Encoder.encode('v-donz-si/room/' + normalizedRoomId));
   const key = await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
   const topicBits = await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: HKDF_INFO_TOPIC }, key, 128);
   const keyBits = await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: HKDF_INFO_KEY }, key, 128);
@@ -255,11 +286,17 @@ export async function createSignalRoom(normalizedRoomId) {
   const { topicSuffix, roomKey } = await deriveRoomMaterial(normalizedRoomId);
   const topic = TOPIC_PREFIX + [...topicSuffix].map(b => b.toString(16).padStart(2, '0')).join('');
   const aesKey = await crypto.subtle.importKey('raw', roomKey, 'AES-GCM', false, ['encrypt', 'decrypt']);
-  let listener = null;
   return {
     topic,
     async seal(value) {
-      const plaintext = new TextEncoder().encode(JSON.stringify(value));
+      // 48 KiB is the ENCODED (base64url) budget: 49152 * 3/4 = 36864 binary
+      // bytes, minus 12B IV + 16B GCM tag = 36836-byte plaintext cap. Bound
+      // the JSON plaintext bytes BEFORE WebCrypto so an oversized value
+      // throws before encrypt work instead of failing the final length check.
+      const serialized = JSON.stringify(value);
+      if (serialized.length > MAX_ENVELOPE_PLAINTEXT_BYTES) throw new Error('sealed payload exceeds envelope bound');
+      const plaintext = utf8Encoder.encode(serialized);
+      if (plaintext.byteLength > MAX_ENVELOPE_PLAINTEXT_BYTES) throw new Error('sealed payload exceeds envelope bound');
       const nonce = crypto.getRandomValues(new Uint8Array(12));
       const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, aesKey, plaintext));
       const envelope = new Uint8Array(nonce.length + ct.length);
@@ -269,16 +306,15 @@ export async function createSignalRoom(normalizedRoomId) {
       return out;
     },
     async open(payloadString) {
-      if (typeof payloadString !== 'string' || !payloadString.length) throw new Error('empty payload');
-      // Bounded authenticated payloads only: strict base64url grammar + size bound BEFORE decode.
-      if (payloadString.length > Math.ceil((MAX_ENVELOPE + 11) * 4 / 3)) throw new Error('envelope bound exceeded');
-      if (!/^[A-Za-z0-9_-]+$/.test(payloadString)) throw new Error('envelope grammar invalid');
+      // Bounded authenticated payloads only: strict base64url grammar + size
+      // bound BEFORE decode (single O(n) scan via the shared gate).
+      if (!isSealedEnvelope(payloadString, true)) throw new Error('envelope bound or grammar invalid');
       const env = decodeBase64Url(payloadString);
-      if (env.length <= 12 + 16 || env.length > MAX_ENVELOPE) throw new Error('envelope bound exceeded'); // 12B nonce + 16B GCM tag minimum
+      if (env.length <= 12 + 16 || env.length > MAX_ENVELOPE_BYTES) throw new Error('envelope bound exceeded'); // 12B nonce + 16B GCM tag minimum
       const nonce = env.slice(0, 12);
       const ct = env.slice(12);
       const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, aesKey, ct);
-      return JSON.parse(new TextDecoder().decode(pt));
+      return JSON.parse(utf8Decoder.decode(pt));
     },
   };
 }

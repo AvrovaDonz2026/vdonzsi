@@ -9,6 +9,8 @@
     "test:chat": "node meeting.e2e.mjs --chat",
     "test:tombstone": "node chat-tombstone.e2e.mjs",
     "test:ordering": "node chat-ordering.e2e.mjs",
+    "test:storage": "node storage.e2e.mjs",
+    "test:signaling-media": "node signaling-media.e2e.mjs",
     "test:manual": "node manual-handoff.e2e.mjs"
   },
   "dependencies": {

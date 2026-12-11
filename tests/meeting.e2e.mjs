@@ -27,7 +27,11 @@ const LIVE = !!ORIGIN_APP;
 const ARGV = process.argv.slice(2);
 const ONLY_CHAT = ARGV.includes('--chat');
 const ONLY_FANOUT = ARGV.includes('--fanout');
+const MEETING_ONLY = ARGV.includes('--meeting-only');
 if (ONLY_CHAT && ONLY_FANOUT) { console.error('[args] --chat and --fanout are mutually exclusive'); process.exit(2); }
+if (MEETING_ONLY && (ONLY_CHAT || ONLY_FANOUT)) { console.error('[args] --meeting-only cannot combine with --chat/--fanout'); process.exit(2); }
+const TRACKER_ONLY = ARGV.includes('--tracker-only');
+if (TRACKER_ONLY && (LIVE || ONLY_CHAT || ONLY_FANOUT || MEETING_ONLY)) { console.error('[args] --tracker-only is local-only and mutually exclusive with --chat/--fanout/--meeting-only'); process.exit(2); }
 const EVIDENCE_PATH = process.env.VDS_EVIDENCE_PATH || null; // optional sanitized JSON destination (CI diagnostics upload)
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TESTS_DIR, '..');
@@ -112,7 +116,7 @@ function startStaticServer() {
         return res.end(targetHtml(TARGETS[url.pathname.slice(10)]));
       }
       const rel = url.pathname === '/' ? '/index.html' : url.pathname;
-      const allowed = rel === '/index.html' || rel === '/i18n.js' || rel === '/signaling.js' || rel.startsWith('/vendor/');
+      const allowed = rel === '/index.html' || rel === '/i18n.js' || rel === '/signaling.js' || rel === '/manual-code.js' || rel === '/app.js' || rel === '/styles.css' || rel.startsWith('/vendor/');
       if (!allowed) { res.writeHead(404); return res.end(); }
       const file = path.normalize(path.join(REPO_ROOT, rel));
       if (!file.startsWith(REPO_ROOT)) { res.writeHead(403); return res.end(); }
@@ -127,6 +131,23 @@ function startRelay() {
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   const subs = new Set();
   const trackerPeers = new Map(); // info_hash -> Map(peer_id -> ws)
+  // One-shot answer hold for tracker regressions: holds at most one genuine
+  // answer, then disarms. release() must always run (finally) so the held
+  // packet can never stall shutdown. Raw SDP is never stored or logged - only
+  // ICE ufrags. Offers are tracked per offer_id in a SMALL bounded map (the
+  // app keeps at most 2 pending offers) so the held answer can be tied to the
+  // OFFER's ufrag even before the sender has any answer.
+  const offerUfrags = new Map(); // offer_id -> offer ICE ufrag (bounded)
+  const rememberOfferUfrag = (offerId, sdp) => {
+    const m = String(sdp || '').match(/a=ice-ufrag:([^\r\n]+)/);
+    if (!offerId || !m) return;
+    offerUfrags.set(String(offerId), m[1].trim());
+    while (offerUfrags.size > 4) offerUfrags.delete(offerUfrags.keys().next().value);
+  };
+  const answerHold = { armed: false, held: null };
+  wss.__vdsHoldNextAnswer = () => { answerHold.armed = true; answerHold.held = null; };
+  wss.__vdsHeldAnswer = () => answerHold.held;
+  wss.__vdsTrackerRooms = trackerPeers;
   wss.on('connection', (ws) => {
     let entry = null;
     const ensureEntry = () => {
@@ -149,11 +170,26 @@ function startRelay() {
           for (const [pid, pws] of room) {
             if (pid === myId || pws.readyState !== 1) continue;
             for (const offer of msg.offers) {
-              if (offer && offer.offer_id && offer.offer) fwd(pid, { action: 'announce', info_hash: myHash, peer_id: myId, offer_id: offer.offer_id, offer: offer.offer });
+              if (!offer || !offer.offer_id || !offer.offer) continue;
+              rememberOfferUfrag(offer.offer_id, offer.offer.sdp);
+              fwd(pid, { action: 'announce', info_hash: myHash, peer_id: myId, offer_id: offer.offer_id, offer: offer.offer });
             }
           }
         }
         if (msg.to_peer_id && msg.offer_id && msg.answer) {
+          // One-shot hold: the held packet is released verbatim (never
+          // modified or synthetic). Only its ICE ufrag is retained.
+          if (answerHold.armed) {
+            answerHold.armed = false;
+            // Tie the held answer to its ORIGINATING OFFER (ufrag captured when
+            // that offer was forwarded), not the answer's own ufrag.
+            const offerUfrag = offerUfrags.get(String(msg.offer_id)) || '';
+            answerHold.held = {
+              offerId: String(msg.offer_id), from: myId, to: String(msg.to_peer_id), hash: myHash, offerUfrag, heldAt: Date.now(),
+              release: () => fwd(String(msg.to_peer_id), { action: 'announce', info_hash: myHash, peer_id: myId, to_peer_id: String(msg.to_peer_id), offer_id: msg.offer_id, answer: msg.answer }),
+            };
+            return;
+          }
           fwd(String(msg.to_peer_id), { action: 'announce', info_hash: myHash, peer_id: myId, to_peer_id: String(msg.to_peer_id), offer_id: msg.offer_id, answer: msg.answer });
         }
         return;
@@ -188,6 +224,17 @@ function startRelay() {
     });
   });
   return new Promise((resolve) => wss.on('listening', () => resolve({ wss, port: wss.address().port })));
+}
+function armAnswerGate(match) {
+  if (!wssHandle || !wssHandle.__vdsRelayGate) throw new Error('armAnswerGate: local relay not started');
+  const g = wssHandle.__vdsRelayGate;
+  g.pending = true; g.held = null; g.released = false; g.match = match;
+  return () => releaseAnswerGate(g);
+}
+function releaseAnswerGate(g = wssHandle?.__vdsRelayGate) {
+  if (!g || g.released || !g.held) return;
+  g.released = true; g.pending = null;
+  try { g.held.release(); } catch {} // verbatim payload, original target
 }
 
 // ---------------- instrumentation (pass-through; local mode strips public STUN) ----------------
@@ -981,6 +1028,12 @@ async function mediaSenderSource(p) {
     });
   } catch { return { sameSource: false, videoSenders: 0, localLive: false }; }
 }
+  const summarizeCap = (arr) => {
+    const oks = (arr || []).filter((c) => c.api === 'native-getDisplayMedia' && c.ok && c.displaySurface === 'browser');
+    if (!oks.length) return { api: 'native-getDisplayMedia', ok: false, browserSurfaceTracks: 0, attempts: (arr || []).filter((c) => c.api === 'native-getDisplayMedia').map((c) => sanitize(c.error || c.displaySurface || 'no-browser-surface')) };
+    const c = oks[oks.length - 1];
+    return { api: 'native tab getDisplayMedia (auto-select-by-title)', ok: true, browserSurfaceTracks: oks.length, w: c.w, h: c.h, displaySurface: c.displaySurface };
+  };
 async function capturesOf(p) {
   try { return await p.page.evaluate(() => (window.__vds ? window.__vds.captures : [])); }
   catch { return []; }
@@ -1061,6 +1114,307 @@ function identitySnapshotOk(reads) {
   return true;
 }
 
+  // Shared Tracker stage: camera->screen->camera switching, closed-lane failure,
+  // recovery and zero-byte file, plus the held-answer same-PC regression.
+  async function runTrackerStage({ parts, bufA, baseUrl, relayUrl, dlDir, createParticipant, trackerOnly }) {
+    phase = 'tracker-switch';
+    // Abrupt-departure leg above closed P3's original page+browser (its
+    // assertion already passed/stored evidence; stats above tolerated the
+    // closed page). Tracker-switch reuses parts[2] as sender, so replace it
+    // with a fresh magenta-capture participant before any page use.
+    const sender = trackerOnly ? parts[1] : await createParticipant(3, 'magenta'), receiver = parts[0];
+    const switchEvidence = { steps: {} };
+    evidence.phases.trackerSwitch = switchEvidence;
+    const waitUntil = async (fn, label, timeout = 20000, interval = 250) => {
+      const end = Date.now() + timeout; let last;
+      while (Date.now() < end) { last = await fn(); if (last) return last; await sleep(interval); }
+      throw new Error('trackerStage timeout: ' + label + ' last=' + JSON.stringify(last));
+    };
+    // Fresh navigations into a new tracker room (persistent contexts/pages).
+    await receiver.page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await receiver.page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+    try { await receiver.page.evaluate((url) => { try { localStorage.setItem('v_donz_si_trackers_v2', JSON.stringify([url])); } catch {} }, relayUrl); } catch {}
+    await receiver.page.selectOption('#signalSelect', 'tracker');
+    await receiver.page.click('#startPushBtn');
+    await receiver.page.waitForFunction(() => {
+      const el = document.querySelector('#meetingUrlInput');
+      return el && el.value && el.value.length > 10;
+    }, null, { timeout: 20000 });
+    const switchUrl = await receiver.page.inputValue('#meetingUrlInput');
+    // Receiver controls first; wait for its FIRST real Tracker announce and
+    // hold the next genuine answer BEFORE the sender joins trackless.
+    await receiver.page.waitForSelector('#btnStartCam', { state: 'visible', timeout: 30000 });
+    await receiver.page.selectOption('#selResolution', '1280x720');
+    await receiver.page.selectOption('#selFps', '30');
+    await waitUntil(() => Promise.resolve(Array.from(wssHandle.__vdsTrackerRooms.values()).some((m) => m.size >= 1)), 'receiver first Tracker announce', 20000);
+    wssHandle.__vdsHoldNextAnswer();
+    await sender.page.goto(switchUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await sender.page.waitForSelector('#btnStartCam', { state: 'visible', timeout: 30000 });
+    await sender.page.selectOption('#selResolution', '1280x720');
+    await sender.page.selectOption('#selFps', '30');
+    let heldAnswer = null;
+    try {
+      heldAnswer = await waitUntil(() => Promise.resolve(wssHandle.__vdsHeldAnswer()), 'held Tracker answer', 30000);
+      // The relay captured the ORIGINATING OFFER's ICE ufrag when it forwarded
+      // that offer. The sender's PC must be exactly one PC whose OWN local
+      // description is an OFFER with that ufrag (have-local-offer).
+      const offerUfrag = heldAnswer.offerUfrag;
+      if (!offerUfrag) throw new Error('trackerHold: relay never saw the offer ufrag for the held answer');
+      // __vds.pcs holds NATIVE RTCPeerConnections (vdsInstrument).
+      const hits = await sender.page.evaluate((ufrag) => {
+        const list = window.__vds?.pcs || [];
+        return list.map((pc, i) => ({ i, pc })).filter(({ pc }) => {
+          if (!pc || pc.connectionState === 'closed') return false;
+          const ld = pc.localDescription;
+          if (!ld || ld.type !== 'offer' || pc.signalingState !== 'have-local-offer') return false;
+          return String(ld.sdp).includes('a=ice-ufrag:' + ufrag);
+        }).map(({ i }) => i);
+      }, offerUfrag);
+      if (hits.length !== 1) throw new Error('trackerHold: offer ufrag matched ' + hits.length + ' sender offer PCs, want exactly 1');
+      heldAnswer.pcIndex = hits[0];
+      const marked = await sender.page.evaluate((idx) => {
+        const pc = (window.__vds?.pcs || [])[idx];
+        if (pc) { pc.__vdsHeldTarget = true; return true; }
+        return false;
+      }, heldAnswer.pcIndex);
+      if (!marked) throw new Error('trackerHold: sender PC disappeared before camera start');
+      await sender.page.click('#btnStartCam', { timeout: 20000 });
+      await waitUntil(() => sender.page.locator('#tile_local video').evaluate((v) => v.readyState >= 2 && v.videoWidth > 0), 'sender camera preview before answer release', 20000);
+    } finally {
+      if (heldAnswer && heldAnswer.release) { heldAnswer.release(); heldAnswer.released = true; }
+    }
+    const snapRemote = async (pp, markers) => (await snapshot(pp, markers)).remote[0] || null;
+    const waitAdvancing = async (pp, markers, label, fromFrames) => {
+      const endW = Date.now() + 25000; let last = null;
+      while (Date.now() < endW) {
+        last = await snapRemote(pp, markers);
+        if (last && last.w > 0 && last.frames >= (fromFrames || 0) + 8) return last;
+        await sleep(700);
+      }
+      throw new Error('trackerSwitch ' + label + ' advancing timeout; last=' + JSON.stringify(last));
+    };
+    const waitMarker = async (pp, key, label) => {
+      const endW = Date.now() + 25000; let last = null;
+      while (Date.now() < endW) {
+        last = await snapRemote(pp, true);
+        if (last && last[key] > 0.35) return last;
+        await sleep(700);
+      }
+      throw new Error('trackerSwitch ' + label + ' marker timeout; last=' + JSON.stringify(last));
+    };
+    const srcCheck = async (label) => {
+      const src = await mediaSenderSource(sender);
+      switchEvidence.steps[label] = src;
+      if (!src.sameSource || !src.localLive) throw new Error('trackerSwitch ' + label + ' sender track does not match local preview: ' + JSON.stringify(src));
+      return src;
+    };
+
+    // The sender camera was already started before the answer release. The
+    // held PC's own evidence is OUTBOUND (the sender ENCODES video); the
+    // receiver's DECODE evidence is the separate waitAdvancing below.
+    const heldFrames = await waitUntil(async () => {
+      const res = await sender.page.evaluate(async (idx) => {
+        const pc = (window.__vds?.pcs || [])[idx];
+        if (!pc || pc.connectionState === 'closed' || !pc.__vdsHeldTarget) return { same: false };
+        let frames = 0;
+        try { const rep = await pc.getStats(); rep.forEach((st) => { if (st.type === 'outbound-rtp' && (st.kind === 'video' || st.mediaType === 'video')) frames += (st.framesEncoded || 0); }); } catch {}
+        return { same: true, frames, state: pc.connectionState, signalingState: pc.signalingState };
+      }, heldAnswer.pcIndex);
+      return res && res.same && res.frames >= 8 && (res.state === 'connected' || res.state === 'completed') ? res : null;
+    }, 'sender encoding frames on the held Tracker PC', 25000, 500);
+    switchEvidence.steps.trackerHold = { pcIndex: heldAnswer.pcIndex, frames: heldFrames.frames, state: heldFrames.state, signalingState: heldFrames.signalingState };
+    log('trackerHold PASS', JSON.stringify(switchEvidence.steps.trackerHold));
+    // Receiver camera now (after the same-PC proof): the old bidirectional
+    // camera check still runs, and its decode evidence is independent.
+    await receiver.page.click('#btnStartCam', { timeout: 20000 });
+    const camRecv = await waitAdvancing(receiver, false, 'camera', 0);
+    switchEvidence.steps.camera = { dims: camRecv.w + 'x' + camRecv.h, presented: camRecv.frames };
+    switchEvidence.steps.cameraSource = await srcCheck('cameraSource');
+
+    await sender.page.click('#btnStartScreen', { timeout: 20000 });
+    let localMagenta = 0;
+    {
+      const endW = Date.now() + 20000;
+      while (Date.now() < endW) {
+        const lm = await snapshot(sender, true);
+        localMagenta = lm.local ? lm.local.magenta : 0;
+        if (localMagenta > 0.35) break;
+        await sleep(500);
+      }
+    }
+    const screen = switchEvidence.steps.screen = { capture: summarizeCap(await capturesOf(sender)), localMagenta };
+    if (!screen.capture.ok) throw new Error('trackerSwitch screen capture not native browser-surface: ' + JSON.stringify(screen.capture));
+    if (!(localMagenta > 0.35)) throw new Error('trackerSwitch local preview is not magenta before judging receiver (frac=' + localMagenta + ')');
+    await sender.page.bringToFront();
+    const screenRecv = await waitMarker(receiver, 'magenta', 'screen');
+    const screenAdv = await waitAdvancing(receiver, true, 'screen', screenRecv.frames);
+    Object.assign(screen, { receiverMagenta: screenAdv.magenta, dims: screenAdv.w + 'x' + screenAdv.h, frameDelta: screenAdv.frames - screenRecv.frames, source: await srcCheck('screenSource') });
+
+    await sender.page.click('#btnStartCam', { timeout: 20000 });
+    const camBack = await waitAdvancing(receiver, true, 'camera-return', screenAdv.frames);
+    if (!(camBack.magenta <= 0.35)) throw new Error('trackerSwitch camera return still shows stale magenta (frac=' + camBack.magenta + ')');
+    switchEvidence.steps.cameraBack = { dims: camBack.w + 'x' + camBack.h, magenta: camBack.magenta, frameDelta: camBack.frames - screenAdv.frames, source: await srcCheck('cameraBackSource') };
+    log('trackerSwitch PASS', JSON.stringify(switchEvidence.steps));
+    // Appended regression (local only): closing the first real file lane
+    // mid-transfer must fail terminally on both ends, not fake success.
+    phase = 'tracker-closed-lane';
+    {
+      const closedEvidence = { badgesBefore: null, laneRetained: false, laneWasOpen: false, laneClosed: false, nativePacketsBeforeClose: 0, senderSpeed: '', receiverSpeed: '', senderFailed: false, receiverFailed: false, senderSuccessClaimed: false, receiverSuccessClaimed: false, receiverHasDownload: false, recovery: null };
+      evidence.phases.trackerClosedLane = closedEvidence;
+      const isFailedText = (s) => /Failed|传输失败/.test(s || '');
+      const isDoneText = (s) => /完成|Done/.test(s || '');
+      const transferState = async (pp, fname) => {
+        try {
+          return await pp.page.evaluate((n) => {
+            const items = Array.from(document.querySelectorAll('.transfer-item'));
+            const el = items.find((x) => { const t = x.querySelector('.transfer-name'); return t && t.textContent.includes(n); });
+            if (!el) return { found: false, bytes: 0, speedText: '', hasDl: false };
+            const bt = (el.querySelector('[data-bytes]') || {}).textContent || '';
+            const m = bt.match(/^\s*([\d.]+)\s*(B|KB|MB|GB)/);
+            const mult = { B: 1, KB: 1024, MB: 1048576, GB: 1073741824 };
+            return { found: true, bytes: m ? Math.round(parseFloat(m[1]) * (mult[m[2]] || 1)) : 0, speedText: (el.querySelector('[data-speed]') || {}).textContent || '', hasDl: !!el.querySelector('[data-dl]') };
+          }, fname);
+        } catch { return { found: false, bytes: 0, speedText: '', hasDl: false }; }
+      };
+      const clearClosedHook = async () => {
+        try {
+          await sender.page.evaluate(() => { const rec = window.__vdsClosedLane; if (rec && rec.orig) { try { RTCDataChannel.prototype.send = rec.orig; } catch {} } window.__vdsClosedLane = null; });
+        } catch {}
+      };
+      let badgePair = [];
+      {
+        const endB = Date.now() + BUDGET.lanes;
+        while (Date.now() < endB) {
+          badgePair = await Promise.all([receiver, sender].map((pp) => badgeCount(pp)));
+          if (badgePair.every((n) => n === 4)) break;
+          await sleep(1000);
+        }
+      }
+      closedEvidence.badgesBefore = badgePair;
+      if (!badgePair.every((n) => n === 4)) throw new Error('trackerClosedLane precondition badges not exact 4 both: ' + JSON.stringify(badgePair));
+      const sizeC = 1024 * 1024 + 40123;
+      const bufC = bufA.subarray(4096, 4096 + sizeC);
+      const nameC = `vdsClosed-${TOK}.bin`;
+      await armFileReader(sender);
+      await sender.page.evaluate(() => {
+        if (window.__vdsClosedLane) return;
+        const orig = RTCDataChannel.prototype.send;
+        const rec = { dc: null, orig };
+        window.__vdsClosedLane = rec;
+        RTCDataChannel.prototype.send = function (data) {
+          const r = orig.call(this, data);
+          try {
+            let n = 0;
+            if (data instanceof ArrayBuffer) n = data.byteLength;
+            else if (ArrayBuffer.isView(data)) n = data.byteLength;
+            if (!rec.dc && n > 1024 && String(this.label || '').startsWith('file-')) rec.dc = this;
+          } catch {}
+          return r;
+        };
+      });
+      await sender.page.setInputFiles('#fileInput', { name: nameC, mimeType: 'application/octet-stream', buffer: bufC });
+      let recvState = { found: false, bytes: 0, speedText: '', hasDl: false };
+      {
+        const endW = Date.now() + BUDGET.files;
+        while (Date.now() < endW) {
+          recvState = await transferState(receiver, nameC);
+          if (recvState.found && recvState.bytes > 0) break;
+          await sleep(500);
+        }
+      }
+      if (!(recvState.found && recvState.bytes > 0)) {
+        await clearClosedHook();
+        await releaseFileReader(sender);
+        throw new Error('trackerClosedLane receiver never showed nonzero bytes for interrupted file; last=' + JSON.stringify(recvState));
+      }
+      const winC = await sendWindow(sender);
+      closedEvidence.nativePacketsBeforeClose = winC ? winC.count : 0;
+      const closeRes = await sender.page.evaluate(async () => {
+        const rec2 = window.__vdsClosedLane;
+        if (!rec2 || !rec2.dc) return { retained: false, wasOpen: false, isFile: false, stateAfter: '' };
+        const dc = rec2.dc;
+        const out = { retained: true, wasOpen: dc.readyState === 'open', isFile: String(dc.label || '').startsWith('file-'), stateAfter: 'open' };
+        try { dc.close(); } catch {}
+        out.stateAfter = dc.readyState;
+        if (out.stateAfter === 'open') {
+          try { await Promise.race([new Promise((res) => dc.addEventListener('close', res, { once: true })), new Promise((res) => setTimeout(res, 2000))]); } catch {}
+          out.stateAfter = dc.readyState;
+        }
+        return out;
+      });
+      closedEvidence.laneRetained = !!closeRes.retained;
+      closedEvidence.laneWasOpen = !!closeRes.wasOpen;
+      closedEvidence.laneClosed = !!(closeRes.retained && closeRes.isFile && (closeRes.stateAfter === 'closed' || closeRes.stateAfter === 'closing'));
+      closedEvidence.laneStateAfter = closeRes.stateAfter || '';
+      await clearClosedHook();
+      await releaseFileReader(sender);
+      if (!closedEvidence.laneClosed || !closedEvidence.laneWasOpen || !(closedEvidence.nativePacketsBeforeClose >= 1)) throw new Error('trackerClosedLane first native file lane not retained/open before close: ' + JSON.stringify(closeRes));
+      let sState = { found: false, bytes: 0, speedText: '', hasDl: false };
+      let rState = { found: false, bytes: 0, speedText: '', hasDl: false };
+      {
+        const endT = Date.now() + BUDGET.files;
+        while (Date.now() < endT) {
+          const pair = await Promise.all([transferState(sender, nameC), transferState(receiver, nameC)]);
+          sState = pair[0]; rState = pair[1];
+          if (isDoneText(sState.speedText) || (isFailedText(sState.speedText) && isFailedText(rState.speedText))) break;
+          await sleep(700);
+        }
+      }
+      closedEvidence.senderSpeed = sState.speedText;
+      closedEvidence.receiverSpeed = rState.speedText;
+      closedEvidence.senderFailed = isFailedText(sState.speedText);
+      closedEvidence.receiverFailed = isFailedText(rState.speedText);
+      closedEvidence.senderSuccessClaimed = isDoneText(sState.speedText);
+      closedEvidence.receiverSuccessClaimed = isDoneText(rState.speedText);
+      closedEvidence.receiverHasDownload = !!rState.hasDl;
+      if (!closedEvidence.senderFailed || !closedEvidence.receiverFailed || closedEvidence.senderSuccessClaimed || closedEvidence.receiverSuccessClaimed || closedEvidence.receiverHasDownload) {
+        throw new Error('trackerClosedLane interrupted transfer not terminally Failed on both ends; senderSpeed=' + JSON.stringify(sState.speedText) + ' receiverSpeed=' + JSON.stringify(rState.speedText) + ' receiverHasDownload=' + closedEvidence.receiverHasDownload);
+      }
+      const sizeD = 200 * 1024 + 777;
+      const bufD = makeBuf(sizeD, 123);
+      const nameD = `vdsAgain-${TOK}.bin`;
+      await sender.page.setInputFiles('#fileInput', { name: nameD, mimeType: 'application/octet-stream', buffer: bufD });
+      let readyD = false;
+      {
+        const endR = Date.now() + BUDGET.files;
+        while (Date.now() < endR) {
+          if (await rowReady(receiver, nameD)) { readyD = true; break; }
+          await sleep(800);
+        }
+      }
+      if (!readyD) throw new Error('trackerClosedLane recovery file download row never ready');
+      const dlPromise = receiver.page.waitForEvent('download', { timeout: 15000 });
+      await receiver.page.locator('.transfer-item', { hasText: nameD }).locator('[data-dl]').first().click();
+      const dl = await dlPromise;
+      const savePath = path.join(dlDir, 'P1-' + nameD);
+      await dl.saveAs(savePath);
+      const got = await fs.readFile(savePath);
+      closedEvidence.recovery = { size: sizeD, actualSize: got.length, match: got.length === sizeD && sha256(got) === sha256(bufD) };
+      if (!closedEvidence.recovery.match) throw new Error('trackerClosedLane recovery file hash/size mismatch');
+      const nameZ = `vdsZero-${TOK}.bin`;
+      await sender.page.setInputFiles('#fileInput', { name: nameZ, mimeType: 'application/octet-stream', buffer: Buffer.alloc(0) });
+      let readyZ = false;
+      {
+        const endZ = Date.now() + BUDGET.files;
+        while (Date.now() < endZ) {
+          if (await rowReady(receiver, nameZ)) { readyZ = true; break; }
+          await sleep(800);
+        }
+      }
+      if (!readyZ) throw new Error('trackerClosedLane zero-byte file download row never ready');
+      const dlZPromise = receiver.page.waitForEvent('download', { timeout: 15000 });
+      await receiver.page.locator('.transfer-item', { hasText: nameZ }).locator('[data-dl]').first().click();
+      const dlZ = await dlZPromise;
+      const saveZPath = path.join(dlDir, 'P1-' + nameZ);
+      await dlZ.saveAs(saveZPath);
+      const gotZ = await fs.readFile(saveZPath);
+      closedEvidence.zeroByte = { size: 0, actualSize: gotZ.length, match: gotZ.length === 0 };
+      if (!closedEvidence.zeroByte.match) throw new Error('trackerClosedLane zero-byte download size mismatch');
+      log('trackerClosedLane PASS', JSON.stringify(closedEvidence));
+    }
+  }
+
+const makeBuf = (size, seed) => { const b = Buffer.alloc(size); for (let i = 0; i < size; i++) b[i] = (i * 31 + seed + ((i >> 12) & 31)) & 255; return b; };
 // ---------------- main ----------------
 let phase = 'init';
 let doneLabel = 'PASS 4-way mixed media + concurrent files';
@@ -1095,6 +1449,10 @@ try {
     await createParticipant(2, null);
     await createParticipant(3, null);
     await createParticipant(4, null);
+  } else if (TRACKER_ONLY) {
+    log('launch', 'starting 2 separate Chrome processes (tracker-only: P1 receiver, P2 sender with magenta capture target)');
+    await createParticipant(1, null);
+    await createParticipant(2, 'magenta');
   } else {
     log('launch', `starting 4 separate Chrome processes (${LIVE ? 'live app' : 'local workspace'}; fake camera TEST INPUT; native tab capture for screens)`);
     await createParticipant(1, null);
@@ -1119,6 +1477,12 @@ try {
       evidence.phases.fileFanout = (await runFileFanout({ parts, baseUrl, relayUrl, scratchDir })) || { ok: true };
       log('file-fanout', 'PASS file fanout scenario');
     }
+  } else if (TRACKER_ONLY) {
+    phase = 'tracker-only';
+    doneLabel = 'PASS tracker-only two-peer gate';
+    // Same buffer builder as the full flow; long enough for the closed-lane slice.
+    const bufA = makeBuf(4096 + 1024 * 1024 + 40123 + 1024, 17);
+    await runTrackerStage({ parts: parts.slice(0, 2), bufA, baseUrl, relayUrl, dlDir, createParticipant, trackerOnly: true });
   } else {
   phase = 'entry';
   const p1 = parts[0];
@@ -1391,12 +1755,6 @@ try {
   }
   const frames2 = await waitFramesAdvance(BUDGET.frames * 2, true, 'stage2');
   if (!markersOk(frames2.cur)) throw new Error('stage2 screen markers lost during continued mixed playback');
-  const summarizeCap = (arr) => {
-    const oks = (arr || []).filter((c) => c.api === 'native-getDisplayMedia' && c.ok && c.displaySurface === 'browser');
-    if (!oks.length) return { api: 'native-getDisplayMedia', ok: false, browserSurfaceTracks: 0, attempts: (arr || []).filter((c) => c.api === 'native-getDisplayMedia').map((c) => sanitize(c.error || c.displaySurface || 'no-browser-surface')) };
-    const c = oks[oks.length - 1];
-    return { api: 'native tab getDisplayMedia (auto-select-by-title)', ok: true, browserSurfaceTracks: oks.length, w: c.w, h: c.h, displaySurface: c.displaySurface };
-  };
   const cap3 = summarizeCap(await capturesOf(parts[2]));
   const cap4 = summarizeCap(await capturesOf(parts[3]));
   evidence.phases.stage2 = {
@@ -1418,7 +1776,6 @@ try {
   const sizeB = 3 * 1024 * 1024 + 54321;
   const nameA = `vdsA-${TOK}.bin`;
   const nameB = `vdsB-${TOK}.bin`;
-  const makeBuf = (size, seed) => { const b = Buffer.alloc(size); for (let i = 0; i < size; i++) b[i] = (i * 31 + seed + ((i >> 12) & 31)) & 255; return b; };
   const bufA = makeBuf(sizeA, 17); const bufB = makeBuf(sizeB, 91);
   const pathA = path.join(scratchDir, nameA); const pathB = path.join(scratchDir, nameB);
   await fs.writeFile(pathA, bufA); await fs.writeFile(pathB, bufB);
@@ -1459,6 +1816,11 @@ try {
   if (!exactActive(preFrames)) throw new Error('stage3 precondition: mixed media not exactly 3 active remote tiles on every participant');
   await Promise.all([armFileReader(parts[0]), armFileReader(parts[1])]);
   const dispatchDeadline = Date.now() + BUDGET.files;
+  // No forced automatic save for ordinary files: count Playwright download
+  // events BEFORE the sender submits and require zero until each recipient's
+  // completed row button is clicked below.
+  const autoDl = parts.map(() => 0);
+  parts.forEach((p, i) => p.page.on('download', () => { autoDl[i]++; }));
   const enq = await Promise.allSettled([
     parts[0].page.setInputFiles('#fileInput', pathA),
     parts[1].page.setInputFiles('#fileInput', pathB)
@@ -1555,6 +1917,12 @@ try {
   for (const d of deliveries) {
     const rec = parts[d.recipientIdx];
     const exp = expected[d.key];
+    // Race-free no-auto observation: downloads were counted from before the
+    // send; assert NONE happened for this recipient beyond its own earlier
+    // explicit clicks, then arm Playwright and click the real row button.
+    const before = autoDl[d.recipientIdx];
+    const clicked = results.filter((x) => x.recipient === 'P' + (d.recipientIdx + 1)).length;
+    if (before !== clicked) throw new Error(`stage3 ${'P' + (d.recipientIdx + 1)} auto-saved ${before - clicked} ordinary file(s) before any click`);
     const dlPromise = rec.page.waitForEvent('download', { predicate: (dl) => dl.suggestedFilename() === exp.name, timeout: 15000 });
     await rec.page.locator('.transfer-item', { hasText: exp.name }).locator('[data-dl]').first().click();
     const dl = await dlPromise;
@@ -1587,6 +1955,44 @@ try {
   const flow = await Promise.all(parts.map((p) => fileFlow(p)));
   evidence.phases.stage3.fileFlowThisRun = flow;
   if (!flow.every((f) => f.sent + f.received > 0)) throw new Error('stage3 a participant saw no file-lane traffic this run');
+  // Ordinary (non-chat) oversize precheck (#9): a File above the receive cap
+  // is rejected up front with the consumer-visible toast and no transfer row,
+  // while a small file from the same batch still transfers normally. The
+  // oversize twin is a tiny Blob with a shadowed `size` (no big allocation).
+  {
+    const sender = parts[0];
+    const receiver = parts[1];
+    const smallName = `vdsSmall-${TOK}.bin`;
+    const smallBuf = Buffer.alloc(5 * 1024 + 17, 9);
+    const rowsBefore = await receiver.page.locator('#transferList .transfer-item').count();
+    await sender.page.evaluate(({ smallName }) => {
+      const small = new File([new Uint8Array(5 * 1024 + 17).fill(9)], smallName, { type: 'application/octet-stream' });
+      const fake = new File([new Uint8Array(64)], 'vdsOversize.bin', { type: 'application/octet-stream' });
+      Object.defineProperty(fake, 'size', { value: 512 * 1024 * 1024 + 1 });
+      const dt = new DataTransfer();
+      dt.items.add(fake);
+      dt.items.add(small);
+      const input = document.getElementById('fileInput');
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }, { smallName });
+    await sender.page.locator('.toast').filter({ hasText: /File too large|文件过大/ })
+      .waitFor({ state: 'visible', timeout: 10000 });
+    const smallRow = receiver.page.locator('.transfer-item', { hasText: smallName }).first();
+    await smallRow.locator('[data-dl]').waitFor({ state: 'attached', timeout: 30000 });
+    const oversizeRows = await receiver.page.locator('#transferList .transfer-item', { hasText: 'vdsOversize.bin' }).count();
+    if (oversizeRows !== 0) throw new Error(`ordinary oversize precheck leaked ${oversizeRows} transfer row(s)`);
+    const pending = receiver.page.waitForEvent('download', { predicate: (dl) => dl.suggestedFilename() === smallName, timeout: 20000 });
+    await smallRow.locator('[data-dl]').first().click();
+    const dlSmall = await pending;
+    const savedSmall = path.join(dlDir, 'P2-' + smallName);
+    await dlSmall.saveAs(savedSmall);
+    const gotSmall = await fs.readFile(savedSmall);
+    if (gotSmall.length !== smallBuf.length || sha256(gotSmall) !== sha256(smallBuf)) throw new Error('ordinary oversize precheck: small file bytes/hash mismatch');
+    evidence.phases.ordinaryOversize = { rowsBefore, oversizeRows, smallOk: true };
+    log('file-oversize', 'PASS ordinary oversize rejected up front; small file still transferred');
+  }
+
   // Transport-security gate: with 4 participants each page holds 3 media
   // PCs (ctrl + A/V) + 3 file PCs (4 lanes each) = 6 PCs / 15 data-channels.
   // Every one must report DTLS 'connected' before its bytes are trusted;
@@ -1765,27 +2171,56 @@ try {
     log('leave-cleanup', 'PASS leave revoked all blob URLs and cleared transfer rows');
   }
 
-  // CSP regression: no third-party font requests; inline-script hash enforced.
+  // CSP regression: no third-party font requests; scripts are same-origin
+  // external files only (no inline executable), and the policy keeps the
+  // effective controls. `frame-ancestors` is ignored in a meta policy and
+  // must not be advertised there.
   {
-    const cspOk = await parts[0].page.evaluate(() => {
+    const csp = await parts[0].page.evaluate(() => {
       const meta = document.querySelector('meta[http-equiv="Content-Security-Policy"]');
+      const content = meta ? meta.getAttribute('content') || '' : '';
+      const scripts = Array.from(document.querySelectorAll('script'));
+      const appScript = scripts.find((s) => s.src && new URL(s.src, location.href).pathname.endsWith('/app.js'));
+      const cssLink = Array.from(document.querySelectorAll('link[rel="stylesheet"]'))
+        .find((l) => new URL(l.href, location.href).pathname.endsWith('/styles.css'));
+      const cssHref = cssLink ? new URL(cssLink.href, location.href) : null;
       return {
         hasMeta: !!meta,
-        content: meta ? meta.getAttribute('content') || '' : '',
+        content,
         fontLinks: document.querySelectorAll('link[href*="fonts.googleapis"], link[href*="fonts.gstatic"]').length,
+        inlineScripts: scripts.filter((s) => !s.src).length,
+        scriptSrcs: scripts.filter((s) => s.src).map((s) => new URL(s.src, location.href).href),
+        externalApp: !!appScript && new URL(appScript.src, location.href).origin === location.origin,
+        externalCss: !!cssHref && cssHref.origin === location.origin,
+        // CSS really applied: the stylesheet is loaded and its rules readable.
+        cssApplied: !!cssHref && Array.from(document.styleSheets).some((sheet) => {
+          if (sheet.href !== cssHref.href) return false;
+          try { return sheet.cssRules.length > 0; } catch { return false; }
+        }),
       };
     });
-    const inlineScript = await parts[0].page.evaluate(() => {
-      const scripts = Array.from(document.querySelectorAll('script:not([src])'));
-      return scripts.length ? scripts[scripts.length - 1].textContent : '';
-    });
-    const expectedHash = 'sha256-' + createHash('sha256').update(inlineScript, 'utf8').digest('base64');
-    const hashOk = !!inlineScript && cspOk.content.includes(`'${expectedHash}'`);
-    evidence.phases.csp = { hasMeta: cspOk.hasMeta, fontLinks: cspOk.fontLinks, scriptHashPresent: hashOk, scriptHashExact: hashOk };
-    if (!cspOk.hasMeta || cspOk.fontLinks !== 0 || !hashOk) {
-      throw new Error('csp: missing policy / font links remain / hash missing: ' + JSON.stringify({ fontLinks: cspOk.fontLinks, hashOk }));
-    }
-    log('csp', 'PASS CSP meta present, zero font links, exact inline-script hash matches');
+    const hashLeft = /sha256-/.test(csp.content);
+    const frameAncestors = /frame-ancestors/.test(csp.content);
+    const sameOriginScript = /(?:^|;\s*)script-src 'self'(?:;|$)/.test(csp.content);
+    const keepsControls = ["default-src 'none'", "style-src 'self' 'unsafe-inline'", "font-src 'self'", "base-uri 'self'", "form-action 'self'"]
+      .every((part) => csp.content.includes(part));
+    // Production smoke (LIVE) runs against the DEPLOYED revision, which may
+    // predate the external JS/CSS split (inline script + meta frame-ancestors):
+    // it asserts only what was already true there - a CSP meta is present and
+    // no third-party font links - and records the new shape as evidence.
+    // Push/PR (local build) keep the strict assertion.
+    const strictOk = csp.hasMeta && csp.fontLinks === 0 && csp.inlineScripts === 0 && csp.externalApp && csp.externalCss
+      && csp.cssApplied && !hashLeft && !frameAncestors && sameOriginScript && keepsControls;
+    const smokeOk = csp.hasMeta && csp.fontLinks === 0;
+    const ok = LIVE ? smokeOk : strictOk;
+    evidence.phases.csp = {
+      hasMeta: csp.hasMeta, fontLinks: csp.fontLinks, inlineScripts: csp.inlineScripts,
+      scriptSrcs: csp.scriptSrcs, externalApp: csp.externalApp, externalCss: csp.externalCss,
+      cssApplied: csp.cssApplied,
+      hashLeft, frameAncestors, sameOriginScript, keepsControls,
+    };
+    if (!ok) throw new Error('csp: ' + JSON.stringify(evidence.phases.csp));
+    log('csp', 'PASS CSP meta present, zero font links, same-origin external JS/CSS, no inline script/hash, no meta frame-ancestors');
   }
   phase = 'stats';
   const iceAll = await Promise.all(parts.map((p) => iceCounts(p)));
@@ -1794,251 +2229,10 @@ try {
   evidence.icePairTypeCounts = iceTotals;
   evidence.pcCountsObserved = iceAll.map((x) => x.pcs);
 
-  // Appended regression (local only): two-peer Tracker camera->screen->camera
-  // switching in one room, reusing P1 (receiver) + P3 (sender, magenta tab).
   if (!LIVE) {
-    phase = 'tracker-switch';
-    // Abrupt-departure leg above closed P3's original page+browser (its
-    // assertion already passed/stored evidence; stats above tolerated the
-    // closed page). Tracker-switch reuses parts[2] as sender, so replace it
-    // with a fresh magenta-capture participant before any page use.
-    const sender = await createParticipant(3, 'magenta'), receiver = parts[0];
-    const switchEvidence = { steps: {} };
-    evidence.phases.trackerSwitch = switchEvidence;
-    // Fresh navigations into a new tracker room (persistent contexts/pages).
-    await receiver.page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await receiver.page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
-    try { await receiver.page.evaluate((url) => { try { localStorage.setItem('v_donz_si_trackers_v2', JSON.stringify([url])); } catch {} }, relayUrl); } catch {}
-    await receiver.page.selectOption('#signalSelect', 'tracker');
-    await receiver.page.click('#startPushBtn');
-    await receiver.page.waitForFunction(() => {
-      const el = document.querySelector('#meetingUrlInput');
-      return el && el.value && el.value.length > 10;
-    }, null, { timeout: 20000 });
-    const switchUrl = await receiver.page.inputValue('#meetingUrlInput');
-    await sender.page.goto(switchUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    for (const pp of [receiver, sender]) {
-      await pp.page.waitForSelector('#btnStartCam', { state: 'visible', timeout: 30000 });
-      await pp.page.selectOption('#selResolution', '1280x720');
-      await pp.page.selectOption('#selFps', '30');
-    }
-    const snapRemote = async (pp, markers) => (await snapshot(pp, markers)).remote[0] || null;
-    const waitAdvancing = async (pp, markers, label, fromFrames) => {
-      const endW = Date.now() + 25000; let last = null;
-      while (Date.now() < endW) {
-        last = await snapRemote(pp, markers);
-        if (last && last.w > 0 && last.frames >= (fromFrames || 0) + 8) return last;
-        await sleep(700);
-      }
-      throw new Error('trackerSwitch ' + label + ' advancing timeout; last=' + JSON.stringify(last));
-    };
-    const waitMarker = async (pp, key, label) => {
-      const endW = Date.now() + 25000; let last = null;
-      while (Date.now() < endW) {
-        last = await snapRemote(pp, true);
-        if (last && last[key] > 0.35) return last;
-        await sleep(700);
-      }
-      throw new Error('trackerSwitch ' + label + ' marker timeout; last=' + JSON.stringify(last));
-    };
-    const srcCheck = async (label) => {
-      const src = await mediaSenderSource(sender);
-      switchEvidence.steps[label] = src;
-      if (!src.sameSource || !src.localLive) throw new Error('trackerSwitch ' + label + ' sender track does not match local preview: ' + JSON.stringify(src));
-      return src;
-    };
-
-    await Promise.all([
-      receiver.page.click('#btnStartCam', { timeout: 20000 }),
-      sender.page.click('#btnStartCam', { timeout: 20000 })
-    ]);
-    const camRecv = await waitAdvancing(receiver, false, 'camera', 0);
-    switchEvidence.steps.camera = { dims: camRecv.w + 'x' + camRecv.h, presented: camRecv.frames };
-    switchEvidence.steps.cameraSource = await srcCheck('cameraSource');
-
-    await sender.page.click('#btnStartScreen', { timeout: 20000 });
-    let localMagenta = 0;
-    {
-      const endW = Date.now() + 20000;
-      while (Date.now() < endW) {
-        const lm = await snapshot(sender, true);
-        localMagenta = lm.local ? lm.local.magenta : 0;
-        if (localMagenta > 0.35) break;
-        await sleep(500);
-      }
-    }
-    const screen = switchEvidence.steps.screen = { capture: summarizeCap(await capturesOf(sender)), localMagenta };
-    if (!screen.capture.ok) throw new Error('trackerSwitch screen capture not native browser-surface: ' + JSON.stringify(screen.capture));
-    if (!(localMagenta > 0.35)) throw new Error('trackerSwitch local preview is not magenta before judging receiver (frac=' + localMagenta + ')');
-    await sender.page.bringToFront();
-    const screenRecv = await waitMarker(receiver, 'magenta', 'screen');
-    const screenAdv = await waitAdvancing(receiver, true, 'screen', screenRecv.frames);
-    Object.assign(screen, { receiverMagenta: screenAdv.magenta, dims: screenAdv.w + 'x' + screenAdv.h, frameDelta: screenAdv.frames - screenRecv.frames, source: await srcCheck('screenSource') });
-
-    await sender.page.click('#btnStartCam', { timeout: 20000 });
-    const camBack = await waitAdvancing(receiver, true, 'camera-return', screenAdv.frames);
-    if (!(camBack.magenta <= 0.35)) throw new Error('trackerSwitch camera return still shows stale magenta (frac=' + camBack.magenta + ')');
-    switchEvidence.steps.cameraBack = { dims: camBack.w + 'x' + camBack.h, magenta: camBack.magenta, frameDelta: camBack.frames - screenAdv.frames, source: await srcCheck('cameraBackSource') };
-    log('trackerSwitch PASS', JSON.stringify(switchEvidence.steps));
-    // Appended regression (local only): closing the first real file lane
-    // mid-transfer must fail terminally on both ends, not fake success.
-    phase = 'tracker-closed-lane';
-    {
-      const closedEvidence = { badgesBefore: null, laneRetained: false, laneWasOpen: false, laneClosed: false, nativePacketsBeforeClose: 0, senderSpeed: '', receiverSpeed: '', senderFailed: false, receiverFailed: false, senderSuccessClaimed: false, receiverSuccessClaimed: false, receiverHasDownload: false, recovery: null };
-      evidence.phases.trackerClosedLane = closedEvidence;
-      const isFailedText = (s) => /Failed|传输失败/.test(s || '');
-      const isDoneText = (s) => /完成|Done/.test(s || '');
-      const transferState = async (pp, fname) => {
-        try {
-          return await pp.page.evaluate((n) => {
-            const items = Array.from(document.querySelectorAll('.transfer-item'));
-            const el = items.find((x) => { const t = x.querySelector('.transfer-name'); return t && t.textContent.includes(n); });
-            if (!el) return { found: false, bytes: 0, speedText: '', hasDl: false };
-            const bt = (el.querySelector('[data-bytes]') || {}).textContent || '';
-            const m = bt.match(/^\s*([\d.]+)\s*(B|KB|MB|GB)/);
-            const mult = { B: 1, KB: 1024, MB: 1048576, GB: 1073741824 };
-            return { found: true, bytes: m ? Math.round(parseFloat(m[1]) * (mult[m[2]] || 1)) : 0, speedText: (el.querySelector('[data-speed]') || {}).textContent || '', hasDl: !!el.querySelector('[data-dl]') };
-          }, fname);
-        } catch { return { found: false, bytes: 0, speedText: '', hasDl: false }; }
-      };
-      const clearClosedHook = async () => {
-        try {
-          await sender.page.evaluate(() => { const rec = window.__vdsClosedLane; if (rec && rec.orig) { try { RTCDataChannel.prototype.send = rec.orig; } catch {} } window.__vdsClosedLane = null; });
-        } catch {}
-      };
-      let badgePair = [];
-      {
-        const endB = Date.now() + BUDGET.lanes;
-        while (Date.now() < endB) {
-          badgePair = await Promise.all([receiver, sender].map((pp) => badgeCount(pp)));
-          if (badgePair.every((n) => n === 4)) break;
-          await sleep(1000);
-        }
-      }
-      closedEvidence.badgesBefore = badgePair;
-      if (!badgePair.every((n) => n === 4)) throw new Error('trackerClosedLane precondition badges not exact 4 both: ' + JSON.stringify(badgePair));
-      const sizeC = 1024 * 1024 + 40123;
-      const bufC = bufA.subarray(4096, 4096 + sizeC);
-      const nameC = `vdsClosed-${TOK}.bin`;
-      await armFileReader(sender);
-      await sender.page.evaluate(() => {
-        if (window.__vdsClosedLane) return;
-        const orig = RTCDataChannel.prototype.send;
-        const rec = { dc: null, orig };
-        window.__vdsClosedLane = rec;
-        RTCDataChannel.prototype.send = function (data) {
-          const r = orig.call(this, data);
-          try {
-            let n = 0;
-            if (data instanceof ArrayBuffer) n = data.byteLength;
-            else if (ArrayBuffer.isView(data)) n = data.byteLength;
-            if (!rec.dc && n > 1024 && String(this.label || '').startsWith('file-')) rec.dc = this;
-          } catch {}
-          return r;
-        };
-      });
-      await sender.page.setInputFiles('#fileInput', { name: nameC, mimeType: 'application/octet-stream', buffer: bufC });
-      let recvState = { found: false, bytes: 0, speedText: '', hasDl: false };
-      {
-        const endW = Date.now() + BUDGET.files;
-        while (Date.now() < endW) {
-          recvState = await transferState(receiver, nameC);
-          if (recvState.found && recvState.bytes > 0) break;
-          await sleep(500);
-        }
-      }
-      if (!(recvState.found && recvState.bytes > 0)) {
-        await clearClosedHook();
-        await releaseFileReader(sender);
-        throw new Error('trackerClosedLane receiver never showed nonzero bytes for interrupted file; last=' + JSON.stringify(recvState));
-      }
-      const winC = await sendWindow(sender);
-      closedEvidence.nativePacketsBeforeClose = winC ? winC.count : 0;
-      const closeRes = await sender.page.evaluate(async () => {
-        const rec2 = window.__vdsClosedLane;
-        if (!rec2 || !rec2.dc) return { retained: false, wasOpen: false, isFile: false, stateAfter: '' };
-        const dc = rec2.dc;
-        const out = { retained: true, wasOpen: dc.readyState === 'open', isFile: String(dc.label || '').startsWith('file-'), stateAfter: 'open' };
-        try { dc.close(); } catch {}
-        out.stateAfter = dc.readyState;
-        if (out.stateAfter === 'open') {
-          try { await Promise.race([new Promise((res) => dc.addEventListener('close', res, { once: true })), new Promise((res) => setTimeout(res, 2000))]); } catch {}
-          out.stateAfter = dc.readyState;
-        }
-        return out;
-      });
-      closedEvidence.laneRetained = !!closeRes.retained;
-      closedEvidence.laneWasOpen = !!closeRes.wasOpen;
-      closedEvidence.laneClosed = !!(closeRes.retained && closeRes.isFile && (closeRes.stateAfter === 'closed' || closeRes.stateAfter === 'closing'));
-      closedEvidence.laneStateAfter = closeRes.stateAfter || '';
-      await clearClosedHook();
-      await releaseFileReader(sender);
-      if (!closedEvidence.laneClosed || !closedEvidence.laneWasOpen || !(closedEvidence.nativePacketsBeforeClose >= 1)) throw new Error('trackerClosedLane first native file lane not retained/open before close: ' + JSON.stringify(closeRes));
-      let sState = { found: false, bytes: 0, speedText: '', hasDl: false };
-      let rState = { found: false, bytes: 0, speedText: '', hasDl: false };
-      {
-        const endT = Date.now() + BUDGET.files;
-        while (Date.now() < endT) {
-          const pair = await Promise.all([transferState(sender, nameC), transferState(receiver, nameC)]);
-          sState = pair[0]; rState = pair[1];
-          if (isDoneText(sState.speedText) || (isFailedText(sState.speedText) && isFailedText(rState.speedText))) break;
-          await sleep(700);
-        }
-      }
-      closedEvidence.senderSpeed = sState.speedText;
-      closedEvidence.receiverSpeed = rState.speedText;
-      closedEvidence.senderFailed = isFailedText(sState.speedText);
-      closedEvidence.receiverFailed = isFailedText(rState.speedText);
-      closedEvidence.senderSuccessClaimed = isDoneText(sState.speedText);
-      closedEvidence.receiverSuccessClaimed = isDoneText(rState.speedText);
-      closedEvidence.receiverHasDownload = !!rState.hasDl;
-      if (!closedEvidence.senderFailed || !closedEvidence.receiverFailed || closedEvidence.senderSuccessClaimed || closedEvidence.receiverSuccessClaimed || closedEvidence.receiverHasDownload) {
-        throw new Error('trackerClosedLane interrupted transfer not terminally Failed on both ends; senderSpeed=' + JSON.stringify(sState.speedText) + ' receiverSpeed=' + JSON.stringify(rState.speedText) + ' receiverHasDownload=' + closedEvidence.receiverHasDownload);
-      }
-      const sizeD = 200 * 1024 + 777;
-      const bufD = makeBuf(sizeD, 123);
-      const nameD = `vdsAgain-${TOK}.bin`;
-      await sender.page.setInputFiles('#fileInput', { name: nameD, mimeType: 'application/octet-stream', buffer: bufD });
-      let readyD = false;
-      {
-        const endR = Date.now() + BUDGET.files;
-        while (Date.now() < endR) {
-          if (await rowReady(receiver, nameD)) { readyD = true; break; }
-          await sleep(800);
-        }
-      }
-      if (!readyD) throw new Error('trackerClosedLane recovery file download row never ready');
-      const dlPromise = receiver.page.waitForEvent('download', { timeout: 15000 });
-      await receiver.page.locator('.transfer-item', { hasText: nameD }).locator('[data-dl]').first().click();
-      const dl = await dlPromise;
-      const savePath = path.join(dlDir, 'P1-' + nameD);
-      await dl.saveAs(savePath);
-      const got = await fs.readFile(savePath);
-      closedEvidence.recovery = { size: sizeD, actualSize: got.length, match: got.length === sizeD && sha256(got) === sha256(bufD) };
-      if (!closedEvidence.recovery.match) throw new Error('trackerClosedLane recovery file hash/size mismatch');
-      const nameZ = `vdsZero-${TOK}.bin`;
-      await sender.page.setInputFiles('#fileInput', { name: nameZ, mimeType: 'application/octet-stream', buffer: Buffer.alloc(0) });
-      let readyZ = false;
-      {
-        const endZ = Date.now() + BUDGET.files;
-        while (Date.now() < endZ) {
-          if (await rowReady(receiver, nameZ)) { readyZ = true; break; }
-          await sleep(800);
-        }
-      }
-      if (!readyZ) throw new Error('trackerClosedLane zero-byte file download row never ready');
-      const dlZPromise = receiver.page.waitForEvent('download', { timeout: 15000 });
-      await receiver.page.locator('.transfer-item', { hasText: nameZ }).locator('[data-dl]').first().click();
-      const dlZ = await dlZPromise;
-      const saveZPath = path.join(dlDir, 'P1-' + nameZ);
-      await dlZ.saveAs(saveZPath);
-      const gotZ = await fs.readFile(saveZPath);
-      closedEvidence.zeroByte = { size: 0, actualSize: gotZ.length, match: gotZ.length === 0 };
-      if (!closedEvidence.zeroByte.match) throw new Error('trackerClosedLane zero-byte download size mismatch');
-      log('trackerClosedLane PASS', JSON.stringify(closedEvidence));
-    }
+    await runTrackerStage({ parts, bufA, baseUrl, relayUrl, dlDir, createParticipant, trackerOnly: false });
   }
-  if (!LIVE) {
+  if (!LIVE && !MEETING_ONLY) {
     phase = 'chat';
     const { runChatScenario } = await import('./chat.e2e.mjs');
     evidence.phases.chat = (await runChatScenario({ parts: parts.slice(0, 3), baseUrl })) || { ok: true };

@@ -65,7 +65,7 @@ function startStaticServer() {
     try {
       const url = new URL(req.url, 'http://127.0.0.1');
       const rel = url.pathname === '/' ? '/index.html' : url.pathname;
-      const allowed = rel === '/index.html' || rel === '/i18n.js' || rel === '/signaling.js' || rel.startsWith('/vendor/');
+      const allowed = rel === '/index.html' || rel === '/i18n.js' || rel === '/signaling.js' || rel === '/manual-code.js' || rel === '/app.js' || rel === '/styles.css' || rel.startsWith('/vendor/');
       if (!allowed) { res.writeHead(404); return res.end(); }
       const file = path.normalize(path.join(REPO_ROOT, rel));
       if (!file.startsWith(REPO_ROOT)) { res.writeHead(403); return res.end(); }
@@ -466,6 +466,42 @@ try {
     await waitNumber(r.page, '#peerCountLabel', 0, 'O1 replay member left');
   }
 
+  // ---------- O3: leaving a room detaches logically at once ----------
+  // A ctrl frame from the OLD room arriving after a new room was entered
+  // must not resurrect the old peer/room state; the bounded peer-leave flush
+  // (150ms) may keep the transport draining, but the logical detach is
+  // immediate. Observed only through public UI + real channels.
+  {
+    const roomOld = `chatord-3a-${TOK}`;
+    const roomNew = `chatord-3b-${TOK}`;
+    // D and L pair in the OLD room first.
+    await enter(d.page, url('push', roomOld), `D3-${TOK}`);
+    await enter(l.page, url('view', roomOld), `L3-${TOK}`);
+    await waitNumber(d.page, '#peerCountLabel', 1, 'O3 old room paired on D');
+    await waitNumber(l.page, '#peerCountLabel', 1, 'O3 old room paired on L');
+    // L leaves the old room and immediately enters a NEW room.
+    await l.page.locator('#leaveRoomBtn').click();
+    await enter(l.page, url('view', roomNew), `L3-${TOK}`);
+    await waitNumber(l.page, '#peerCountLabel', 0, 'O3 new room starts with zero remote peers');
+    // D stays in the OLD room and keeps chatting: those frames must NOT
+    // appear in L's NEW room (cross-room ctrl isolation).
+    const oldText = `ord3-old-${TOK}`;
+    await send(d.page, oldText);
+    await sleep(2500);
+    assert((await textCount(l.page, oldText)) === 0, 'O3 old-room chat leaked into the new room');
+    assert((await l.page.locator('#chatList .chat-msg').count()) === 0, 'O3 new room chat list must stay empty');
+    // And the reverse direction: L's new-room message never reaches D's old room.
+    const newText = `ord3-new-${TOK}`;
+    await send(l.page, newText);
+    await sleep(2500);
+    assert((await textCount(d.page, newText)) === 0, 'O3 new-room chat leaked into the old room');
+    log('O3', 'PASS cross-room ctrl frames isolated after immediate leave/re-enter');
+    // D joins the new room so the O2 arm can reuse both pages cleanly.
+    await d.page.goto(url('push', roomNew), { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await d.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+    await waitNumber(d.page, '#peerCountLabel', 1, 'O3 D re-paired in the new room');
+  }
+
   // ---------------- O2: ctrl file-done BEFORE the LAST binary chunk ---------
   // Receiver-side hold at the app-handler entry, installed by a context
   // addInitScript BEFORE navigation. Two channel hooks:
@@ -750,8 +786,156 @@ try {
     }
   }
 
+  // A provisional peer binding cannot accept a chat file. With only this
+  // pair in the room, bidirectional live chat also proves that both current
+  // ctrl channels work. Require file lanes separately before selecting bytes.
+  async function waitAttachmentPair(a, b, marker) {
+    await Promise.all([a, b].map((page) => waitNumber(page, '#fileChannelStatus', 4, `${marker}: four ready lanes`)));
+    await send(a, `${marker}-a`);
+    await waitText(b, `${marker}-a`, 1, `${marker}: A chat reaches B`);
+    await send(b, `${marker}-b`);
+    await waitText(a, `${marker}-b`, 1, `${marker}: B chat reaches A`);
+  }
+
+  // ---------- O5: early ACK + the immediately next history attachment ----------
+  // An ACK that arrives before the donor starts waiting must remain effective:
+  // the next attachment in the serialized replay must not stall for the first
+  // attachment's 30s timeout. Verify both real ACKs, timings and download hashes.
+  {
+    const room = `chatord-5-${TOK}`;
+    const names = [`ord5-a-${TOK}.bin`, `ord5-b-${TOK}.bin`];
+    const fixtures = [Buffer.alloc(64 * 1024 + 3), Buffer.alloc(128 * 1024 + 9)];
+    fixtures.forEach((f, i) => { for (let j = 0; j < f.length; j++) f[j] = (j * (11 + i) + 3) & 255; });
+    const hashes = fixtures.map(sha256);
+    const cap = `ord5 ${TOK}`;
+    // D sends BOTH attachments live to L first, so both are retained.
+    await enter(d.page, url('push', room), `D5-${TOK}`);
+    await enter(l.page, url('view', room), `L5-${TOK}`);
+    await waitNumber(d.page, '#peerCountLabel', 1, 'O5 donor sees member');
+    await waitAttachmentPair(d.page, l.page, `ord5-ready-${TOK}`);
+    for (let i = 0; i < 2; i++) {
+      await d.page.fill('#chatInput', `${cap} ${i}`);
+      await d.page.setInputFiles('#chatFileInput', { name: names[i], mimeType: 'application/octet-stream', buffer: fixtures[i] });
+      await waitText(l.page, `${cap} ${i}`, 1, `O5 live card ${i} reached member`);
+      // The fixture must actually reach Done/downloadable on the member
+      // before the replay member joins (no false absent bytes).
+      await until(async () => {
+        const s = await cardState(l.page, names[i]);
+        return s && s.dlVisible && (/Done/i.test(s.status) || s.status.includes('完成')) ? s : null;
+      }, `O5 live card ${i} reached Done on member`, 40000);
+    }
+    // Hash-only room changes reuse R's O2 document. Install before joining,
+    // but filter at send time, when the URL identifies the actual room.
+    function observeReplayAcks(targetHash) {
+      const acks = window.__ordReplayAcks = [];
+      const send = RTCDataChannel.prototype.send;
+      RTCDataChannel.prototype.send = function (data) {
+        const result = send.call(this, data);
+        if (location.hash === targetHash && this.label === 'ctrl' && typeof data === 'string' && data.includes('"file-done-ack"')) {
+          const msg = JSON.parse(data);
+          if (msg.type === 'file-done-ack') acks.push(msg.seq);
+        }
+        return result;
+      };
+    }
+    const targetHash = new URL(url('file', room)).hash;
+    await r.page.evaluate(observeReplayAcks, targetHash);
+    await r.context.addInitScript(observeReplayAcks, targetHash);
+    // R joins: the replay donor sends both attachments one after another.
+    await enter(r.page, url('file', room), `R5-${TOK}`);
+    await waitNumber(r.page, '#peerCountLabel', 2, 'O5 replay member sees both peers');
+    const tReplay = Date.now();
+    for (let i = 0; i < 2; i++) {
+      const card = r.page.locator('#chatList .chat-msg').filter({ hasText: names[i] }).first();
+      await card.waitFor({ state: 'visible', timeout: 40000 });
+      await card.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 30000 });
+      const got = await downloadAndHash(r.page, card, names[i]);
+      assert(got.length === fixtures[i].length && sha256(got) === hashes[i], `O5 attachment ${i} bytes/hash mismatch`);
+    }
+    const replayMs = Date.now() - tReplay;
+    const acks = await r.page.evaluate(() => window.__ordReplayAcks);
+    assert(new Set(acks).size >= 2, `O5 receiver must ack both replayed attachments, saw ${JSON.stringify(acks)}`);
+    // Well below FILE_DONE_TIMEOUT_MS (30s): the second attachment cannot
+    // have waited on the first's timeout, i.e. the early ACK was sticky.
+    assert(replayMs < 25000, `O5 two replayed attachments took ${replayMs}ms (early ACK not sticky / next attachment stalled)`);
+    log('O5', `PASS both replays completed in ${replayMs}ms (early ACK reused, next attachment flowed)`);
+  }
+
+  // ---------- O4: replay placeholder stays pending, then completes ----------
+  // A replay card creates a histAwait placeholder while the donor's replay
+  // bytes are gated; the placeholder must stay pending (no fake Done) and then
+  // complete with hash-equal bytes once the replay is released. A separate
+  // normal live send under its OWN generated aid must deliver exactly one card.
+  // NOTE: strict same-aid live adoption (the histAwait repoint branch) is only
+  // reachable through the mid-flight joiner race - a normal sender always
+  // generates a fresh aid - so it is NOT asserted here; chat.e2e's mid-flight
+  // join arm exercises that race non-deterministically.
+  {
+    const room = `chatord-4-${TOK}`;
+    const name = `ord4-${TOK}.bin`;
+    const size = 96 * 1024 + 11; // 2 chunks
+    const fixture = Buffer.alloc(size);
+    for (let i = 0; i < size; i++) fixture[i] = (i * 13 + 5) & 255;
+    const hash = sha256(fixture);
+    const cap = `ord4 ${TOK}`;
+    // Build D's retained history via a real live send: the composer rejects
+    // attachments when alone. L leaves before R joins so only D can replay.
+    await enter(d.page, url('push', room), `D4-${TOK}`);
+    await enter(l.page, url('view', room), `L4-${TOK}`);
+    await waitAttachmentPair(d.page, l.page, `ord4-ready-${TOK}`);
+    await d.page.fill('#chatInput', cap);
+    await d.page.setInputFiles('#chatFileInput', { name, mimeType: 'application/octet-stream', buffer: fixture });
+    await waitText(d.page, cap, 1, 'O4 donor echo');
+    for (const [label, page] of [['donor', d.page], ['live member', l.page]]) {
+      const card = page.locator('#chatList .chat-msg', { hasText: name });
+      await card.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
+      const got = await downloadAndHash(page, card, name);
+      assert(got.length === size && sha256(got) === hash, `O4 ${label} live fixture bytes/hash mismatch`);
+    }
+    await l.page.locator('#leaveRoomBtn').click();
+    await waitNumber(d.page, '#peerCountLabel', 0, 'O4 live member left; D is the only replay donor');
+    // Gate D's replay reads, let R join: R gets the card + a pending placeholder.
+    await armBlobGate(d.page, d.context, room);
+    await enter(r.page, url('file', room), `R4-${TOK}`);
+    await waitNumber(r.page, '#peerCountLabel', 1, 'O4 replay member sees donor');
+    await waitText(r.page, cap, 1, 'O4 replay card arrived');
+    const pending = await until(async () => {
+      const s = await cardState(r.page, name);
+      return s && s.status && !s.dlVisible && !/Done/i.test(s.status) ? s : null;
+    }, 'O4 replay placeholder pending while bytes gated', 20000);
+    log('O4-phaseA', `replay placeholder pending: ${JSON.stringify(pending)}`);
+    // Release the SAME held replay: the pending card must now complete with
+    // hash-equal bytes and stay a single card. (No second arm on the same
+    // donor document - the gate is single-generation.)
+    await releaseBlobGate(d.page, d.context, room);
+    {
+      const card = r.page.locator('#chatList .chat-msg').filter({ hasText: name }).first();
+      await card.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
+      const got = await downloadAndHash(r.page, card, name);
+      assert(got.length === size && sha256(got) === hash, 'O4 replayed bytes hash mismatch after held pending placeholder');
+      const n = await r.page.locator('#chatList .chat-msg').filter({ hasText: name }).count();
+      assert(n === 1, `O4 replay produced ${n} cards, want 1`);
+    }
+    // A separate normal live send under its OWN generated aid: exactly one
+    // card, hash-equal download (the ordinary live path, not an adoption).
+    await Promise.all([d.page, r.page].map((page) => waitNumber(page, '#fileChannelStatus', 4, 'O4 live send lanes ready')));
+    const liveName = `ord4-live-${TOK}.bin`;
+    await d.page.fill('#chatInput', `ord4 live ${TOK}`);
+    await d.page.setInputFiles('#chatFileInput', { name: liveName, mimeType: 'application/octet-stream', buffer: fixture });
+    {
+      const card = r.page.locator('#chatList .chat-msg').filter({ hasText: liveName }).first();
+      await card.waitFor({ state: 'visible', timeout: 40000 });
+      await card.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
+      const got = await downloadAndHash(r.page, card, liveName);
+      assert(got.length === size && sha256(got) === hash, 'O4 live send bytes hash mismatch');
+      const n = await r.page.locator('#chatList .chat-msg').filter({ hasText: liveName }).count();
+      assert(n === 1, `O4 live send produced ${n} cards, want 1`);
+    }
+    log('O4', 'PASS gated placeholder stayed pending, completed hash-equal; separate live send delivered one card');
+  }
+
   ok = true;
-  log('result', 'PASS ordering corner-case regressions (O1 card-before-bytes, O2 done-before-tail-chunk)');
+  log('result', 'PASS ordering corner-case regressions (O1 card-before-bytes, O2 done-before-tail-chunk, O3 cross-room detach, O4 placeholder completion, O5 early ACK + next attachment)');
 } catch (e) {
   console.error('FAIL', e && (e.stack || e.message || e));
   process.exitCode = 1;

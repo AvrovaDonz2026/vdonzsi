@@ -105,11 +105,23 @@ async function waitRowReady(part, name) {
 
 async function downloadOk(part, fx, to, dir) {
   const page = part.page;
+  // No forced automatic save: the row's own download button is the only
+  // trigger. Count download events from before the row exists; previous
+  // legitimate clicks in this part are the baseline, so only NEW events
+  // between the baseline and this click would be automatic saves.
+  if (!part.__dl) {
+    part.__dl = { count: 0, base: 0 };
+    page.on('download', () => { part.__dl.count++; });
+  }
+  if (part.__dl.count !== part.__dl.base) {
+    throw new Error(`${to}: auto-saved ${part.__dl.count - part.__dl.base} ordinary file(s) before any click`);
+  }
   const pending = page.waitForEvent('download', {
     predicate: (dl) => dl.suggestedFilename() === fx.name, timeout: 20000,
   });
   await page.locator('.transfer-item', { hasText: fx.name }).locator('[data-dl]').first().click();
   const dl = await pending;
+  part.__dl.base = part.__dl.count;
   const savePath = path.join(dir, `${to}-${fx.name}`);
   await dl.saveAs(savePath);
   const got = await fs.readFile(savePath);

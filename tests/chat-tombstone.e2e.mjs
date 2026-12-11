@@ -43,7 +43,7 @@ function startStaticServer() {
     try {
       const url = new URL(req.url, 'http://127.0.0.1');
       const rel = url.pathname === '/' ? '/index.html' : url.pathname;
-      const allowed = rel === '/index.html' || rel === '/i18n.js' || rel === '/signaling.js' || rel.startsWith('/vendor/');
+      const allowed = rel === '/index.html' || rel === '/i18n.js' || rel === '/signaling.js' || rel === '/manual-code.js' || rel === '/app.js' || rel === '/styles.css' || rel.startsWith('/vendor/');
       if (!allowed) { res.writeHead(404); return res.end(); }
       const file = path.normalize(path.join(REPO_ROOT, rel));
       if (!file.startsWith(REPO_ROOT)) { res.writeHead(403); return res.end(); }
@@ -218,7 +218,7 @@ try {
         seededEntry.set(iv); seededEntry.set(cipher, iv.length);
       }
       const db = await new Promise((resolve, reject) => {
-        const req = indexedDB.open('v_donz_si_chat_v3', 1);
+        const req = seed ? indexedDB.open('v_donz_si_chat_v3', 1) : indexedDB.open('v_donz_si_chat_v3');
         req.onupgradeneeded = () => {
           const db = req.result;
           if (!db.objectStoreNames.contains('msgs')) db.createObjectStore('msgs');
@@ -257,12 +257,7 @@ try {
   }
   async function readFileKeys(page) {
     return page.evaluate(() => new Promise((resolve, reject) => {
-      const req = indexedDB.open('v_donz_si_chat_v3', 1);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains('msgs')) db.createObjectStore('msgs');
-        if (!db.objectStoreNames.contains('files')) db.createObjectStore('files');
-      };
+      const req = indexedDB.open('v_donz_si_chat_v3');
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
     }).then((db) => new Promise((resolve, reject) => {
@@ -479,6 +474,95 @@ try {
   assert((await d.page.locator('#chatList .chat-msg').filter({ hasText: fileName }).count()) === 1,
     "donor D lost its own copy when R deleted R's copy");
 
+  // R is still in room B with S, and already has tombstones from its first
+  // clear. A second clear races an accepted, partially delivered attachment.
+  {
+    const plain = `ordinary-${TOK}.bin`;
+    const mid = `inflight-${TOK}.bin`;
+    const next = `after-tail-${TOK}.bin`;
+    const file = (name, buffer) => ({ name, buffer, mimeType: 'application/octet-stream' });
+    const card = (page, name) => page.locator('#chatList .chat-msg', { hasText: name });
+    const plainButton = r.page.locator('#transferList .transfer-item', { hasText: plain }).locator('[data-dl]');
+    await s.page.setInputFiles('#fileInput', file(plain, Buffer.from('ordinary transfer')));
+    await plainButton.waitFor({ state: 'visible' });
+
+    // Deliver one real frame; queue the rest on the sender until after clear.
+    // Holding file-done as well prevents its control-lane timer from racing
+    // the test. No app state is read or written, and frames are not altered.
+    await s.page.evaluate(() => {
+      const send = RTCDataChannel.prototype.send;
+      const tail = [];
+      let first = true;
+      RTCDataChannel.prototype.send = function (data) {
+        if (/^file-\d+$/.test(this.label) && typeof data !== 'string') {
+          if (first) { first = false; return send.call(this, data); }
+          // Native send snapshots mutable buffers before returning.
+          const frame = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice()
+            : data instanceof ArrayBuffer ? data.slice(0) : data;
+          tail.push([this, frame]);
+          return;
+        }
+        if (this.label === 'ctrl' && typeof data === 'string' && data.includes('"file-done"') && JSON.parse(data).type === 'file-done') {
+          tail.push([this, data]);
+          return;
+        }
+        return send.call(this, data);
+      };
+      window.__tailGate = {
+        tail,
+        release() {
+          RTCDataChannel.prototype.send = send;
+          for (const [dc, data] of tail) send.call(dc, data);
+          delete window.__tailGate;
+        },
+      };
+    });
+    try {
+      await s.page.setInputFiles('#chatFileInput', file(mid, Buffer.alloc(256 * 1024 + 7, 5)));
+      await s.page.waitForFunction(() => window.__tailGate.tail.some(([dc]) => /^file-\d+$/.test(dc.label)));
+      await card(r.page, mid).waitFor({ state: 'visible' });
+      const progress = r.page.locator('#transferList .transfer-item', { hasText: mid }).locator('[data-pct]');
+      await until(async () => {
+        const pct = (await progress.textContent({ timeout: 1000 }))?.match(/(\d+)\s*%/);
+        return pct && +pct[1] > 0 && +pct[1] < 100;
+      }, 'R received a partial attachment while S holds the real tail');
+      r.page.once('dialog', (dialog) => dialog.accept());
+      await r.page.locator('#chatClearBtn').click();
+      await card(r.page, mid).waitFor({ state: 'detached' });
+    } finally {
+      await s.page.evaluate(() => window.__tailGate.release());
+    }
+
+    // A second real attachment traverses the same lanes and commits on R.
+    // This is the completion barrier for checking the released old tail.
+    await s.page.setInputFiles('#chatFileInput', file(next, Buffer.from('post-clear bytes')));
+    await card(r.page, next).locator('[data-chat-dl]').waitFor({ state: 'visible' });
+    const entry = await until(async () => {
+      const e = await readRoomEntry(r.page, roomB);
+      const rec = e?.records.find((x) => x.file?.name === next);
+      return rec && (await readFileKeys(r.page)).includes(`${e.fp}|${rec.file.aid}`) && e;
+    }, 'post-clear attachment metadata and bytes committed');
+    const roomFileKeys = (await readFileKeys(r.page)).filter((key) => key.startsWith(entry.fp + '|'));
+    assert(!entry.records.some((rec) => rec.file?.name === mid) && roomFileKeys.length === 1,
+      'released tail persisted a cleared card or extra bytes beside the new attachment');
+    assert(await card(r.page, mid).count() === 0
+      && !(await r.page.locator('.transfer-item', { hasText: mid }).locator('[data-dl]').isVisible()),
+      'cleared attachment returned as a card or downloadable transfer');
+    assert(entry.exclusions.some((ex) => ex.id === bOldRecord.id)
+      && entry.exclusions.some((ex) => ex.aid === bFileRecord.file.aid), 'later receive lost prior clear exclusions');
+    assert(await plainButton.isVisible(), 'chat clear removed the ordinary received file download');
+    const [ordinaryDownload] = await Promise.all([
+      r.page.waitForEvent('download', { predicate: (d) => d.suggestedFilename() === plain, timeout: 15000 }),
+      plainButton.click(),
+    ]);
+    const hash = createHash('sha256');
+    for await (const chunk of await ordinaryDownload.createReadStream()) hash.update(chunk);
+    assert(hash.digest('hex') === sha256('ordinary transfer'), 'chat clear invalidated the ordinary file bytes');
+    await send(r.page, `tail-finished-${TOK}`);
+    await waitText(s.page, `tail-finished-${TOK}`, 1, 'clearer can send after the late tail');
+    log('active-clear', 'PASS pre-clear receive dropped after tail; ordinary file, exclusions and new sends survived');
+  }
+
   // Legacy IndexedDB migration races a load-boundary clear and live messages.
   // Seed the durable entry through browser WebCrypto/IDB, then exercise the
   // real hashchange and send/clear controls before the room context exists.
@@ -496,8 +580,11 @@ try {
     const excludedFileId = `legacy-file-copy-${TOK}`;
     const fileTombstoneId = `legacy-file-tomb-${TOK}`;
     const excludedAid = `legacy-aid-${TOK}`;
-    await legacy.page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await legacy.page.locator('#chatInput').waitFor({ state: 'attached', timeout: 30000 });
+    // Create the v1 database before the production homepage can open and
+    // upgrade it. The app then runs unmodified against this same origin.
+    const seedUrl = `${baseUrl}?legacy-seed`;
+    await legacy.page.route(seedUrl, (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html>' }), { times: 1 });
+    await legacy.page.goto(seedUrl);
     const seed = await readRoomEntry(legacy.page, legacyRoom, {
       expiresAt: 0,
       records: [
@@ -511,6 +598,8 @@ try {
       ],
     });
     assert(seed && seed.expiresAt === 0 && !seed.sidecar, 'legacy seed must have a zero deadline and no expiry sidecar');
+    await legacy.page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await legacy.page.locator('#chatInput').waitFor({ state: 'attached', timeout: 30000 });
     legacy.page.once('dialog', async (dialog) => { await dialog.accept(); });
     const { temporaryId, postClearId } = await legacy.page.evaluate(({ roomUrl, temporaryText, postClearText }) => {
       history.replaceState(null, '', roomUrl);

@@ -613,18 +613,15 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
   // successful re-download above proves the intact path; zero-byte blobs
   // are valid and are not affected by this failure path.)
   {
+    const evicted = p1.page.locator('#chatList .chat-msg', { hasText: histName });
+    await evicted.locator('[data-chat-dl]').waitFor({ state: 'visible' });
     await p1.page.evaluate(async (room) => {
       const token = String(room).trim().toLowerCase();
       const enc = new TextEncoder();
       const fpBuf = await crypto.subtle.digest('SHA-256', enc.encode('v-donz-si/chat-fp/v3:' + token));
       const fp = Array.from(new Uint8Array(fpBuf)).slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
       const db = await new Promise((resolve, reject) => {
-        const req = indexedDB.open('v_donz_si_chat_v3', 1);
-        req.onupgradeneeded = () => {
-          const db = req.result;
-          if (!db.objectStoreNames.contains('msgs')) db.createObjectStore('msgs');
-          if (!db.objectStoreNames.contains('files')) db.createObjectStore('files');
-        };
+        const req = indexedDB.open('v_donz_si_chat_v3');
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
       });
@@ -647,13 +644,20 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
       });
       db.close();
     }, roomA);
+    // histName was rendered as available, but was not clicked in this
+    // document. Eviction since render must not expose a cached Blob.
     const dlBaseSnapshot = downloads.slice();
+    await evicted.locator('[data-chat-dl]').click();
+    await until(async () => /unavailable|不可用/i.test(await evicted.locator('[data-chat-file-status]').innerText())
+      && !(await evicted.locator('[data-chat-dl]').isVisible()), 'evicted bytes become unavailable on click');
+    assert(downloads[0] === dlBaseSnapshot[0], 'click downloaded an attachment evicted since render');
     await p1.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
     await p1.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
     // EVERY chat-file card must reach the chat-specific unavailable state
     // (the app's own t('chat.file.unavailable')) with a hidden download
     // button — bounded, never stuck on "Loading…". The encrypted record
     // stays; only the bytes rows were removed.
+    await p1.page.locator('#chatList .chat-msg', { hasText: fileName }).waitFor({ state: 'visible' });
     const fileCardCount = await p1.page.locator('#chatList [data-chat-file-status]').count();
     assert(fileCardCount > 0, 'no file cards present for the missing-bytes check');
     await until(async () => {
@@ -766,12 +770,7 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
   // Clearing room A locally preserves room B; cleared history must NOT
   // return after reload (tombstones survive the clear).
   const otherRoomRowsBefore = (await p1.page.evaluate(() => new Promise((resolve, reject) => {
-    const req = indexedDB.open('v_donz_si_chat_v3', 1);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains('msgs')) db.createObjectStore('msgs');
-      if (!db.objectStoreNames.contains('files')) db.createObjectStore('files');
-    };
+    const req = indexedDB.open('v_donz_si_chat_v3');
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   }).then((db) => new Promise((resolve, reject) => {
@@ -800,12 +799,7 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
       const fpBuf = await crypto.subtle.digest('SHA-256', enc.encode('v-donz-si/chat-fp/v3:' + token));
       const fp = Array.from(new Uint8Array(fpBuf)).slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
       const db = await new Promise((resolve, reject) => {
-        const req = indexedDB.open('v_donz_si_chat_v3', 1);
-        req.onupgradeneeded = () => {
-          const db = req.result;
-          if (!db.objectStoreNames.contains('msgs')) db.createObjectStore('msgs');
-          if (!db.objectStoreNames.contains('files')) db.createObjectStore('files');
-        };
+        const req = indexedDB.open('v_donz_si_chat_v3');
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
       });
@@ -909,12 +903,7 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
       const merged = new Uint8Array(12 + ct.length);
       merged.set(iv, 0); merged.set(ct, 12);
       const db = await new Promise((resolve, reject) => {
-        const req = indexedDB.open('v_donz_si_chat_v3', 1);
-        req.onupgradeneeded = () => {
-          const db = req.result;
-          if (!db.objectStoreNames.contains('msgs')) db.createObjectStore('msgs');
-          if (!db.objectStoreNames.contains('files')) db.createObjectStore('files');
-        };
+        const req = indexedDB.open('v_donz_si_chat_v3');
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
       });
@@ -1528,12 +1517,7 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
       const merged = new Uint8Array(12 + ct.length);
       merged.set(iv, 0); merged.set(ct, 12);
       const db = await new Promise((resolve, reject) => {
-        const req = indexedDB.open('v_donz_si_chat_v3', 1);
-        req.onupgradeneeded = () => {
-          const db = req.result;
-          if (!db.objectStoreNames.contains('msgs')) db.createObjectStore('msgs');
-          if (!db.objectStoreNames.contains('files')) db.createObjectStore('files');
-        };
+        const req = indexedDB.open('v_donz_si_chat_v3');
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
       });
@@ -1633,6 +1617,12 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
         { id: 'lgf-' + now, from: '', fromShort: '', name: '', text: '', ts: now, kind: 'file', mine: true, read: true,
           file: { transferId: 'lg-t-' + now, aid: 'legacyaid' + now.toString(36), name: 'legacy.bin', size: 4, mime: 'application/octet-stream' } },
       ];
+      // L2 also has a previously evicted, legal maximum-size attachment.
+      // There is deliberately no backing allocation or files row for it.
+      if (!omitExpires) records.push({ ...records[1], id: 'missing-' + now, file: {
+        ...records[1].file, aid: 'missing' + now.toString(36), transferId: 'missing-t-' + now,
+        name: 'evicted.bin', size: 512 * 1024 * 1024,
+      } });
       const payloadObj = omitExpires
         ? { v: 3, records, exclusions: [] }
         : { v: 3, expiresAt: 0, records, exclusions: [] };
@@ -1641,8 +1631,7 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
       const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain));
       const merged = new Uint8Array(12 + ct.length);
       merged.set(iv, 0); merged.set(ct, 12);
-      // Real attachment bytes: 4 AES-GCM chunks in the app's row shape so
-      // the app can decrypt and re-download them after migration.
+      // Seal four real bytes as one legacy AES-GCM chunk.
       const aid = 'legacyaid' + now.toString(36);
       const bytes = new Uint8Array([11, 22, 33, 44]);
       const attIv = crypto.getRandomValues(new Uint8Array(12));
@@ -1650,12 +1639,7 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
       const attMerged = new Uint8Array(12 + attCt.length);
       attMerged.set(attIv, 0); attMerged.set(attCt, 12);
       const db = await new Promise((resolve, reject) => {
-        const req = indexedDB.open('v_donz_si_chat_v3', 1);
-        req.onupgradeneeded = () => {
-          const db = req.result;
-          if (!db.objectStoreNames.contains('msgs')) db.createObjectStore('msgs');
-          if (!db.objectStoreNames.contains('files')) db.createObjectStore('files');
-        };
+        const req = indexedDB.open('v_donz_si_chat_v3');
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
       });
@@ -1668,15 +1652,27 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
         tx.onerror = () => reject(tx.error);
       });
       db.close();
-      return { fp, aid };
+      return Array.from(attIv).join(',');
     }, { room, marker, omitExpires });
     const roomL1 = `chat-l1-${randomBytes(3).toString('hex')}`; // expiresAt missing
     const roomL2 = `chat-l2-${randomBytes(3).toString('hex')}`; // expiresAt: 0
     const markerL1 = `legacy-nomarker-${tag}`;
     const markerL2 = `legacy-zero-${tag}`;
     secrets.push(roomL1, roomL2, markerL1, markerL2);
-    await seedLegacyRoom(roomL1, markerL1, true);
-    await seedLegacyRoom(roomL2, markerL2, false);
+    const ivs = [await seedLegacyRoom(roomL1, markerL1, true), await seedLegacyRoom(roomL2, markerL2, false)];
+    // Observe only the two legitimate fixture chunks. The room entry has
+    // its own IV and decrypts normally; no keys or plaintext are captured.
+    await p3.page.addInitScript((ivs) => {
+      const decrypt = SubtleCrypto.prototype.decrypt;
+      const counts = window.__legacyFileDecrypts = Object.fromEntries(ivs.map((iv) => [iv, 0]));
+      SubtleCrypto.prototype.decrypt = function (algorithm, ...rest) {
+        if (algorithm.name === 'AES-GCM' && algorithm.iv) {
+          const iv = new Uint8Array(algorithm.iv.buffer ?? algorithm.iv, algorithm.iv.byteOffset ?? 0, algorithm.iv.byteLength).join(',');
+          if (Object.hasOwn(counts, iv)) counts[iv]++;
+        }
+        return decrypt.call(this, algorithm, ...rest);
+      };
+    }, ivs);
     // P3 is still inside room Y (the defect-6 startup test re-entered it).
     // The startup pruner must run from the HOMEPAGE — navigate back to the
     // app root explicitly (deterministic: clears the hash, no dependency on
@@ -1719,7 +1715,7 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
     // Enter each legacy room: the record renders, the attachment downloads
     // hash-equal, and the migration wrote a 48h future sidecar + re-encrypted
     // entry with the new deadline.
-    for (const [room, marker, fpKey] of [[roomL1, markerL1, 'f1'], [roomL2, markerL2, 'f2']]) {
+    for (const [room, marker, fpKey, iv] of [[roomL1, markerL1, 'f1', ivs[0]], [roomL2, markerL2, 'f2', ivs[1]]]) {
       await p3.page.goto(url('push', room), { waitUntil: 'domcontentloaded', timeout: 30000 });
       await p3.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
       await waitText(p3.page, marker, 1, `${marker} legacy record renders after migration`);
@@ -1728,6 +1724,8 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
         const msg = p3.page.locator('#chatList .chat-msg').filter({ hasText: 'legacy.bin' }).first();
         await msg.waitFor({ state: 'visible', timeout: 40000 });
         await msg.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
+        const decryptCount = () => p3.page.evaluate((iv) => window.__legacyFileDecrypts[iv], iv);
+        assert(await decryptCount() === 0, `${marker}: rendering an available card decrypted attachment bytes before click`);
         const dlPromise = p3.page.waitForEvent('download', {
           timeout: 25000, predicate: (d) => d.suggestedFilename() === 'legacy.bin',
         });
@@ -1738,6 +1736,7 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
         for await (const chunk of stream) chunks.push(Buffer.from(chunk));
         const got = Buffer.concat(chunks);
         assert(got.length === 4 && got[0] === 11 && got[1] === 22 && got[2] === 33 && got[3] === 44, `${marker}: legacy attachment bytes mismatch after migration`);
+        assert(await decryptCount() > 0, `${marker}: the explicit download did not read the sealed fixture bytes`);
       }
       // Migration wrote the sidecar with a 48h-future deadline, and the
       // re-encrypted entry now carries expiresAt (decode via the public
@@ -1776,6 +1775,25 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
       assert(migrated.side && migrated.side > Date.now() + 40 * 3600 * 1000, `${marker}: migration did not write a 48h-future sidecar`);
       assert(migrated.expiresAt && migrated.expiresAt > Date.now() + 40 * 3600 * 1000, `${marker}: migration did not write a 48h-future encrypted deadline`);
     }
+    // The restored file and the evicted placeholder are not live receives:
+    // even with 512 MiB declared on that card, another small file fits.
+    const evicted = p3.page.locator('#chatList .chat-msg', { hasText: 'evicted.bin' });
+    await until(async () => /unavailable|不可用/i.test(await evicted.locator('[data-chat-file-status]').innerText())
+      && !(await evicted.locator('[data-chat-dl]').isVisible()), 'restored placeholder without retained bytes');
+    await enter(p2.page, url('file', roomL2), names[1]);
+    await waitNumber(p2.page, '#fileChannelStatus', 4, 'live sender connected to restored room');
+    const name = `after-restore-${tag}.bin`;
+    const bytes = Buffer.from('new bytes after restored history');
+    await p2.page.setInputFiles('#chatFileInput', { name, mimeType: 'application/octet-stream', buffer: bytes });
+    const button = p3.page.locator('#chatList .chat-msg', { hasText: name }).locator('[data-chat-dl]');
+    await button.waitFor({ state: 'visible', timeout: 30000 });
+    const [download] = await Promise.all([
+      p3.page.waitForEvent('download', { predicate: (d) => d.suggestedFilename() === name, timeout: 15000 }),
+      button.click(),
+    ]);
+    const hash = createHash('sha256');
+    for await (const chunk of await download.createReadStream()) hash.update(chunk);
+    assert(hash.digest('hex') === sha256(bytes), 'restored history prevented a correct live attachment download');
   }
 
   return {

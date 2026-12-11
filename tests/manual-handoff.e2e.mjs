@@ -31,7 +31,8 @@ function startStaticServer() {
       const url = new URL(req.url, 'http://127.0.0.1');
       const rel = url.pathname === '/' ? '/index.html' : url.pathname;
       const allowed = rel === '/index.html' || rel === '/i18n.js' ||
-        rel === '/signaling.js' || rel.startsWith('/vendor/');
+        rel === '/signaling.js' || rel === '/manual-code.js' || rel === '/app.js' || rel === '/styles.css' ||
+        rel.startsWith('/vendor/');
       if (!allowed) { res.writeHead(404); return res.end(); }
       const file = path.normalize(path.join(REPO_ROOT, rel));
       if (!file.startsWith(REPO_ROOT)) { res.writeHead(403); return res.end(); }
@@ -413,6 +414,36 @@ try {
   await ctrlCloseHandoff(baseUrl, localOrigin);
   await resetCancellation(baseUrl, localOrigin);
   await leaveCancellation(baseUrl, localOrigin);
+
+  // Ordinary handoff-copy errors: a valid code from ANOTHER room must be
+  // rejected by the room fingerprint, and a one-character-damaged copy must be
+  // rejected by the envelope parse. Neither may create a native PC.
+  {
+    const roomA = `manual-reject-a-${TOKEN}`;
+    const roomB = `manual-reject-b-${TOKEN}`;
+    const a = await createPeer(baseUrl, localOrigin, 'push', roomA);
+    const foreign = await waitForOffer(a);
+    const b = await createPeer(baseUrl, localOrigin, 'view', roomB);
+    const before = await b.page.evaluate(() => window.__manualHarness?.peerConnections.length ?? 0);
+    await b.page.locator('#manualOfferCode').fill(foreign);
+    await b.page.locator('#manualApplyOfferBtn').click();
+    await b.page.waitForFunction(() =>
+      document.querySelector('#manualAnswerHint')?.textContent?.trim(), undefined, { timeout: 15000 });
+    const wrongRoom = (await b.page.locator('#manualAnswerHint').textContent() || '').trim();
+    assert(/另一个房间|another room/i.test(wrongRoom), `wrong-room code not rejected: ${wrongRoom}`);
+    const afterForeign = await b.page.evaluate(() => window.__manualHarness?.peerConnections.length ?? 0);
+    assert(afterForeign === before, 'wrong-room code created a native RTCPeerConnection');
+    const damaged = `${foreign.slice(0, -1)}${foreign.endsWith('A') ? 'B' : 'A'}`;
+    await b.page.locator('#manualOfferCode').fill(damaged);
+    await b.page.locator('#manualApplyOfferBtn').click();
+    await b.page.waitForFunction((previous) =>
+      document.querySelector('#manualAnswerHint')?.textContent?.trim() &&
+      document.querySelector('#manualAnswerHint').textContent.trim() !== previous,
+      wrongRoom, { timeout: 15000 });
+    const afterDamaged = await b.page.evaluate(() => window.__manualHarness?.peerConnections.length ?? 0);
+    assert(afterDamaged === before, 'damaged code created a native RTCPeerConnection');
+    await closePair({ offerer: a, answerer: b });
+  }
 
   // Successful control: no copy click. Keep the published answer visible for
   // >15 virtual seconds, pass it through the two DOM textareas, and require a

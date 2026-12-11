@@ -41,6 +41,11 @@ jobs:
       - run: npm run test:tombstone
       - run: npm run test:ordering
       - run: npm run test:manual
+      - run: npx playwright install --with-deps --no-shell firefox
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+      - run: npm run test:storage
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+      - run: npm run test:signaling-media
         if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
       - name: Upload evidence
         if: ${{ !cancelled() }}
