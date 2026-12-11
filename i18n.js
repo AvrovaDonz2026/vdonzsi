@@ -161,7 +161,7 @@
       // Manual codes
       'manual.title': '手动信令码',
       'manual.reset': '重置',
-      'manual.intro': '① 生成邀请码并发给对方 → ② 对方应用后回传应答码 → ③ 应用应答码完成直连。全程不连信令服务器（ICE 仍会查询 STUN）。',
+      'manual.intro': '① 生成邀请码并发给对方 → ② 对方应用后回传应答码 → ③ 应用应答码完成直连。点击「复制应答码」后，应答方开始 15 秒计时。全程不连信令服务器（ICE 仍会查询 STUN）。',
       'manual.offer.heading': '邀请码（Offer → 对方）',
       'manual.answer.heading': '应答码（Answer → 回传）',
       'manual.offer.placeholder': '尚未生成',
@@ -529,7 +529,7 @@
       // Manual codes
       'manual.title': 'Manual codes',
       'manual.reset': 'Reset',
-      'manual.intro': '1. Generate the invite code and send it → 2. The other side applies it and sends back the answer → 3. Apply the answer to connect. No signaling server is used (ICE may still query STUN).',
+      'manual.intro': '1. Generate the invite code and send it → 2. The other side applies it and sends back the answer → 3. Apply the answer to connect. Copy Answer starts the answerer’s 15-second timer. No signaling server is used (ICE may still query STUN).',
       'manual.offer.heading': 'Invite code (Offer → them)',
       'manual.answer.heading': 'Answer code (Answer → back)',
       'manual.offer.placeholder': 'Not generated yet',

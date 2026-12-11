@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#EDEAE0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-640uMoe6U8xcGYg7F3QXQ1gy6Jiq7KnAo9MEmTTfCLU='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; worker-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-K6THzmza08NKcKDWL2zOWYRfwdLMBTIIKmRqFDBg3x0='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; worker-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'">
   <title>v.donz.si — 纯静态超高清 WebRTC 多人视频与并发文件传输</title>
   <script src="i18n.js"></script>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23110F0C'/%3E%3Cg fill='none' stroke='%239C3A24' stroke-width='2'%3E%3Ccircle cx='32' cy='32' r='21' opacity='.35'/%3E%3Ccircle cx='32' cy='32' r='13' opacity='.65'/%3E%3Ccircle cx='32' cy='32' r='5' opacity='.9'/%3E%3C/g%3E%3Ccircle cx='32' cy='32' r='2.5' fill='%23D2764F'/%3E%3C/svg%3E">
@@ -1712,6 +1712,9 @@
         seenOfferIds: new Map(), // offerId -> timestamp, dedup one logical envelope across routes
         helloTimer: null, // 25s presence keepalive in auto/mqtt/nostr rooms
         manualPending: null, // Single pending manual invite: { offerId, pc, dcCtrl }
+        manualAnswer: null, // Answer generation owner: { session, offerId }
+        manualPublishedAnswer: null, // Last published answer: { session, code }
+        manualInviteRev: 0, // Reset/new invite invalidates an in-flight answer.
         manualAppliedOffers: new Set(), // Offer IDs already consumed
         sockets: new Map(), // url -> { ws, status, timer, retryTimer, consecutiveFailures, openedAt, runId }
         runTrackerUrls: [], // Tracker list snapshot taken at route start; status rows render THIS, not live storage
@@ -2692,6 +2695,36 @@
           session.pc.connectionState === 'connected';
       }
 
+      function clearPeerConnectWatchdog(session) {
+        clearTimeout(session.watchdog);
+        session.watchdog = null;
+      }
+
+      function armPeerConnectWatchdog(session) {
+        if (session.watchdog !== null || !isCurrentPeerSession(session)) return;
+        if (session.manual && (session.everOpenedCtrl || !isCurrentRun(session.runId))) return;
+        session.watchdog = setTimeout(() => {
+          session.watchdog = null;
+          if (!isCurrentPeerSession(session)) return;
+          if (session.manual) {
+            if (!isCurrentRun(session.runId) || session.everOpenedCtrl || session.dcCtrl?.readyState === 'open') return;
+          } else {
+            const ice = session.pc.iceConnectionState;
+            if (session.connected || ice === 'connected' || ice === 'completed') return;
+          }
+          triggerP2pFailure(session, t('p2p.timeout'));
+        }, P2P_CONNECT_TIMEOUT_MS);
+      }
+
+      function deferInitialManualFailure(session, transportState) {
+        if (!session.manual || session.everOpenedCtrl ||
+            (transportState !== 'failed' && transportState !== 'disconnected')) return false;
+        // End this attempt without closing the peer. Terminal close still
+        // follows the normal cleanup path.
+        clearPeerConnectWatchdog(session);
+        return true;
+      }
+
       function bindPeerSession(remotePeerId, pc, dcCtrl, direction, negotiated = false) {
         // Close existing session if replacing
         const previousSession = state.peers.get(remotePeerId) || null;
@@ -2705,6 +2738,7 @@
           direction,
           negotiated, // true: pre-negotiated sendrecv slots (envelope/manual) → replaceTrack; false: legacy tracker SDP → addTrack+renegotiate
           runId: state.runId, // run that created this binding; old-run trickle is disposed on family stop
+          manual: state.signalMethod === 'manual',
           offerId: null, // exchange id; trickle routing key (set by accept/apply paths)
           trickle: false, // negotiated early-SDP pair (this exchange only)
           filePc: null,
@@ -2761,22 +2795,16 @@
           renderViewQualityControls();
         }
 
-        // Start 15s strict P2P watchdog — deferred in manual mode only while an
-        // invite is outstanding for a human-typed answer (no short 15s failure).
-        // After the answer applies, the normal watchdog runs.
-        const deferWatchdog = state.signalMethod === 'manual' && !session.connected; // Envelope sessions use the normal 15s watchdog
-        session.watchdog = deferWatchdog ? null : setTimeout(() => {
-          if (!session.connected && pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') {
-            triggerP2pFailure(session, t('p2p.timeout'));
-          }
-        }, P2P_CONNECT_TIMEOUT_MS);
+        // A manual session starts its deadline at handoff, not at bind.
+        if (!session.manual) armPeerConnectWatchdog(session);
 
         pc.addEventListener('iceconnectionstatechange', () => {
           if (!isCurrentPeerSession(session)) return;
           const st = pc.iceConnectionState;
+          if (deferInitialManualFailure(session, st)) return;
           if (st === 'connected' || st === 'completed') {
             session.connected = true;
-            clearTimeout(session.watchdog);
+            if (!session.manual) clearPeerConnectWatchdog(session);
             clearTimeout(session.disconnectTimer);
             session.disconnectTimer = null;
             els.p2pErrorOverlay.classList.add('hidden');
@@ -2795,7 +2823,7 @@
             sendChatHello(session);
             sendVoiceState(session);
           } else if (st === 'failed') {
-            clearTimeout(session.watchdog);
+            clearPeerConnectWatchdog(session);
             clearTimeout(session.disconnectTimer);
             session.disconnectTimer = null;
             triggerP2pFailure(session, t('p2p.fail.state'));
@@ -2825,6 +2853,7 @@
         pc.addEventListener('connectionstatechange', () => {
           if (!isCurrentPeerSession(session)) return;
           const cst = pc.connectionState;
+          if (deferInitialManualFailure(session, cst)) return;
           if (cst === 'failed' || cst === 'closed') {
             // Abrupt transport death (tab killed, network dropped, PC closed
             // underneath us) often lands here without a usable ICE 'failed'
@@ -3005,7 +3034,9 @@
         const session = state.peers.get(remotePeerId);
         if (!session || (expectedSession && session !== expectedSession)) return;
         state.peers.delete(remotePeerId);
-        clearTimeout(session.watchdog);
+        if (state.manualAnswer?.session === session) state.manualAnswer = null;
+        if (state.manualPublishedAnswer?.session === session) state.manualPublishedAnswer = null;
+        clearPeerConnectWatchdog(session);
         clearTimeout(session.viewQualityTimer);
         clearTimeout(session.disconnectTimer);
         if (session.pingTimer) { clearInterval(session.pingTimer); session.pingTimer = null; }
@@ -3196,6 +3227,7 @@
           ctrlOpenHandled = true;
           if (!isCurrentPeerSession(session)) return;
           session.everOpenedCtrl = true; // liveness: proves this channel WAS open (transient closes are not deaths)
+          if (session.manual) clearPeerConnectWatchdog(session);
           updateFileChannelBadge();
           sendDeviceInfo(session);
           sendDeviceInfoSyncRequest(session);
@@ -3287,7 +3319,8 @@
           // run is ordinary bookkeeping, never a peer death — the cleanup
           // paths own it. A silent process kill never changes runId, so the
           // promotion below still fires for exactly the unexpected case.
-          if (session.runId !== state.runId) return;
+          if (session.runId !== state.runId ||
+            (session.manual && !session.everOpenedCtrl && session.watchdog === null)) return;
           if (session.pingTimer) { clearInterval(session.pingTimer); session.pingTimer = null; }
           // If the CLOSING session is the replay's donor and the replay has
           // unfinished bytes, end the replay session BEFORE
@@ -3556,10 +3589,9 @@
       // interval on the same live binding (single-timer invariant).
       function armCtrlHeartbeat(session) {
         if (!session) return;
-        // Arm EVEN WITHOUT a channel: a peer killed before/during channel
-        // establishment never produces a channel, frame or close event — the
-        // interval itself is then the only detector (boundAt deadline below
-        // covers the never-opened case). The tick handles a null dcCtrl.
+        // Arm even without a channel: before the channel opens, this
+        // interval covers an absent ctrl even when ICE connected. Manual
+        // sessions have a separate handoff-based initial deadline.
         if (!session.boundAt) session.boundAt = Date.now();
         if (session.pingTimer) { clearInterval(session.pingTimer); session.pingTimer = null; }
         session.lastPong = 0;
@@ -3601,7 +3633,7 @@
               // whose ctrl channel never opened (killed pre-connect) gets
               // one grace window, then is conclusively dead — this deadline
               // also covers connected-true sessions whose channel vanished.
-              if (session.boundAt && Date.now() - session.boundAt > PING_GRACE_MS) {
+              if (!session.manual && Date.now() - session.boundAt >= P2P_CONNECT_TIMEOUT_MS) {
                 clearInterval(session.pingTimer);
                 session.pingTimer = null;
                 triggerP2pFailure(session, t('p2p.fail.state'));
@@ -7955,7 +7987,7 @@
                   triggerP2pFailure(session, t('p2p.fail.state'));
                   return;
                 }
-              } else if (!session.everOpenedCtrl && Date.now() - (session.boundAt || Date.now()) > PING_GRACE_MS) {
+              } else if (!session.manual && !session.everOpenedCtrl && Date.now() - session.boundAt >= P2P_CONNECT_TIMEOUT_MS) {
                 triggerP2pFailure(session, t('p2p.fail.state'));
                 return;
               }
@@ -9139,7 +9171,16 @@
         el.style.color = tone === 'err' ? 'var(--danger)' : 'var(--text-muted)';
       }
 
+      function discardManualAnswer() {
+        const answer = state.manualAnswer;
+        if (!answer) return;
+        state.manualAnswer = null;
+        if (!answer.session.everOpenedCtrl) cleanupPeer(answer.session.remotePeerId, answer.session);
+      }
+
       function manualDiscardInvite() {
+        state.manualInviteRev++;
+        discardManualAnswer();
         const pending = state.manualPending;
         if (pending) {
           clearTimeout(pending.timer);
@@ -9228,61 +9269,69 @@
         // mid-op can never write into a newer room or session.
         const opRunId = state.runId;
         const opRoomId = state.roomId;
+        const inviteRev = state.manualInviteRev;
         const owns = () => isCurrentRun(opRunId) && state.signalMethod === 'manual' &&
-          state.roomId === opRoomId;
+          state.roomId === opRoomId && state.manualInviteRev === inviteRev;
+        let slot;
+        const ownsAnswer = () => owns() && state.manualAnswer === slot && isCurrentPeerSession(slot.session);
         try {
           const obj = await decodeManualCode(els.manualOfferCode.value);
+          if (!owns()) return;
           if (!obj || obj.kind !== 'offer' || !obj.offer || !obj.offer.sdp || !obj.offerId || !obj.from) throw new Error('bad-kind');
           if (obj.from === state.peerId) {
             manualShowHint(els.manualAnswerHint, t('manual.error.own'), 'err');
             return;
           }
-          if (obj.room !== await roomFingerprint(state.roomId)) {
+          const fingerprint = await roomFingerprint(opRoomId);
+          if (!owns()) return;
+          if (obj.room !== fingerprint) {
             manualShowHint(els.manualAnswerHint, t('manual.error.wrongroom'), 'err');
             return;
           }
-          if (state.manualAppliedOffers.has(obj.offerId)) {
+          if (state.manualAnswer?.offerId === obj.offerId || state.manualAppliedOffers.has(obj.offerId)) {
             manualShowHint(els.manualAnswerHint, t('manual.error.applied'), 'err');
             return;
           }
-          if (!owns()) return;
           const pc = createPeerConnection(obj.from);
+          discardManualAnswer();
           // The manual offer's SDP pre-negotiates sendrecv audio/video slots
           // (same shape as envelope offers): primeAnswererTransceivers tunes
           // them, so this session must use existing-slot replacement, never
           // addTrack + renegotiation.
           const session = bindPeerSession(obj.from, pc, null, 'inbound', true);
+          slot = { session, offerId: obj.offerId };
+          state.manualAnswer = slot;
           const remoteSdp = mungeSdpForHighBitrate(obj.offer.sdp, 0, els.chkProAudio.checked);
           await pc.setRemoteDescription({ type: 'offer', sdp: remoteSdp });
-          if (!isCurrentPeerSession(session)) return;
+          if (!ownsAnswer()) return;
           // Tune the transceivers the offer created; no addTransceiver here.
           primeAnswererTransceivers(pc, state.localStream);
           const answer = await pc.createAnswer();
+          if (!ownsAnswer()) return;
           answer.sdp = mungeSdpForHighBitrate(answer.sdp, 0, els.chkProAudio.checked);
           await pc.setLocalDescription(answer);
-          if (!isCurrentPeerSession(session)) return;
+          if (!ownsAnswer()) return;
           const gatheredAll = await waitForIceGatheringManual(pc);
-          if (!isCurrentPeerSession(session) || !owns()) {
-            cleanupPeer(obj.from, session);
-            return;
-          }
-          state.manualAppliedOffers.add(obj.offerId);
+          if (!ownsAnswer()) return;
           const code = await encodeManualCode({
-            v: 1, kind: 'answer', room: await roomFingerprint(state.roomId),
+            v: 1, kind: 'answer', room: fingerprint,
             from: state.peerId, to: obj.from, offerId: obj.offerId,
             answer: { type: 'answer', sdp: pc.localDescription.sdp }
           });
-          if (!owns()) return;
+          if (!ownsAnswer()) return;
+          state.manualAppliedOffers.add(obj.offerId);
+          state.manualPublishedAnswer = { session, code };
           els.manualAnswerCode.value = code;
-          const fits = await manualCodeQr(els.manualAnswerQr, code, owns);
-          if (!owns()) return;
+          const fits = await manualCodeQr(els.manualAnswerQr, code, ownsAnswer);
+          if (!ownsAnswer()) return;
           // Never overwrite an actually connected session's status.
           const partial = gatheredAll ? '' : t('manual.partial.ice');
           manualShowHint(els.manualAnswerHint,
             (fits ? t('manual.answer.qr.ok') : t('manual.answer.qr.big')) + partial);
           if (!session.connected) setGlobalStatus('manual.answer.generated', 'warn');
         } catch (err) {
-          if (!owns()) return;
+          if (!owns() || (slot && !ownsAnswer())) return;
+          if (slot) cleanupPeer(slot.session.remotePeerId, slot.session);
           const msg = err && err.message || String(err);
           const hint = msg === 'corrupted' ? t('manual.error.corrupted')
             : msg === 'unsupported-version' ? t('manual.error.version')
@@ -9319,8 +9368,8 @@
           if (!owns()) return;
           // Applied answer: bind through the normal lifecycle — the ctrl channel
           // created at invite time now registers via bindPeerSession, so the
-          // deterministic filePc and renegotiation path work. Normal ICE
-          // watchdog applies from here (human wait is over). The slotted bind
+          // deterministic filePc and renegotiation path work. The offerer's
+          // watchdog starts after applying the answer. The slotted bind
           // tail is the single attachment point: it replaces tracks onto the
           // offerer's sendrecv slots with the intended current stream
           // (replaceTrack only, no new m-lines), covering capture that
@@ -9330,16 +9379,7 @@
           clearTimeout(pending.timer);
           await pending.pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
           if (!isCurrentPeerSession(session) || !owns()) return;
-          // Human wait is over: run the normal 15s ICE watchdog now.
-          if (!session.connected && !session.watchdog) {
-            session.watchdog = setTimeout(() => {
-              if (!isCurrentPeerSession(session)) return;
-              if (!session.connected && pending.pc.iceConnectionState !== 'connected' &&
-                pending.pc.iceConnectionState !== 'completed') {
-                triggerP2pFailure(session, t('p2p.timeout'));
-              }
-            }, P2P_CONNECT_TIMEOUT_MS);
-          }
+          armPeerConnectWatchdog(session);
           state.manualPending = null;
           els.manualOfferCode.value = '';
           els.manualAnswerCode.value = '';
@@ -9363,10 +9403,8 @@
       }
 
       function manualReset() {
-        // A reset invalidates unfinished generate/apply operations (their
-        // ownership check fails because manualPending is cleared or replaced);
-        // it must not clobber an already working connected peer status.
-        const hadPending = !!state.manualPending;
+        // Cancel unfinished exchanges without interrupting working links.
+        const hadPending = !!state.manualPending || !!state.manualAnswer && !state.manualAnswer.session.everOpenedCtrl;
         manualDiscardInvite();
         if (hadPending && !hasConnectedPeer()) {
           setGlobalStatus('manual.reset.status', 'warn');
@@ -9863,8 +9901,11 @@
         else showToast(t('manual.need.offer'), 'err');
       });
       els.manualCopyAnswerBtn.addEventListener('click', () => {
-        if (els.manualAnswerCode.value) copyText(els.manualAnswerCode.value, t('manual.answer.copied'));
-        else showToast(t('manual.need.answer.yet'), 'warn');
+        const code = els.manualAnswerCode.value;
+        if (!code) { showToast(t('manual.need.answer.yet'), 'warn'); return; }
+        const answer = state.manualPublishedAnswer;
+        if (answer && answer.code === code) armPeerConnectWatchdog(answer.session);
+        copyText(code, t('manual.answer.copied'));
       });
       els.manualResetBtn.addEventListener('click', () => manualReset());
 

@@ -1,12 +1,19 @@
 // tests/chat-ordering.e2e.mjs — real-transport partial-order regressions for
 // P2P chat/history/file corner cases that the existing suites do not cover:
 //
-//   O1. History batch `done` arrives BEFORE the replayed attachment's bytes
-//       settle (chat.e2e.mjs only covers bytes arriving before completion):
-//       the record's card must stay a pending placeholder (hidden download
-//       button, no "Done"), never fake-complete or render as failed while
-//       bytes are still in flight, and must reach Done + hash-equal bytes
-//       only after the replayed transfer finishes. Hold seam: donor-side
+//   O1. History replay's card/text/metadata arrive BEFORE the replayed
+//       attachment's bytes settle. Existing chat.e2e verifies successful
+//       history replay and hash equality; O1 specifically gates attachment
+//       byte reads and asserts the intermediate pending-card state: while
+//       the donor-side blob reads are gated, the
+//       record's card must stay a pending placeholder (hidden download
+//       button, no "Done"), never fake-complete or render as failed, and
+//       must reach Done + hash-equal bytes only after the gate is released.
+//       This is NOT an assertion that the history protocol's done:true
+//       precedes the bytes: done:true is sent after
+//       sendChatHistoryAttachment resolves, which itself awaits the file
+//       send and the ACK waiter to resolve (ACK or its bounded timeout);
+//       the ACK confirmation is present only when the ACK arrived. Hold seam: donor-side
 //       Blob.prototype.slice gate on the replay reads (chat.e2e.mjs
 //       histSliceGate pattern), installed on BOTH offerers because the
 //       donor pick is the smallest peerId among them.
@@ -306,7 +313,7 @@ const cardState = (page, name) => page.evaluate((fname) => {
 // Deterministic slice gate on the DONOR'S replay reads (chat.e2e.mjs
 // histSliceGate seam, Blob-level so it also covers the stored-Blob path):
 // holds every blob.arrayBuffer of the replayed attachment until released,
-// so its chunks can be delayed AFTER the ctrl batch's done frame. Document-
+// so its chunks can be delayed while the replayed card/metadata is already delivered. Document-
 // level addInitScript (room-scoped), so it survives into the fresh document.
 // One armBlobGate step, shared by the evaluate (current document) and the
 // addInitScript (future documents) paths below — same dual seam as
@@ -369,7 +376,7 @@ try {
   l = await createPage(relayUrl, 2);
   log('launch', 'three browsers up');
 
-  // ---------------- O1: history batch done BEFORE attachment bytes settle ---
+  // ---------- O1: history replay card/metadata BEFORE attachment bytes settle ----------
   {
     const room = `chatord-1-${TOK}`;
     const cap = `ord1 ${TOK}`;
@@ -418,8 +425,11 @@ try {
     await waitNumber(r.page, '#peerCountLabel', 2, 'O1 replay member sees two peers');
     await waitNumber(r.page, '#fileChannelStatus', 8, 'O1 replay member ready lanes');
 
-    // Phase A — ctrl batch done FIRST: the full text/meta replay (with the
-    // file card) completes while every blob read is still held.
+    // Phase A — replay card/text/meta FIRST: the text and the file card
+    // (with metadata) are delivered while every blob read is still held.
+    // This does not assert protocol done:true ordering; done:true waits for
+    // the file send and the ACK waiter to resolve (ACK or bounded timeout);
+    // only an arrived ACK means receiver confirmation.
     await waitText(r.page, `ord1-text-${TOK}`, 1, 'O1 text replayed exactly once');
     await waitText(r.page, cap, 1, 'O1 caption card replayed exactly once');
     {
@@ -435,8 +445,8 @@ try {
       return s && s.status && !s.dlVisible &&
         !/Done/i.test(s.status) && !s.status.includes('完成') &&
         !s.status.includes('文件通道不可用') && !s.status.includes('File channel unavailable') ? s : null;
-    }, 'O1 placeholder stays in-flight (no Done/failed, no DL button) after batch done', 20000);
-    log('O1-phaseA', `batch done arrived first; card still pending: ${JSON.stringify(beforeRelease)}`);
+    }, 'O1 placeholder stays in-flight (no Done/failed, no DL button) while bytes gated', 20000);
+    log('O1-phaseA', `card/metadata arrived first; card still pending: ${JSON.stringify(beforeRelease)}`);
 
     // Phase B — release the held blob reads: the replayed bytes assemble and
     // link to the SAME card, which flips to Done with a working download
@@ -447,10 +457,10 @@ try {
       const card = r.page.locator('#chatList .chat-msg').filter({ hasText: name }).first();
       await card.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
       const got = await downloadAndHash(r.page, card, name);
-      assert(got.length === size && sha256(got) === hash, 'O1 replayed bytes hash mismatch after done-before-bytes ordering');
+      assert(got.length === size && sha256(got) === hash, 'O1 replayed bytes hash mismatch after card-before-bytes ordering');
     }
     const afterRelease = await cardState(r.page, name);
-    log('O1-phaseB', `bytes settled after batch done: ${JSON.stringify(afterRelease)}`);
+    log('O1-phaseB', `bytes settled after card/metadata arrived: ${JSON.stringify(afterRelease)}`);
     // R leaves so the O2 arm starts from clean rooms.
     await r.page.locator('#leaveRoomBtn').click();
     await waitNumber(r.page, '#peerCountLabel', 0, 'O1 replay member left');
@@ -741,7 +751,7 @@ try {
   }
 
   ok = true;
-  log('result', 'PASS ordering corner-case regressions (O1 done-before-bytes, O2 done-before-tail-chunk)');
+  log('result', 'PASS ordering corner-case regressions (O1 card-before-bytes, O2 done-before-tail-chunk)');
 } catch (e) {
   console.error('FAIL', e && (e.stack || e.message || e));
   process.exitCode = 1;
