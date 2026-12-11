@@ -310,51 +310,78 @@ const cardState = (page, name) => page.evaluate((fname) => {
   };
 }, name).catch(() => null);
 
-// Deterministic slice gate on the DONOR'S replay reads (chat.e2e.mjs
-// histSliceGate seam, Blob-level so it also covers the stored-Blob path):
-// holds every blob.arrayBuffer of the replayed attachment until released,
-// so its chunks can be delayed while the replayed card/metadata is already delivered. Document-
-// level addInitScript (room-scoped), so it survives into the fresh document.
-// One armBlobGate step, shared by the evaluate (current document) and the
-// addInitScript (future documents) paths below — same dual seam as
-// chat.e2e.mjs's failover arm: an init script never affects a page that is
-// already loaded, and the live gate must hold the CURRENT document's reads.
-function gateBody(room) {
-  if (!location.hash.includes(room)) return;
-  if (window.__ordBlobGate) return;
+// Deterministic replay gate on the DONOR'S transport (chat.e2e.mjs
+// histSliceGate seam, Blob-level so it also covers the stored-Blob path).
+// Arm keys the gate on a GENUINE outgoing `file-meta` with hist:true and
+// the EXACT target name+size (either O1 donor candidate, or O4's D only).
+// Pre-meta reads (the donor's own IDB decrypt/persist of the live copy)
+// pass through undelayed — only reads AFTER the matched meta arm the hold:
+// transport blob.arrayBuffer parks on the gate promise until release, so
+// the replayed card/metadata is already delivered while its chunks wait.
+//
+// Lifecycle (current document only): D and L keep their documents across a
+// gated arm (O1/O4 enter the room BEFORE arming), so no future-document
+// seam is needed. Release restores BOTH captured Blob.prototype.slice and
+// RTCDataChannel.prototype.send and clears the slot, so a later arm on a
+// reused document (hash-only room change; observed same docId 877970 across
+// O1→O4) cannot meet a stale released gate and silently no-op. Room-keyed
+// state: arm/release on the wrong room is an explicit error, never a no-op.
+function gateBody(arg) {
+  const { room, wantName, wantSize, donorOnly } = arg;
+  if (!location.hash.includes(room)) throw new Error(`replay gate arm: wrong document room ${location.hash}`);
+  if (window.__ordBlobGate) throw new Error('replay gate arm: stale gate still installed (release must clear it)');
   const origSlice = Blob.prototype.slice;
+  const origSend = RTCDataChannel.prototype.send;
   const gate = Promise.withResolvers();
-  window.__ordBlobGate = { origSlice, gate, hits: 0, released: false };
+  window.__ordBlobGate = { origSlice, origSend, gate, room, wantName, wantSize, donorOnly,
+    metaMatched: false, donorLabel: null, delayed: 0, released: false };
   Blob.prototype.slice = function (start, end, type) {
     const blob = origSlice.call(this, start, end, type);
     const s = window.__ordBlobGate;
-    s.hits++;
-    if (!s.released && blob.size > 0) {
+    if (s && s.metaMatched && !s.released && blob.size > 0) {
       const read = blob.arrayBuffer.bind(blob);
-      blob.arrayBuffer = () => s.gate.promise.then(read);
+      blob.arrayBuffer = () => { s.delayed++; return s.gate.promise.then(read); };
     }
     return blob;
   };
+  RTCDataChannel.prototype.send = function (data) {
+    const s = window.__ordBlobGate;
+    try {
+      if (s && !s.released && !s.metaMatched && this.label === 'ctrl' && typeof data === 'string') {
+        const m = JSON.parse(data);
+        if (m && m.type === 'file-meta' && m.hist === true
+          && m.name === s.wantName && m.size === s.wantSize) {
+          s.metaMatched = true;
+          s.donorLabel = location.hash;
+        }
+      }
+    } catch {}
+    return origSend.call(this, data);
+  };
 }
 function gateReleaseBody(room) {
-  if (!location.hash.includes(room)) return;
   const s = window.__ordBlobGate;
-  if (!s) return;
+  if (!s) throw new Error('replay gate release: no gate installed');
+  if (s.room !== room) throw new Error(`replay gate release: gate room ${s.room} != ${room}`);
   s.released = true;
   s.gate.resolve();
+  Blob.prototype.slice = s.origSlice;
+  RTCDataChannel.prototype.send = s.origSend;
+  delete window.__ordBlobGate;
 }
-async function armBlobGate(page, context, roomToken) {
-  // Current document first (the donor page is live), then future documents.
-  await page.evaluate(gateBody, roomToken);
-  // A string source cannot carry an argument through addInitScript, so the
-  // function source is invoked inline with the room token embedded.
-  const src = '(' + gateBody.toString() + ')(' + JSON.stringify(roomToken) + ')';
-  await context.addInitScript(src);
+function gateState(page, label) {
+  return page.evaluate((lbl) => {
+    const s = window.__ordBlobGate;
+    return { label: lbl, room: s ? s.room : null, present: !!s,
+      metaMatched: s ? s.metaMatched : null, donorLabel: s ? s.donorLabel : null,
+      released: s ? s.released : null, delayed: s ? s.delayed : null };
+  }, label).catch((e) => ({ label, error: String(e && e.message || e) }));
 }
-async function releaseBlobGate(page, context, roomToken) {
-  await page.evaluate(gateReleaseBody, roomToken);
-  const src = '(' + gateReleaseBody.toString() + ')(' + JSON.stringify(roomToken) + ')';
-  await context.addInitScript(src);
+async function armBlobGate(page, roomToken, wantName, wantSize, donorOnly) {
+  return page.evaluate(gateBody, { room: roomToken, wantName, wantSize, donorOnly: !!donorOnly });
+}
+async function releaseBlobGate(page, roomToken) {
+  return page.evaluate(gateReleaseBody, roomToken);
 }
 
 let ok = false;
@@ -417,8 +444,8 @@ try {
     // The replay donor is the smallest peerId among offerers (both existing
     // members offer), so BOTH D and L carry the room's blob gate: no matter
     // which member wins the deterministic pick, its replay reads are held.
-    await armBlobGate(d.page, d.context, room);
-    await armBlobGate(l.page, l.context, room);
+    await armBlobGate(d.page, room, name, size);
+    await armBlobGate(l.page, room, name, size);
     assert(await d.page.evaluate(() => !!window.__ordBlobGate), 'O1 donor gate missing on D');
     assert(await l.page.evaluate(() => !!window.__ordBlobGate), 'O1 donor gate missing on L');
     await enter(r.page, url('file', room), `R-${TOK}`);
@@ -439,20 +466,37 @@ try {
     // While bytes are pending the card must NOT fake-complete: the transfer
     // row exists (not in IndexedDB yet) but is unfinished — it must show a
     // partial percent with the download button hidden, never Done, never
-    // the failed/unavailable wording, and never a bogus restore.
+    // the failed/unavailable wording, and never a bogus restore. The gate's
+    // delayed counter proves the replay reads actually parked (an undelayed
+    // fast replay would complete Done, which is NOT pending).
     const beforeRelease = await until(async () => {
       const s = await cardState(r.page, name);
-      return s && s.status && !s.dlVisible &&
-        !/Done/i.test(s.status) && !s.status.includes('完成') &&
-        !s.status.includes('文件通道不可用') && !s.status.includes('File channel unavailable') ? s : null;
+      if (!s || !s.status || s.dlVisible || /Done/i.test(s.status) || s.status.includes('完成')
+        || s.status.includes('文件通道不可用') || s.status.includes('File channel unavailable')) return null;
+      // The deterministic donor is the smallest peerId among BOTH offerers,
+      // so EITHER armed gate may be picked: require SOME gate whose genuine
+      // hist:true file-meta matched AND whose transport reads actually
+      // parked (delayed > 0) — pre-meta storage reads never arm the hold.
+      const gates = [await gateState(d.page, 'O1 D'), await gateState(l.page, 'O1 L')];
+      // The recorded donor is the page that actually emitted the genuine
+      // hist:true meta for the EXACT target name+size — assert THAT peer's
+      // parked reads, never any arbitrary hit.
+      const donor = gates.filter((g) => g && g.present && !g.released && g.metaMatched
+        && typeof g.donorLabel === 'string' && g.donorLabel.length > 0);
+      if (donor.length > 1) throw new Error(`multiple O1 donors matched the same hist meta: ${JSON.stringify(gates)}`);
+      if (!donor.length || donor[0].delayed < 1) return null; // keep polling
+      return { ...s, donor: donor[0] };
     }, 'O1 placeholder stays in-flight (no Done/failed, no DL button) while bytes gated', 20000);
     log('O1-phaseA', `card/metadata arrived first; card still pending: ${JSON.stringify(beforeRelease)}`);
 
     // Phase B — release the held blob reads: the replayed bytes assemble and
     // link to the SAME card, which flips to Done with a working download
     // whose bytes hash-match the ORIGINAL fixture.
-    await releaseBlobGate(d.page, d.context, room);
-    await releaseBlobGate(l.page, l.context, room);
+    for (const [lbl, page] of [['D', d.page], ['L', l.page]]) {
+      const before = await gateState(page, `O1 ${lbl}`);
+      await releaseBlobGate(page, room);
+      log('O1-release', `${lbl} pre-release=${JSON.stringify(before)}`);
+    }
     {
       const card = r.page.locator('#chatList .chat-msg').filter({ hasText: name }).first();
       await card.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
@@ -895,19 +939,27 @@ try {
     await l.page.locator('#leaveRoomBtn').click();
     await waitNumber(d.page, '#peerCountLabel', 0, 'O4 live member left; D is the only replay donor');
     // Gate D's replay reads, let R join: R gets the card + a pending placeholder.
-    await armBlobGate(d.page, d.context, room);
+    await armBlobGate(d.page, room, name, size, true);
     await enter(r.page, url('file', room), `R4-${TOK}`);
     await waitNumber(r.page, '#peerCountLabel', 1, 'O4 replay member sees donor');
     await waitText(r.page, cap, 1, 'O4 replay card arrived');
     const pending = await until(async () => {
       const s = await cardState(r.page, name);
-      return s && s.status && !s.dlVisible && !/Done/i.test(s.status) ? s : null;
+      // Same honest pending predicate as O1: a percent/pending card with the
+      // download hidden; Done or unavailable is never treated as pending.
+      if (!s || !s.status || s.dlVisible || /Done/i.test(s.status) || s.status.includes('完成')
+        || s.status.includes('文件通道不可用') || s.status.includes('File channel unavailable')) return null;
+      const gate = await gateState(d.page, 'O4 D');
+      // O4's donor is fixed (D): its genuine hist:true meta for the exact
+      // target must have matched AND its transport reads actually parked.
+      if (!gate || !gate.metaMatched || !(gate.donorLabel || '').includes(room) || gate.delayed < 1) return null;
+      return { ...s, gate };
     }, 'O4 replay placeholder pending while bytes gated', 20000);
     log('O4-phaseA', `replay placeholder pending: ${JSON.stringify(pending)}`);
     // Release the SAME held replay: the pending card must now complete with
     // hash-equal bytes and stay a single card. (No second arm on the same
     // donor document - the gate is single-generation.)
-    await releaseBlobGate(d.page, d.context, room);
+    await releaseBlobGate(d.page, room);
     {
       const card = r.page.locator('#chatList .chat-msg').filter({ hasText: name }).first();
       await card.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
@@ -942,6 +994,11 @@ try {
   // Full failure evidence (never tail-truncated): browser/page + transfer +
   // chat-card + hold-state snapshots from every peer still alive.
   try {
+    // Gate state on every page at failure (compact, once — not per poll).
+    const gateSnap = {};
+    for (const [lbl, pp] of [['D', d], ['R', r], ['L', l]]) {
+      if (pp && pp.page) gateSnap[lbl] = await gateState(pp.page, lbl);
+    }
     const snap = async (label, p) => {
       if (!p || !p.page) return { label, error: 'page unavailable' };
       try {
@@ -978,14 +1035,15 @@ try {
         return { label, error: String(err && err.message || err) };
       }
     };
-    const evidence = {
+    const evidenceOut = {
       error: String(e && e.message || e),
       elapsedMs: Date.now() - t0,
+      gates: gateSnap,
       pages: await Promise.all([
         snap('D', d), snap('R', r), snap('L', l),
       ]),
     };
-    console.error('O2-EVIDENCE ' + JSON.stringify(evidence));
+    console.error('O2-EVIDENCE ' + JSON.stringify(evidenceOut));
   } catch (diagErr) { console.error('O2-EVIDENCE-ERROR ' + String(diagErr && diagErr.message || diagErr)); }
 } finally {
   for (const b of browsers) { try { await b.close(); } catch {} }
