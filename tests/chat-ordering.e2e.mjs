@@ -2039,9 +2039,10 @@ try {
         const t = st.tail;
         if (!t.held || !t.heldEv || t.released) return { ok: false };
         t.released = true;
+        t.releasedAt = performance.now();
         try { t.heldOrig.call(t.heldDc, t.heldEv); } catch {}
         t.delivered.push(t.heldIdx);
-        return { ok: true, idx: t.heldIdx, seq: t.seq };
+        return { ok: true, idx: t.heldIdx, seq: t.seq, releasedAt: t.releasedAt };
       };
       st.restore = () => {
         try { RTCDataChannel.prototype.send = origSend; } catch {}
@@ -2097,7 +2098,7 @@ try {
                 if (m && m.type === 'file-meta' && m.chat === true && m.name === fname && m.size === fsize) {
                   if (m.hist === true) {
                     if (!st.histMeta) {
-                      st.histMeta = { seq: m.seq, aid: m.aid };
+                      st.histMeta = { seq: m.seq, aid: m.aid, at: performance.now() };
                       const cards = Array.from(document.querySelectorAll('#chatList .chat-msg')).filter((el) =>
                         Array.from(el.querySelectorAll('.chat-file-meta')).some((x) => (x.textContent || '').includes(fname)));
                       const card = cards[0];
@@ -2115,7 +2116,7 @@ try {
                       };
                     }
                   } else if (!st.liveMeta) {
-                    st.liveMeta = { seq: m.seq, total: m.totalChunks, aid: m.aid };
+                    st.liveMeta = { seq: m.seq, total: m.totalChunks, aid: m.aid, at: performance.now() };
                     st.tail.seq = m.seq;
                     st.tail.total = m.totalChunks;
                     st.dCh = ch; // D's ctrl channel identity, proven by its live meta
@@ -2315,6 +2316,13 @@ try {
     }
     assert(tailRel && tailRel.ok && tailRel.seq === live.seq,
       `O12 held live tail was not released: ${JSON.stringify(tailRel)}`);
+    assert(hist.liveMeta.at && hist.histMeta.at > hist.liveMeta.at,
+      `O12 history meta did not arrive after the partial live meta: ${JSON.stringify({ live: hist.liveMeta, hist: hist.histMeta })}`);
+    assert(hist.histMeta.at - hist.liveMeta.at < 30000,
+      `O12 history meta arrived after the 30s receive bound: ${Math.round(hist.histMeta.at - hist.liveMeta.at)}ms`);
+    assert(tailRel.releasedAt - hist.liveMeta.at < 30000,
+      `O12 live tail release exceeded the 30s receive bound: ${Math.round(tailRel.releasedAt - hist.liveMeta.at)}ms`);
+    log('O12-timing', `live->hist ${Math.round(hist.histMeta.at - hist.liveMeta.at)}ms; live->tail-release ${Math.round(tailRel.releasedAt - hist.liveMeta.at)}ms`);
     // All live chunks must have reached the receiver app handler exactly once.
     const liveDelivered = await r.page.evaluate(() => Array.from(new Set(window.__ordO12R.tail.delivered)).sort((a, b) => a - b));
     assert(liveDelivered.length === live.total,

@@ -908,6 +908,19 @@ export async function runFileFanout({ parts, baseUrl, relayUrl, scratchDir } = {
       ok(partialRow.bytes > 0 && partialRow.bytes < partialBuf.length,
         `recovery ${label}: partial row not partial: ${JSON.stringify(partialRow)}`);
 
+      // Active ordinary send from the receiver app while the same filePc is
+      // about to be lost. The slice gate holds it in flight across the close.
+      const activeName = `recovery-sendold-${label}-${f.name}`;
+      const activeBuf = makeBuf(384 * 1024 + 29, 173 + label.length);
+      await sliceGate(receiver.page, 'install');
+      await receiver.page.setInputFiles('#fileInput', { name: activeName, mimeType: 'application/octet-stream', buffer: activeBuf });
+      const activeRow = await waitFor(async () => {
+        const r = await row(receiver.page, activeName);
+        return r.found && !DONE.test(r.speed) && !FAILED.test(r.speed) ? r : null;
+      }, { timeout: 30000, interval: 300, label: `recovery ${label}: active send in flight before close` });
+      ok(await receiver.page.evaluate(() => !!window.__ffSlice && !window.__ffSlice.released),
+        `recovery ${label}: active send was not gated before close`);
+
       // Snapshot the old filePc's local ufrag, then close ONLY that PC.
       const oldUfrag = await receiver.page.evaluate((idx) => (window.__vds?.pcs || [])[idx]?.__vdsTrace?.localUfragHash || null, receiverFileIdx);
       await receiver.page.evaluate((idx) => {
@@ -957,6 +970,14 @@ export async function runFileFanout({ parts, baseUrl, relayUrl, scratchDir } = {
       }
       await restoreRecoveryCount(receiver.page).catch(() => {});
 
+      // Release the parked slice only after recovery: the OLD active send must
+      // fail on the old lanes, never resume on the replacement transport.
+      await sliceGate(receiver.page, 'restore');
+      const activeFailed = await waitFor(async () => {
+        const r = await row(receiver.page, activeName);
+        return r.found && FAILED.test(r.speed) ? r : null;
+      }, { timeout: 30000, interval: 300, label: `recovery ${label}: old active send failed` });
+
       // Old file: honest Failed, single row, no download, never Done later.
       const oldFailed = await waitFor(async () => {
         const r = await row(receiver.page, oldName);
@@ -1001,7 +1022,8 @@ export async function runFileFanout({ parts, baseUrl, relayUrl, scratchDir } = {
       return {
         label, receiver: receiver.label, donor: donor.label,
         receiverWasOfferer: receiverIsOfferer,
-        partialBytes: partialRow.bytes, restored, oldFailed: oldFailed.speed,
+        partialBytes: partialRow.bytes, activeSendFailed: activeFailed.speed,
+        restored, oldFailed: oldFailed.speed,
         nextBytes: nextGot.length, nextHashMatch: true,
         chatBytes: chatGot.length, chatHashMatch: true,
       };
