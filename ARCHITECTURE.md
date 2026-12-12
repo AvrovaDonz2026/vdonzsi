@@ -39,8 +39,8 @@ flowchart LR
     Sig -->|"AES-GCM 加密封包"| M
     Sig -->|"AES-GCM 加密封包"| N
     S -.->|"候选发现"| Peer
-    Peer ===>"DTLS-SRTP 音视频与语音"| PeerB
-    FilePc ===>"DTLS 之上的 SCTP 文件分片"| PeerB
+    Peer -->|"DTLS-SRTP 音视频与语音"| PeerB
+    FilePc -->|"DTLS 之上的 SCTP 文件分片"| PeerB
 ```
 
 运行时边界：

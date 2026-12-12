@@ -14,11 +14,25 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { decodeManualCode } from '../manual-code.js';
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TESTS_DIR, '..');
 const TOKEN = randomBytes(3).toString('hex');
 const assert = (condition, message) => { if (!condition) throw new Error(message); };
+// Deterministic one-character corruption: flip body char 8, the first
+// (fully significant) base64 character of the quantum that sets envelope
+// byte 6 — a stored CRC32 byte. The FINAL base64 character can carry unused
+// low bits, so flipping it may decode to identical bytes (a valid foreign
+// code, not a corruption) and the app would legitimately repeat the
+// wrong-room hint.
+const damageCrc = (code) => {
+  const prefix = 'VD1:';
+  const i = prefix.length + 8;
+  assert(code.startsWith(prefix) && code.length > i, 'manual code too short to damage');
+  const ch = code[i];
+  return code.slice(0, i) + (ch === 'A' ? 'B' : 'A') + code.slice(i + 1);
+};
 const MIME = {
   '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript',
   '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml',
@@ -416,8 +430,10 @@ try {
   await leaveCancellation(baseUrl, localOrigin);
 
   // Ordinary handoff-copy errors: a valid code from ANOTHER room must be
-  // rejected by the room fingerprint, and a one-character-damaged copy must be
-  // rejected by the envelope parse. Neither may create a native PC.
+  // rejected by the room fingerprint, and a one-character corruption of a
+  // stored CRC byte must be rejected by the envelope parse. Neither may create
+  // a native PC. (A trailing base64 character can encode only unused padding
+  // bits, so flipping it is not necessarily a corruption.)
   {
     const roomA = `manual-reject-a-${TOKEN}`;
     const roomB = `manual-reject-b-${TOKEN}`;
@@ -433,13 +449,18 @@ try {
     assert(/另一个房间|another room/i.test(wrongRoom), `wrong-room code not rejected: ${wrongRoom}`);
     const afterForeign = await b.page.evaluate(() => window.__manualHarness?.peerConnections.length ?? 0);
     assert(afterForeign === before, 'wrong-room code created a native RTCPeerConnection');
-    const damaged = `${foreign.slice(0, -1)}${foreign.endsWith('A') ? 'B' : 'A'}`;
+    const damaged = damageCrc(foreign);
+    assert(damaged !== foreign, 'damaged code is identical to the original');
+    let damagedCodecError = '';
+    try { await decodeManualCode(damaged); } catch (err) { damagedCodecError = err && err.message || String(err); }
+    assert(damagedCodecError === 'corrupted',
+      `damaged code did not fail the envelope CRC (${damagedCodecError || 'decoded successfully'})`);
     await b.page.locator('#manualOfferCode').fill(damaged);
     await b.page.locator('#manualApplyOfferBtn').click();
-    await b.page.waitForFunction((previous) =>
-      document.querySelector('#manualAnswerHint')?.textContent?.trim() &&
-      document.querySelector('#manualAnswerHint').textContent.trim() !== previous,
-      wrongRoom, { timeout: 15000 });
+    await b.page.waitForFunction((previous) => {
+      const hint = document.querySelector('#manualAnswerHint')?.textContent?.trim();
+      return hint && hint !== previous && /损坏|corrupted/i.test(hint) ? true : null;
+    }, wrongRoom, { timeout: 15000 });
     const afterDamaged = await b.page.evaluate(() => window.__manualHarness?.peerConnections.length ?? 0);
     assert(afterDamaged === before, 'damaged code created a native RTCPeerConnection');
     await closePair({ offerer: a, answerer: b });
