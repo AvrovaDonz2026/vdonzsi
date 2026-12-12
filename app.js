@@ -128,7 +128,12 @@ import {
         roomId: '',
         infoHash: '',
         peerId: generatePeerId(),
-        runId: 0, // Active signaling session identity; bumped on room entry/restart/leave, guards stale callbacks
+        runId: 0, // Signaling ownership identity; bumped on room entry/restart/leave, guards stale signaling callbacks
+        // Media/chat/file epoch: changes only with the ROOM (entry/leave) or a
+        // full peer teardown restart — never on a keepEstablished settings
+        // apply. PC-bound async work (file lanes, replay, stats, voice join,
+        // attachment reads) keys on this so retained sessions stay usable.
+        roomEpoch: 0,
         signalMethod: 'tracker', // 'tracker' | 'mqtt' | 'nostr' | 'manual'
         signalEntries: new Map(), // method -> Map(url -> { socket, timer, retryTimer, ... } for mqtt/nostr)
         signalRoom: null, // createSignalRoom() handle {topic, seal, open} for mqtt/nostr
@@ -1155,6 +1160,49 @@ import {
         return true;
       }
 
+      // One owner for an incoming remote track (native 'track' event OR a
+      // reconciled track that arrived before binding installed the listener).
+      // Idempotent per track; rendering follows the same muted/live rules.
+      function handlePeerRemoteTrack(session, ev) {
+        const remoteId = session.remotePeerId;
+        if (!session.remoteStream) {
+          session.remoteStream = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream();
+        }
+        if (!session.remoteStream.getTracks().includes(ev.track)) {
+          session.remoteStream.addTrack(ev.track);
+        }
+        if (state.mode === 'view') {
+          renderViewQualityControls();
+          if (state.selectedViewPeerId === remoteId) sendViewerQualityRequest(session);
+        }
+        // Alternate file-only rooms negotiate sendrecv slots up front, so a
+        // muted/blank track can arrive long before the sender starts. Don't
+        // render a blank tile until this track is live; the tile appears on
+        // the first unmute instead.
+        if (ev.track.muted) {
+          const showWhenLive = () => {
+            if (!isCurrentPeerSession(session)) return;
+            upsertVideoTile('peer_' + remoteId, session.remoteStream, getRemoteTileLabel(session), false);
+          };
+          ev.track.addEventListener('unmute', showWhenLive, { once: true });
+          ev.track.addEventListener('ended', () => {
+            ev.track.removeEventListener('unmute', showWhenLive);
+          }, { once: true });
+        } else {
+          upsertVideoTile('peer_' + remoteId, session.remoteStream, getRemoteTileLabel(session), false);
+        }
+        ev.track.onended = () => {
+          if (!isCurrentPeerSession(session)) return;
+          if (session.remoteStream) {
+            session.remoteStream.removeTrack(ev.track);
+            if (session.remoteStream.getTracks().length === 0) {
+              removeVideoTile('peer_' + remoteId);
+            }
+          }
+          if (state.mode === 'view') renderViewQualityControls();
+        };
+      }
+
       function bindPeerSession(remotePeerId, pc, dcCtrl, direction, negotiated = false) {
         // Close existing session if replacing
         const previousSession = state.peers.get(remotePeerId) || null;
@@ -1313,43 +1361,7 @@ import {
 
         pc.addEventListener('track', (ev) => {
           if (!isCurrentPeerSession(session)) return;
-          if (!session.remoteStream) {
-            session.remoteStream = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream();
-          }
-          if (!session.remoteStream.getTracks().includes(ev.track)) {
-            session.remoteStream.addTrack(ev.track);
-          }
-          if (state.mode === 'view') {
-            renderViewQualityControls();
-            if (state.selectedViewPeerId === remotePeerId) sendViewerQualityRequest(session);
-          }
-          const shortPeer = remotePeerId.slice(-5);
-          // Alternate file-only rooms negotiate sendrecv slots up front, so a
-          // muted/blank track can arrive long before the sender starts. Don't
-          // render a blank tile until this track is live; the tile appears on
-          // the first unmute instead.
-          if (ev.track.muted) {
-            const showWhenLive = () => {
-              if (!isCurrentPeerSession(session)) return;
-              upsertVideoTile('peer_' + remotePeerId, session.remoteStream, getRemoteTileLabel(session), false);
-            };
-            ev.track.addEventListener('unmute', showWhenLive, { once: true });
-            ev.track.addEventListener('ended', () => {
-              ev.track.removeEventListener('unmute', showWhenLive);
-            }, { once: true });
-          } else {
-            upsertVideoTile('peer_' + remotePeerId, session.remoteStream, getRemoteTileLabel(session), false);
-          }
-          ev.track.onended = () => {
-            if (!isCurrentPeerSession(session)) return;
-            if (session.remoteStream) {
-              session.remoteStream.removeTrack(ev.track);
-              if (session.remoteStream.getTracks().length === 0) {
-                removeVideoTile('peer_' + remotePeerId);
-              }
-            }
-            if (state.mode === 'view') renderViewQualityControls();
-          };
+          handlePeerRemoteTrack(session, ev);
         });
 
         if (!negotiated) {
@@ -2981,7 +2993,7 @@ import {
             done: false,
             file,
             chatCtx: opts?.chat ? state.chatRoomCtx : null,
-            runId: state.runId,
+            epoch: state.roomEpoch,
             ...(opts && opts.chat ? { chat: true, chatAid: (opts.aidList && opts.aidList[fi]) || '', chatCaption: opts.caption || '', chatSenderName: opts.senderName || '', chatTs: Date.now() } : {})
           };
           state.transfers.set(id, tObj);
@@ -2994,13 +3006,15 @@ import {
       }
 
       // Room-scoped send lifecycle: every queued/active send is tagged with
-      // the run that enqueued it. leaveCurrentRoom bumps runId and clears
-      // the queue, so old-room work must never be picked up or continued in
-      // a new room (the dequeue loop and the worker both re-check).
+      // the room epoch (NOT the signaling run: a keepEstablished settings
+      // apply must not cancel live transfers over retained peers).
+      // leaveCurrentRoom bumps the epoch and clears the queue, so old-room
+      // work is never picked up or continued in a new room (both the dequeue
+      // loop and the per-chunk worker re-check).
       function processFileSendQueue() {
         while (state.activeFileSends < MAX_CONCURRENT_FILES && state.sendQueue.length > 0) {
           const tObj = state.sendQueue.shift();
-          if (!tObj || tObj.runId !== state.runId) continue;
+          if (!tObj || tObj.epoch !== state.roomEpoch) continue;
           state.activeFileSends++;
           sendSingleFileParallel(tObj).finally(() => {
             state.activeFileSends--;
@@ -3029,7 +3043,7 @@ import {
       }
 
       async function sendSingleFileParallel(tObj) {
-        if (tObj.runId !== state.runId) { tObj.file = null; return; }
+        if (tObj.epoch !== state.roomEpoch) { tObj.file = null; return; }
         const ready = fileSendTargets(tObj);
         if (!ready.length) {
           tObj.failed = true;
@@ -3057,7 +3071,7 @@ import {
         // recipient; the abort goes out once, on ctrl, while ctrl can carry it.
         ready.forEach((r) => { r.failed = false; });
         let activeRecipients = ready.length;
-        const sendRunId = tObj.runId;
+        const sendEpoch = tObj.epoch;
         const failRecipient = (r) => {
           if (r.failed) return;
           r.failed = true;
@@ -3085,7 +3099,7 @@ import {
             if (!r.session.fileReceipts) r.session.fileReceipts = new Map();
             r.receipt = {
               seq: tObj.seq, stage: 'accept', accepted: false, confirmed: false,
-              canceled: false, waiter: null, timer: null, runId: sendRunId
+              canceled: false, waiter: null, timer: null, epoch: sendEpoch
             };
             r.session.fileReceipts.set(tObj.seq, r.receipt);
           }
@@ -3106,72 +3120,100 @@ import {
         {
           const waits = ready.filter((r) => r.receipt && !r.failed).map(async (r) => {
             const ok = await r.acceptPromise;
-            if (sendRunId !== state.runId) return;
+            if (sendEpoch !== state.roomEpoch) return;
             if (ok || r.receipt.accepted || r.receipt.confirmed) r.accepted = true;
             else if (!r.failed) failRecipient(r);
           });
           if (waits.length) await Promise.all(waits);
         }
 
-        if (!tObj.file || tObj.failed || tObj.runId !== state.runId) {
+        if (!tObj.file || tObj.failed || tObj.epoch !== state.roomEpoch) {
           ready.forEach(failRecipient);
           return;
         }
         const file = tObj.file;
         const laneCount = Math.min(...ready.map((r) => r.lanes.length));
         const usedLanes = Math.min(laneCount, tObj.totalChunks);
-        let nextChunk = 0;
 
-        const worker = async (laneIdx) => {
-          while (nextChunk < tObj.totalChunks && activeRecipients > 0 && !tObj.failed && sendRunId === state.runId) {
-            const idx = nextChunk++;
+        // Per-recipient independent chunk cursors over a SMALL SHARED packet
+        // cache. A slow/backpressured recipient no longer stalls every other
+        // recipient of the same lane (each advances its own cursor); the file
+        // slice is read once per cached chunk, and a lagging recipient may
+        // re-read ONLY an evicted chunk (bounded memory: never a whole-file
+        // copy per peer, never an unbounded per-recipient queue). Each
+        // recipient still uses its own DataChannel lanes, so `send` copies
+        // into that lane's SCTP buffer exactly as before.
+        const PACKET_CACHE_MAX = 8;
+        const packetCache = new Map(); // chunkIdx -> Promise<ArrayBuffer packet>
+        const deliveredChunks = new Set();
+        const packetForChunk = (idx, start, end) => {
+          let packet = packetCache.get(idx);
+          if (packet) {
+            // Refresh LRU recency.
+            packetCache.delete(idx);
+            packetCache.set(idx, packet);
+            return packet;
+          }
+          packet = file.slice(start, end).arrayBuffer().then((buf) => {
+            if (buf.byteLength !== end - start) throw new Error('short chunk read');
+            return encodeFilePacket(tObj.seq, idx, buf);
+          });
+          packet.catch(() => packetCache.delete(idx));
+          packetCache.set(idx, packet);
+          if (packetCache.size > PACKET_CACHE_MAX) packetCache.delete(packetCache.keys().next().value);
+          return packet;
+        };
+        const noteDeliveredChunk = (idx, byteLength) => {
+          // Progress counts each chunk ONCE even when several recipients
+          // receive it; per-recipient receipts remain the completion truth.
+          if (deliveredChunks.has(idx)) return;
+          deliveredChunks.add(idx);
+          tObj.sent += byteLength;
+          scheduleTransferProgress(tObj);
+        };
+        const drainCanceled = (r) => () => r.failed || tObj.failed || sendEpoch !== state.roomEpoch
+          || !isCurrentPeerSession(r.session)
+          || (r.receipt && r.receipt.canceled);
+
+        const worker = async (r, laneIdx) => {
+          while (activeRecipients > 0 && !r.failed && !tObj.failed && sendEpoch === state.roomEpoch) {
+            const idx = r.chunkCursor || 0;
+            if (idx >= tObj.totalChunks) break;
+            r.chunkCursor = idx + 1;
             const start = idx * FILE_CHUNK_SIZE;
             const end = Math.min(start + FILE_CHUNK_SIZE, file.size);
-            let buf;
+            let packet;
             try {
-              buf = await file.slice(start, end).arrayBuffer();
+              packet = await packetForChunk(idx, start, end);
             } catch (_) {
-              ready.forEach((r) => failRecipient(r));
+              failRecipient(r);
               break;
             }
-            if (buf.byteLength !== end - start) {
-              ready.forEach((r) => failRecipient(r));
+            if (r.failed || tObj.failed || sendEpoch !== state.roomEpoch) break;
+            const dc = r.lanes[laneIdx];
+            if (!dc || dc.readyState !== 'open') { failRecipient(r); break; }
+            if (dc.bufferedAmount > FILE_HIGH_WATERMARK
+              && !await waitForBufferDrain(dc, Date.now() + 30000, drainCanceled(r))) {
+              failRecipient(r);
               break;
             }
-            if (activeRecipients === 0) break;
-
-            const packet = encodeFilePacket(tObj.seq, idx, buf);
-
-            let delivered = false;
-            for (const r of ready) {
-              if (r.failed) continue;
-              const dc = r.lanes[laneIdx];
-              if (!dc || dc.readyState !== 'open') { failRecipient(r); continue; }
-              if (dc.bufferedAmount > FILE_HIGH_WATERMARK
-                && !await waitForBufferDrain(dc, Date.now() + 30000)) {
-                failRecipient(r);
-                continue;
-              }
-              if (tObj.failed || sendRunId !== state.runId) failRecipient(r);
-              if (r.failed) continue;
-              if (!dc || dc.readyState !== 'open') { failRecipient(r); continue; }
-              try {
-                dc.send(packet);
-                delivered = true;
-              } catch (_) {
-                failRecipient(r);
-              }
-            }
-
-            if (delivered) {
-              tObj.sent += buf.byteLength;
-              scheduleTransferProgress(tObj);
+            if (r.failed || tObj.failed || sendEpoch !== state.roomEpoch) break;
+            if (!dc || dc.readyState !== 'open') { failRecipient(r); break; }
+            try {
+              dc.send(packet);
+              noteDeliveredChunk(idx, end - start);
+            } catch (_) {
+              failRecipient(r);
+              break;
             }
           }
         };
 
         const workers = [];
-        for (let i = 0; i < laneCount; i++) workers.push(worker(i));
+        for (const r of ready) {
+          r.chunkCursor = 0;
+          for (let i = 0; i < laneCount; i++) workers.push(worker(r, i));
+        }
         await Promise.all(workers);
 
         // A lane that closed after its worker claimed the last chunk never hit
@@ -3192,7 +3234,7 @@ import {
           // done-ack cached as confirmed (accepted first, on this ordered
           // ctrl channel); it needs no new wait at all, and no acceptance
           // promise is ever reused as completion evidence.
-          if (r.receipt && !r.receipt.canceled && !r.receipt.confirmed && r.receipt.runId === sendRunId) {
+          if (r.receipt && !r.receipt.canceled && !r.receipt.confirmed && r.receipt.epoch === sendEpoch) {
             r.receipt.stage = 'done';
             r.donePromise = installFileWaiter(r.session, r.receipt, FILE_DONE_TIMEOUT_MS);
           }
@@ -3206,7 +3248,7 @@ import {
         {
           const waits = ready.filter((r) => r.receipt && !r.failed && r.donePromise).map(async (r) => {
             const ok = await r.donePromise;
-            if (sendRunId !== state.runId) return;
+            if (sendEpoch !== state.roomEpoch) return;
             if (!ok && !r.receipt.confirmed && !r.failed) failRecipient(r);
           });
           if (waits.length) await Promise.all(waits);
@@ -3215,7 +3257,7 @@ import {
           });
         }
 
-        if (tObj.failed || sendRunId !== state.runId) return;
+        if (tObj.failed || sendEpoch !== state.roomEpoch) return;
         // This browser keeps its own selected bytes for a chat attachment
         // once at least one eligible recipient confirmed the whole file. A
         // partial delivery still reports that recipient's failure on the
@@ -3486,13 +3528,13 @@ import {
         const rec = state.chatRecords.find((r) => r.file && r.file.transferId === transferId);
         const ctx = state.chatRoomCtx;
         if (!rec || !rec.file.aid || !ctx || state.chatRestorePending.has(transferId)) return;
-        const myRun = state.runId;
+        const myEpoch = state.roomEpoch;
         const myRoom = state.roomId;
         const myMode = state.mode;
         state.chatRestorePending.add(transferId);
         try {
           const stored = await loadChatAttachmentBytes(ctx, rec.file.aid);
-          const stillCurrent = () => state.chatRoomCtx === ctx && state.runId === myRun
+          const stillCurrent = () => state.chatRoomCtx === ctx && state.roomEpoch === myEpoch
             && state.roomId === myRoom && state.mode === myMode
             && state.chatRecords.some((r) => r.file && r.file.transferId === transferId && r.file.aid === rec.file.aid);
           if (!stillCurrent()) return;
@@ -4169,7 +4211,8 @@ import {
       // replay session is in flight — then marks the eligible peers asked
       // so concurrent ctrl-open callbacks cannot start duplicate rounds.
       function maybeRequestChatHistory() {
-        if (state.mode === 'home' || !state.roomId || !state.chatRoomCtx) return;
+        const ctx = state.chatRoomCtx;
+        if (state.mode === 'home' || !state.roomId || !ctx || ctx.loading) return;
         if (state.chatSyncIn && !historySyncBytesSettled(state.chatSyncIn)) return;
         let eligible = false;
         state.peers.forEach((session) => {
@@ -4184,7 +4227,7 @@ import {
       function requestChatHistoryFromPeers(retry) {
         if (state.mode === 'home' || !state.roomId) return;
         const ctx = state.chatRoomCtx;
-        if (!ctx) return;
+        if (!ctx || ctx.loading) return;
         const rid = randomString(32);
         const attempt = (retry && Number.isSafeInteger(retry.attempt)) ? retry.attempt : 0;
         if (attempt >= CHAT_SYNC_MAX_ATTEMPTS) { setChatStatus('chat.sync.none'); return; }
@@ -4379,7 +4422,7 @@ import {
             done: false,
             histBlob: stored.blob,
             histAid: storedRec.file.aid,
-            runId: state.runId,
+            epoch: state.roomEpoch,
             chat: false // replayed bytes: NOT a new live chat card on the donor
           };
           state.transfers.set(tObj.id, tObj);
@@ -4407,7 +4450,7 @@ import {
       // only) and sourced from a stored Blob instead of a File. Reuses the
       // receiver's normal file-meta/accept/assemble path unchanged.
       async function sendHistFileParallel(session, tObj, chatMeta) {
-        const myRun = state.runId;
+        const myEpoch = state.roomEpoch;
         if (tObj.failed || !tObj.histBlob || state.transfers.get(tObj.id) !== tObj) return;
         const deadline = Date.now() + 5 * 60 * 1000;
         const metaMsg = JSON.stringify({
@@ -4416,10 +4459,10 @@ import {
           chat: true, hist: true, aid: tObj.histAid,
           caption: chatMeta.caption, senderName: chatMeta.senderName, ts: chatMeta.ts
         });
-        if (!session || !isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open' || myRun !== state.runId) { state.transfers.delete(tObj.id); return; }
+        if (!session || !isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open' || myEpoch !== state.roomEpoch) { state.transfers.delete(tObj.id); return; }
         if (!session.fileAckCapable) { state.transfers.delete(tObj.id); return; }
         if (!session.fileReceipts) session.fileReceipts = new Map();
-        const receipt = { seq: tObj.seq, stage: 'accept', accepted: false, confirmed: false, canceled: false, waiter: null, timer: null, runId: myRun };
+        const receipt = { seq: tObj.seq, stage: 'accept', accepted: false, confirmed: false, canceled: false, waiter: null, timer: null, epoch: myEpoch };
         session.fileReceipts.set(tObj.seq, receipt);
         const acceptPromise = installFileWaiter(session, receipt, FILE_ACCEPT_TIMEOUT_MS);
         try { session.dcCtrl.send(metaMsg); } catch (_) {
@@ -4428,7 +4471,7 @@ import {
           return;
         }
         const accepted = await acceptPromise;
-        if ((!accepted && !receipt.accepted && !receipt.confirmed) || receipt.canceled || myRun !== state.runId) {
+        if ((!accepted && !receipt.accepted && !receipt.confirmed) || receipt.canceled || myEpoch !== state.roomEpoch) {
           deleteFileReceipt(session, tObj.seq, receipt);
           state.transfers.delete(tObj.id);
           return;
@@ -4440,7 +4483,7 @@ import {
           while (Date.now() < laneDeadline) {
             lanes = Array.from(session.fileChannels.values()).filter((dc) => dc.readyState === 'open');
             if (lanes.length > 0) break;
-            if (!isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open' || myRun !== state.runId) break;
+            if (!isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open' || myEpoch !== state.roomEpoch) break;
             await new Promise((r) => setTimeout(r, 200));
           }
           if (!lanes.length) {
@@ -4455,7 +4498,7 @@ import {
         let interrupted = false;
         const worker = async (laneIdx) => {
           while (nextChunk < tObj.totalChunks && !tObj.failed && !interrupted) {
-            if (Date.now() >= deadline || myRun !== state.runId || !isCurrentPeerSession(session)
+            if (Date.now() >= deadline || myEpoch !== state.roomEpoch || !isCurrentPeerSession(session)
               || !session.dcCtrl || session.dcCtrl.readyState !== 'open') { interrupted = true; break; }
             const idx = nextChunk++;
             const start = idx * FILE_CHUNK_SIZE;
@@ -4465,12 +4508,12 @@ import {
             if (buf.byteLength !== end - start) { interrupted = true; break; }
             // A sibling worker or a room change may have latched during the
             // awaited read: do not build/send another chunk after that.
-            if (interrupted || myRun !== state.runId) { interrupted = true; break; }
+            if (interrupted || myEpoch !== state.roomEpoch) { interrupted = true; break; }
             const packet = encodeFilePacket(tObj.seq, idx, buf);
             const dc = lanes[laneIdx];
             if (!dc || dc.readyState !== 'open') { interrupted = true; break; }
-            if (dc.bufferedAmount > FILE_HIGH_WATERMARK && !await waitForBufferDrain(dc, deadline, () => interrupted || tObj.failed || !isCurrentPeerSession(session))) { interrupted = true; break; }
-            if (interrupted || Date.now() >= deadline || myRun !== state.runId || !isCurrentPeerSession(session) || dc.readyState !== 'open') { interrupted = true; break; }
+            if (dc.bufferedAmount > FILE_HIGH_WATERMARK && !await waitForBufferDrain(dc, deadline, () => interrupted || tObj.failed || receipt.canceled || !isCurrentPeerSession(session) || myEpoch !== state.roomEpoch)) { interrupted = true; break; }
+            if (interrupted || Date.now() >= deadline || myEpoch !== state.roomEpoch || !isCurrentPeerSession(session) || dc.readyState !== 'open') { interrupted = true; break; }
             try { dc.send(packet); } catch (_) { interrupted = true; break; }
             tObj.sent += buf.byteLength;
             scheduleTransferProgress(tObj);
@@ -4488,7 +4531,7 @@ import {
             if (!lanes[i] || lanes[i].readyState !== 'open') { interrupted = true; break; }
           }
         }
-        if (tObj.failed || interrupted || Date.now() >= deadline || myRun !== state.runId || !isCurrentPeerSession(session)
+        if (tObj.failed || interrupted || Date.now() >= deadline || myEpoch !== state.roomEpoch || !isCurrentPeerSession(session)
           || !session.dcCtrl || session.dcCtrl.readyState !== 'open') {
           try { if (session.dcCtrl && session.dcCtrl.readyState === 'open') session.dcCtrl.send(JSON.stringify({ type: 'file-abort', seq: tObj.seq, id: tObj.id })); } catch (_) {}
           tObj.failed = true;
@@ -4655,9 +4698,15 @@ import {
         const key = await crypto.subtle.deriveKey(
           { name: 'HKDF', hash: 'SHA-256', salt: new TextEncoder().encode('v-donz-si/chat-salt/v2'), info: new TextEncoder().encode('v-donz-si/chat-idb-entry/v3') },
           prk, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+        // Attachment bytes use their OWN AEAD key, domain-separated from the
+        // record-entry key: compromising/handling one purpose never weakens
+        // the other, and a byte row can never be decrypted as a record entry.
+        const attachmentKey = await crypto.subtle.deriveKey(
+          { name: 'HKDF', hash: 'SHA-256', salt: new TextEncoder().encode('v-donz-si/chat-salt/v2'), info: new TextEncoder().encode('v-donz-si/chat-idb-attachment/v4') },
+          prk, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
         const fpDigest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('v-donz-si/chat-fp/v3:' + token));
         const fp = Array.from(new Uint8Array(fpDigest)).slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
-        return { key, fp };
+        return { key, attachmentKey, fp };
       }
       // Room-level retention: the WHOLE room's records+blobs share one
       // `expiresAt` deadline, refreshed to now+48h on every persist (i.e.
@@ -4782,12 +4831,25 @@ import {
           .sort((a, b) => b[1].ts - a[1].ts)
           .slice(0, CHAT_EXCLUSIONS_MAX));
       }
+      // Attachment rows are versioned PER ROW: v4 binds every sealed chunk
+      // (including the single empty record of a zero-byte file) to the room
+      // fingerprint, durable aid, exact total/chunk geometry and the trust
+      // bit. Rows persisted before this version have no `v` and stay
+      // readable with the legacy record key during their normal retention.
+      const CHAT_ATTACHMENT_ROW_VERSION = 4;
+      function chatAttachmentAad(ctx, aid, total, chunkIdx, totalChunks, senderAttested) {
+        // JSON array of fixed-typed fields (numbers/strings/boolean): an
+        // unambiguous encoding, no separator-collision ambiguity.
+        return new TextEncoder().encode(JSON.stringify([
+          CHAT_ATTACHMENT_ROW_VERSION, ctx.fp, aid, total, chunkIdx, totalChunks, senderAttested === true
+        ]));
+      }
       // Attachment bytes: AES-GCM sealed per 1 MiB chunk. Stored under
       // roomFp|aid so records and blobs share one room scope. Quota failures
       // (QuotaExceededError) surface as chatStorageOk=false, never as a
       // silent fake "persisted".
       async function persistChatAttachmentBytes(ctx, aid, blob, senderAttested) {
-        if (!ctx || !ctx.key || !state.chatDb) return false;
+        if (!ctx || !ctx.key || !ctx.attachmentKey || !state.chatDb) return false;
         const generation = ctx.clearGeneration;
         const excluded = () => generation !== ctx.clearGeneration || ctx.deletedAids?.has(aid)
           || (ctx === state.chatRoomCtx && chatAidExcluded(aid));
@@ -4795,15 +4857,29 @@ import {
         try {
           const total = blob.size;
           if (total > CHAT_RETENTION_MAX_FILE_BYTES) return false;
+          const totalChunks = Math.ceil(total / CHAT_FILE_ENCRYPT_CHUNK);
+          const attested = senderAttested === true;
           // Keep ciphertext in immutable Blob backing, not one file-sized JS
           // array of Uint8Arrays. Each plaintext/encryption buffer dies after
           // its bounded slice has been sealed.
           const encryptedParts = [];
-          for (let offset = 0; offset < total; offset += CHAT_FILE_ENCRYPT_CHUNK) {
+          const sealAttachmentPart = async (offset, chunkIdx) => {
+            const plainSize = Math.min(CHAT_FILE_ENCRYPT_CHUNK, total - offset);
             const iv = crypto.getRandomValues(new Uint8Array(12));
-            const plain = await blob.slice(offset, Math.min(total, offset + CHAT_FILE_ENCRYPT_CHUNK)).arrayBuffer();
-            const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, ctx.key, plain);
-            encryptedParts.push(new Blob([iv, cipher]));
+            const plain = await blob.slice(offset, offset + plainSize).arrayBuffer();
+            const aad = chatAttachmentAad(ctx, aid, total, chunkIdx, totalChunks, attested);
+            const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, ctx.attachmentKey, plain);
+            return new Blob([iv, cipher]);
+          };
+          if (total === 0) {
+            // Zero bytes still seal ONE authenticated record so the row's
+            // existence and its (fp, aid, 0, 0) geometry are verified; an
+            // empty packed Blob would carry no authentication at all.
+            encryptedParts.push(await sealAttachmentPart(0, 0));
+          } else {
+            for (let offset = 0, chunkIdx = 0; offset < total; offset += CHAT_FILE_ENCRYPT_CHUNK, chunkIdx++) {
+              encryptedParts.push(await sealAttachmentPart(offset, chunkIdx));
+            }
           }
           const packed = new Blob(encryptedParts);
           let stored = false;
@@ -4839,7 +4915,7 @@ import {
               }
               if (aggregate + total > CHAT_RETENTION_MAX_FILE_BYTES) return;
               victims.forEach((key) => store.delete(key));
-              store.put({ at: Date.now(), total, senderAttested: senderAttested === true, packed }, targetKey);
+              store.put({ v: CHAT_ATTACHMENT_ROW_VERSION, at: Date.now(), total, senderAttested: attested, packed }, targetKey);
               stored = true;
             };
             await txDone;
@@ -4864,6 +4940,34 @@ import {
             return idbRequest(tx.objectStore(CHAT_IDB_FILES).get(ctx.fp + '|' + aid));
           });
           if (!row || !Number.isSafeInteger(row.total) || row.total < 0 || row.total > CHAT_SYNC_ATTACHMENT_MAX) return null;
+          if (row.v === CHAT_ATTACHMENT_ROW_VERSION) {
+            // v4: packed-only, own attachment key, AAD-bound geometry. A v4
+            // row NEVER falls back to the legacy key/layout or to `chunks`:
+            // a decryption/geometry mismatch is corruption, reported as such.
+            if (!ctx.attachmentKey || !(row.packed instanceof Blob)) return null;
+            const total = row.total;
+            const totalChunks = Math.ceil(total / CHAT_FILE_ENCRYPT_CHUNK);
+            const recordCount = total === 0 ? 1 : totalChunks;
+            const attested = row.senderAttested === true;
+            const plainParts = [];
+            let packedOffset = 0;
+            for (let chunkIdx = 0; chunkIdx < recordCount; chunkIdx++) {
+              const plainSize = total === 0 ? 0 : Math.min(CHAT_FILE_ENCRYPT_CHUNK, total - chunkIdx * CHAT_FILE_ENCRYPT_CHUNK);
+              const encrypted = new Uint8Array(await row.packed.slice(packedOffset, packedOffset + plainSize + 28).arrayBuffer());
+              if (encrypted.byteLength !== plainSize + 28) return null;
+              const aad = chatAttachmentAad(ctx, aid, total, chunkIdx, totalChunks, attested);
+              plainParts.push(new Blob([await crypto.subtle.decrypt(
+                { name: 'AES-GCM', iv: encrypted.subarray(0, 12), additionalData: aad }, ctx.attachmentKey, encrypted.subarray(12))]));
+              packedOffset += plainSize + 28;
+            }
+            if (row.packed.size !== packedOffset) return null; // exact total record set, no trailing bytes
+            const blob = new Blob(plainParts, { type: 'application/octet-stream' });
+            if (blob.size !== total) return null;
+            return { meta: { total, senderAttested: attested }, blob };
+          }
+          if (row.v !== undefined && row.v !== null) return null; // unknown version: fail closed
+          // Legacy rows (no `v`): old record-entry key, no AAD, both the
+          // packed layout and the older chunks layout remain readable.
           const plainParts = [];
           if (row.packed instanceof Blob) {
             let packedOffset = 0;
@@ -4875,6 +4979,12 @@ import {
                 { name: 'AES-GCM', iv: encrypted.subarray(0, 12) }, ctx.key, encrypted.subarray(12))]));
               packedOffset += plainSize + 28;
             }
+            // Exact payload geometry for legacy packed rows: an old zero-byte
+            // attachment legitimately has an EMPTY packed Blob (0 === 0), while
+            // a v4 zero-byte row with its version stripped carries one 28-byte
+            // record and must not be accepted here; trailing bytes likewise
+            // mean the row is not the layout this reader claims.
+            if (row.packed.size !== packedOffset) return null;
           } else if (Array.isArray(row.chunks)) {
             // Read legacy v1 {chunks: Uint8Array[]} rows until normal expiry.
             for (const chunk of row.chunks) {
@@ -5099,10 +5209,20 @@ import {
       }
       async function loadChatForRoom() {
         // Snapshot identity first; incoming live records during decrypt are
-        // preserved by merging (never wholesale replace after adoption).
-        const myRun = state.runId;
+        // preserved by merging (never wholesale replace after adoption). The
+        // guard is the ROOM epoch, not the signaling run: a keepEstablished
+        // settings apply must not abandon a load for the same room.
+        const myEpoch = state.roomEpoch;
         const myRoom = state.roomId;
         const myMode = state.mode;
+        const previousCtx = state.chatRoomCtx;
+        if (previousCtx && previousCtx.loading) {
+          // A superseded load must never leave a deferred flush waiter (or its
+          // context) hanging; its own guards also fail after every await.
+          previousCtx.loading = false;
+          previousCtx.loadAborted = true;
+          if (previousCtx.loadDoneResolve) previousCtx.loadDoneResolve(false);
+        }
         state.chatRoomCtx = null;
         if (myMode === 'home' || !myRoom) { renderChatMessages(); updateChatStatus(); return; }
         setChatStatus('chat.history.loading');
@@ -5110,9 +5230,22 @@ import {
         if (!db) { renderChatMessages(); updateChatStatus(); return; }
         let material = null;
         try { material = await deriveChatRoomMaterial(myRoom); } catch (_) { material = null; }
-        if (!material || state.runId !== myRun || state.roomId !== myRoom || state.mode !== myMode) return;
+        if (!material || state.roomEpoch !== myEpoch || state.roomId !== myRoom || state.mode !== myMode) return;
         await pruneChatRetention(material);
-        if (state.runId !== myRun || state.roomId !== myRoom || state.mode !== myMode) return;
+        if (state.roomEpoch !== myEpoch || state.roomId !== myRoom || state.mode !== myMode) return;
+        // Adopt the durable-store context BEFORE the read/decrypt so live
+        // attachments arriving during the load still target this room's
+        // store — but mark it LOADING: record/exclusion flushes are deferred
+        // until the stored snapshot has been merged, so a live message can
+        // never replace durable history with a partial snapshot.
+        material.loading = true;
+        material.loadDone = new Promise((resolve) => { material.loadDoneResolve = resolve; });
+        const abandonLoad = () => {
+          material.loading = false;
+          material.loadAborted = true;
+          if (state.chatRoomCtx === material) state.chatRoomCtx = null;
+          if (material.loadDoneResolve) material.loadDoneResolve(false);
+        };
         state.chatRoomCtx = material;
         const entryBytes = await withChatPersistLock(async () => {
           const db3 = state.chatDb;
@@ -5120,9 +5253,9 @@ import {
           const tx = db3.transaction(CHAT_IDB_MSGS, 'readonly');
           return idbRequest(tx.objectStore(CHAT_IDB_MSGS).get(material.fp));
         });
-        if (state.chatRoomCtx !== material || state.roomId !== myRoom) return;
+        if (state.chatRoomCtx !== material || state.roomEpoch !== myEpoch || state.roomId !== myRoom || state.mode !== myMode) { abandonLoad(); return; }
         const stored = entryBytes ? await decryptChatRecords(material, entryBytes) : null;
-        if (state.chatRoomCtx !== material || state.roomId !== myRoom) return;
+        if (state.chatRoomCtx !== material || state.roomEpoch !== myEpoch || state.roomId !== myRoom || state.mode !== myMode) { abandonLoad(); return; }
         // Merge exclusions first so a stale durable or live copy cannot
         // resurrect a locally deleted record.
         state.chatExclusions = mergeChatExclusions(
@@ -5148,6 +5281,7 @@ import {
         state.chatRecords = merged.slice(-CHAT_RETENTION_MAX_RECORDS);
         state.chatSeen = new Set(state.chatRecords.map((r) => r.id));
         state.chatStorageOk = true;
+        const hadLive = live.length > 0;
         // Sidecar reconciliation: the decrypted entry's deadline is
         // authoritative — repair a missing or stale sidecar row so the
         // STARTUP pruner keeps expiring this room from the homepage.
@@ -5158,14 +5292,35 @@ import {
         // now + retention and atomically update the encrypted entry AND
         // the expiry sidecar. A deadline that EXISTS and is past is a
         // genuine expiry and is still cleared normally.
+        let persisted = false;
         if (stored) {
           const legacyDeadline = !(Number(stored.expiresAt) > 0);
           if (legacyDeadline) {
-            await persistChatRoom(material);
-            if (state.chatRoomCtx !== material) return;
+            // Migration writes the COMPLETE merged snapshot (records are
+            // already merged above), never a pre-merge partial view.
+            persisted = await persistChatRoom(material);
+            if (state.chatRoomCtx !== material) { abandonLoad(); return; }
           } else {
             syncChatExpirySidecar(material.fp, stored.expiresAt, entryBytes);
           }
+        }
+        // Deferred flush: messages/exclusions received during the load (or a
+        // send/delete that asked to persist while loading) are written once
+        // now, with the merged record set + merged tombstones.
+        if (material.flushAfterLoad || hadLive) {
+          material.flushAfterLoad = false;
+          const ok = await persistChatRoom(material, state.chatRecords.map(persistedChatRecord), state.chatExclusions);
+          if (state.chatRoomCtx !== material) { abandonLoad(); return; }
+          persisted = persisted || ok;
+        }
+        // Loading window closed: subsequent mutations flush normally.
+        material.loading = false;
+        // A mutation that landed while the post-merge write was in flight
+        // asked for one more write; persist the final merged snapshot now.
+        if (material.flushAfterLoad) {
+          material.flushAfterLoad = false;
+          const ok = await flushChatHistory();
+          persisted = persisted || !!ok;
         }
         renderChatMessages();
         updateChatStatus();
@@ -5173,14 +5328,15 @@ import {
         // durable store once. Never touch another room's cookie entry here —
         // each room migrates its own on access.
         try { await migrateLegacyCookieRoom(myRoom, material); } catch (_) {}
-        // The ctx is now set: fire the history request if a ctrl-open /
-        // chat-hello callback was skipped while the load was in flight
-        // (peer connected before the ctx existed). Cross-room async
-        // completion is guarded: the run/room/mode identity was re-checked
-        // above (and the helper itself is a no-op otherwise).
-        if (state.runId === myRun && state.roomId === myRoom && state.mode === myMode) {
+        // The ctx load is complete: fire the history request that a ctrl-open /
+        // chat-hello callback had to skip while loading. Cross-room async
+        // completion is guarded: the room/epoch identity was re-checked above
+        // (and the helper itself is a no-op otherwise).
+        if (state.roomEpoch === myEpoch && state.roomId === myRoom && state.mode === myMode
+          && state.chatRoomCtx === material) {
           maybeRequestChatHistory();
         }
+        if (material.loadDoneResolve) material.loadDoneResolve(persisted);
       }
       async function migrateLegacyCookieRoom(roomToken, material) {
         const raw = chatCookieReadRaw();
@@ -5222,7 +5378,9 @@ import {
         writeChatCookieRaw(chatCookieValueFromEntries(entries));
       }
       function scheduleChatPersist() {
-        if (!state.chatRoomCtx) return;
+        const ctx = state.chatRoomCtx;
+        if (!ctx) return;
+        if (ctx.loading) { ctx.flushAfterLoad = true; return; }
         clearTimeout(state.chatPersistTimer);
         state.chatPersistTimer = setTimeout(() => {
           state.chatPersistTimer = null;
@@ -5232,6 +5390,13 @@ import {
       function flushChatHistory() {
         const ctx = state.chatRoomCtx;
         if (!ctx) return Promise.resolve();
+        if (ctx.loading) {
+          // A pre-merge snapshot would replace stored records/exclusions with
+          // an incomplete view. Request the post-merge write instead and make
+          // the caller's promise settle when that write completes.
+          ctx.flushAfterLoad = true;
+          return (ctx.loadDone || Promise.resolve(false)).then((ok) => ok === true);
+        }
         // Snapshot now, synchronously, before queueing. The write is async
         // (encrypt + IDB transaction) and may complete after a room switch;
         // committing this old-room snapshot then is safe and needed, while
@@ -5357,6 +5522,7 @@ import {
       function persistChatRecordForSend() {
         if (!state.chatRoomCtx) return;
         const ctx = state.chatRoomCtx;
+        if (ctx.loading) { ctx.flushAfterLoad = true; return; }
         const exclusions = state.chatExclusions;
         const snapshot = state.chatRecords.map(persistedChatRecord);
         persistChatRoom(ctx, snapshot, exclusions).catch(() => {});
@@ -5633,7 +5799,7 @@ import {
       async function joinVoiceChat() {
         if (state.voiceJoining || state.voiceJoined) return;
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { updateVoiceUI('voice.status.unsupported'); return; }
-        const gen = state.runId;
+        const gen = state.roomEpoch;
         const roomAtStart = state.roomId;
         state.voiceJoining = true;
         updateVoiceUI('voice.status.requesting');
@@ -5644,14 +5810,14 @@ import {
           });
         } catch (e) {
           state.voiceJoining = false;
-          if (gen !== state.runId || roomAtStart !== state.roomId) return;
+          if (gen !== state.roomEpoch || roomAtStart !== state.roomId) return;
           const denied = e && (e.name === 'NotAllowedError' || e.name === 'SecurityError');
           updateVoiceUI(denied ? 'voice.status.denied' : 'voice.status.failed');
           showToast(denied ? t('voice.error.denied') : t('voice.error.failed'), 'err');
           return;
         }
         // Room changed while permission was pending: never start mic here.
-        if (gen !== state.runId || roomAtStart !== state.roomId || state.mode === 'home') {
+        if (gen !== state.roomEpoch || roomAtStart !== state.roomId || state.mode === 'home') {
           if (stream) stream.getTracks().forEach((tr) => { try { tr.stop(); } catch (_) {} });
           state.voiceJoining = false;
           updateVoiceUI();
@@ -6725,7 +6891,7 @@ import {
           livenessPass();
           if (tickRunning) return;
           tickRunning = true;
-          const runId = state.runId;
+          const epoch = state.roomEpoch;
           const roomId = state.roomId;
           const mode = state.mode;
           const capture = state.localStream;
@@ -6777,7 +6943,7 @@ import {
               }
             }));
 
-            if (state.runId !== runId || state.roomId !== roomId || state.mode !== mode ||
+            if (state.roomEpoch !== epoch || state.roomId !== roomId || state.mode !== mode ||
               (isPush && state.localStream !== capture)) return;
 
             let firstUpdated = false;
@@ -7030,6 +7196,15 @@ import {
           entry.socket = null;
         }
 
+        // Attempt ownership: every callback is bound to the attempt object
+        // that opened it, not just to the entry/run. A superseded socket's
+        // late ready/message/close (same room and even the same run) is
+        // ignored, so it can neither clobber the replacement's status nor
+        // schedule a competing retry. The module may call onClose
+        // SYNCHRONOUSLY during openSignalSocket (e.g. WebSocket constructor
+        // throw): `attempt.closed` records that before the handle is assigned.
+        const attempt = {};
+        entry.attempt = attempt;
         let opened = false;
         let socket;
         try {
@@ -7039,7 +7214,7 @@ import {
             url,
             topic: activeRoom.topic,
             onReady: () => {
-              if (entry.runId !== runId) return;
+              if (entry.attempt !== attempt || entry.runId !== runId || entry.socket !== socket) return;
               opened = true;
               clearTimeout(entry.timer);
               entry.status = 'ok';
@@ -7050,11 +7225,15 @@ import {
               renderDiscoveryNotice(runId);
             },
             onMessage: (raw) => {
-              if (entry.runId !== runId || !isCurrentRun(runId)) return;
-              handleSignalMessage(runId, raw).catch(() => {});
+              if (entry.attempt !== attempt || entry.runId !== runId || !isCurrentRun(runId)) return;
+              // The decrypt path may outlive this attempt: re-check ownership
+              // after each await via the same token.
+              const owns = () => entry.attempt === attempt && entry.runId === runId && isCurrentRun(runId);
+              handleSignalMessage(runId, raw, owns).catch(() => {});
             },
             onClose: () => {
-              if (entry.runId !== runId) return;
+              if (entry.attempt !== attempt || entry.runId !== runId) return;
+              attempt.closed = true;
               clearTimeout(entry.timer);
               if (entry.status !== 'err') entry.status = 'err';
               // Connected-duration-based backoff reset (same rule as trackers).
@@ -7072,16 +7251,21 @@ import {
           });
         } catch (err) {
           console.warn('openSignalEndpoint error:', method, url, err);
-          entry.status = 'err';
-          renderSignalList(method);
-          scheduleSignalRetry(method, url, runId, TRACKER_RETRY_BASE_MS, TRACKER_RETRY_MAX_MS);
+          if (entry.attempt === attempt) {
+            entry.status = 'err';
+            renderSignalList(method);
+            scheduleSignalRetry(method, url, runId, TRACKER_RETRY_BASE_MS, TRACKER_RETRY_MAX_MS);
+          }
           return;
         }
         entry.socket = socket;
 
         // Bounded CONNECTING deadline, same rationale as tracker sockets.
+        // A synchronous close already settled this attempt: do not arm a
+        // deadline that would later try to close the handle again.
+        if (attempt.closed) return;
         entry.timer = setTimeout(() => {
-          if (entry.socket === socket && !opened) {
+          if (entry.attempt === attempt && entry.socket === socket && !opened) {
             entry.status = 'err';
             try { socket.close(); } catch (_) {}
             renderSignalList(method);
@@ -7513,9 +7697,9 @@ import {
         })();
       }
 
-      async function handleSignalMessage(runId, raw) {
+      async function handleSignalMessage(runId, raw, owns = null) {
         const room = state.signalRoom;
-        if (!isCurrentRun(runId) || !room || typeof raw !== 'string') return;
+        if (!isCurrentRun(runId) || !room || typeof raw !== 'string' || (owns && !owns())) return;
         let plain;
         try {
           plain = await room.open(raw);
@@ -7524,8 +7708,9 @@ import {
           console.warn('signal open error:', err);
           return;
         }
-        // The room may have changed while the decrypt was pending.
-        if (!isCurrentRun(runId) || state.signalRoom !== room) return;
+        // The room or the receiving socket attempt may have changed while the
+        // decrypt was pending.
+        if (!isCurrentRun(runId) || state.signalRoom !== room || (owns && !owns())) return;
         let env;
         // The module decodes the outer JSON once. Legacy peers had a second
         // JSON string inside it; upgraded addressed exchanges contain the object.
@@ -7986,6 +8171,34 @@ import {
             return;
           }
           if (!owns()) return;
+          // One application at a time for THIS invite: overlapping clicks must
+          // never race two setRemoteDescription calls (the second would throw
+          // InvalidStateError) or bind the same PC twice.
+          if (pending.answerApplying) return;
+          pending.answerApplying = true;
+          const answerSdp = mungeSdpForHighBitrate(obj.answer.sdp, 0, els.chkProAudio.checked);
+          // The answer is applied BEFORE binding (a rejected SDP must never
+          // half-bind), so incoming tracks may arrive before bindPeerSession
+          // installs its 'track' handler — the answerer's camera would be
+          // silently lost. Capture those events here and replay them through
+          // the normal handler after binding; a receiver sweep covers a track
+          // whose event was consumed while no listener was attached.
+          const earlyTracks = [];
+          const captureEarlyTrack = (ev) => { earlyTracks.push(ev); };
+          pending.pc.addEventListener('track', captureEarlyTrack);
+          try {
+            // Validate the REAL answer SDP before touching lifecycle:
+            // setRemoteDescription rejection is atomic for a parse error, so
+            // a rejected/invalid answer leaves this pending invite (its PC,
+            // timer and code) fully usable for the next attempt. Binding
+            // first would leave a half-bound session behind and could let a
+            // later attempt close/replace the still-valid offer.
+            await pending.pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+          } finally {
+            pending.pc.removeEventListener('track', captureEarlyTrack);
+            pending.answerApplying = false;
+          }
+          if (!owns() || state.manualPending !== pending) return;
           // Applied answer: bind through the normal lifecycle — the ctrl channel
           // created at invite time now registers via bindPeerSession, so the
           // deterministic filePc and renegotiation path work. The offerer's
@@ -7994,12 +8207,33 @@ import {
           // offerer's sendrecv slots with the intended current stream
           // (replaceTrack only, no new m-lines), covering capture that
           // started/stopped while the invite was pending.
-          const answerSdp = mungeSdpForHighBitrate(obj.answer.sdp, 0, els.chkProAudio.checked);
           const session = bindPeerSession(obj.from, pending.pc, pending.dcCtrl, 'outbound', true);
           clearTimeout(pending.timer);
-          await pending.pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
           if (!isCurrentPeerSession(session) || !owns()) return;
           armPeerConnectWatchdog(session);
+          // The answer was applied BEFORE binding (so a rejected SDP could
+          // never half-bind). ICE may have reached connected in that gap: a
+          // real state transition would have no listener yet, so no
+          // 'iceconnectionstatechange' would ever deliver "live". Re-emit the
+          // ACTUAL current state once the binding owns handlers.
+          if (session.pc.connectionState === 'connected' ||
+            session.pc.iceConnectionState === 'connected' || session.pc.iceConnectionState === 'completed') {
+            session.pc.dispatchEvent(new Event('iceconnectionstatechange'));
+          }
+          // Replay tracks captured during SRD through the SAME handler, then
+          // reconcile any live receiver track the event path did not deliver.
+          for (const ev of earlyTracks) {
+            if (!isCurrentPeerSession(session)) break;
+            handlePeerRemoteTrack(session, ev);
+          }
+          try {
+            for (const receiver of session.pc.getReceivers()) {
+              const track = receiver && receiver.track;
+              if (!track || track.readyState !== 'live') continue;
+              if (session.remoteStream && session.remoteStream.getTracks().includes(track)) continue;
+              handlePeerRemoteTrack(session, { track, streams: [] });
+            }
+          } catch (_) {}
           state.manualPending = null;
           els.manualOfferCode.value = '';
           els.manualAnswerCode.value = '';
@@ -8165,9 +8399,10 @@ import {
         els.meetingUrlInput.value = urls.push;
 
         // One run bump per room entry: every family joins the same identity.
-        // This must precede loadChatForRoom — the load snapshots state.runId
-        // and abandons itself if the run changes before its async chain ends.
+        // This must precede loadChatForRoom — the load snapshots the room
+        // epoch and abandons itself if the room changes before its chain ends.
         const runId = ++state.runId;
+        state.roomEpoch++;
         runRoomToken = state.roomId;
         renderModeTexts(mode);
         loadChatForRoom();
@@ -8209,6 +8444,7 @@ import {
         // sessions captured for this room. A later replacement binding with
         // the same peer id is never cleaned up by this leave.
         state.runId++;
+        state.roomEpoch++;
         runRoomToken = '';
         stopAllSignalFamilies();
         manualDiscardInvite();
@@ -8692,13 +8928,28 @@ import {
           showToast(t('manual.no.reconnect'), 'ok');
           return;
         }
-        // One bump invalidates the old run, then ONE shared close of every
-        // family (tracker + encrypted + hello timer + discovery PCs) before
-        // any new transport opens — replacing maps without stopping leaks
-        // handles of the previous run.
+        // One bump invalidates the old signaling run, then ONE shared close of
+        // every family (tracker + encrypted + hello timer + discovery PCs)
+        // before any new transport opens — replacing maps without stopping
+        // leaks handles of the previous run. keepEstablished retains the
+        // established PCs AND the media/chat/file epoch: retained sessions
+        // adopt the new signaling run (their eventual onclose still cleans up
+        // normally) while PC-bound work keeps using state.roomEpoch. A full
+        // reconnect tears all peers down, so it bumps the epoch too.
         const runId = ++state.runId;
+        if (!keepEstablished) state.roomEpoch++;
         runRoomToken = state.roomId;
+        // Stop first: the family teardown identifies OLD-run trickle owners by
+        // session.runId, so adopting the retained sessions before it would make
+        // that pass skip exactly their stale flush timers/queued candidates.
+        // Adoption follows synchronously, before any new family starts, so the
+        // retained session's eventual onclose still runs the normal cleanup.
         stopAllSignalFamilies();
+        if (keepEstablished) {
+          state.peers.forEach((session) => {
+            if (isPeerSessionEstablished(session)) session.runId = runId;
+          });
+        }
         // Shared seek once after teardown: pill + discovery notice, exactly
         // once, before any family opens (baseline omitted the re-arm here).
         beginSignalingSeek(runId);

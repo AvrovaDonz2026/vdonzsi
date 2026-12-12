@@ -14,7 +14,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { decodeManualCode } from '../manual-code.js';
+import { decodeManualCode, encodeManualCode } from '../manual-code.js';
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TESTS_DIR, '..');
@@ -470,11 +470,53 @@ try {
   // >15 virtual seconds, pass it through the two DOM textareas, and require a
   // real connected native PC plus bidirectional app-level chat delivery.
   const success = await createPair(baseUrl, localOrigin, `manual-success-${TOKEN}`);
+  // Fresh camera-enabled answerer: its media must arrive on the offerer
+  // across the answer setRemoteDescription → bind gap (the track listener is
+  // installed only at bind).
+  await success.answerer.page.evaluate(() => document.getElementById('btnStartCam').click());
+  await success.answerer.page.waitForFunction(() => {
+    const video = document.querySelector('#tile_local video');
+    return !!(video && video.readyState >= 2 && video.videoWidth > 0);
+  }, undefined, { timeout: 30000 });
   const { answer, answererPcId } = await publishAnswer(success);
   await assertPublishedAnswerSurvives(success, answer, answererPcId);
   const offererPcId = await success.offerer.page.evaluate(() =>
     window.__manualHarness?.peerConnections.at(-1)?.id ?? null);
   assert(offererPcId !== null, 'offerer did not create an observable native RTCPeerConnection');
+  // Rejected-answer arm FIRST: a correctly encoded envelope carrying an
+  // answer SDP that the app's string gate accepts but the browser rejects
+  // must not consume/close the pending invite. The real answer must still
+  // complete the handshake afterwards.
+  {
+    const decoded = await decodeManualCode(answer);
+    const invalid = await encodeManualCode({ ...decoded, answer: { ...decoded.answer, sdp: 'not-a-valid-sdp\r\n' } });
+    await success.offerer.page.locator('#manualAnswerCode').fill(invalid);
+    await success.offerer.page.locator('#manualApplyAnswerBtn').click();
+    await success.offerer.page.waitForFunction(() => {
+      const hint = document.querySelector('#manualOfferHint')?.textContent?.trim() || '';
+      return hint.length > 0 ? hint : null;
+    }, undefined, { timeout: 15000 });
+    const afterReject = await success.offerer.page.evaluate((id) => {
+      const pc = window.__manualHarness?.peerConnections.find((record) => record.id === id)?.pc;
+      const count = (document.getElementById('peerCountLabel')?.textContent || '').match(/\d+/);
+      return {
+        code: document.querySelector('#manualOfferCode')?.value || '',
+        signaling: pc?.signalingState || null,
+        connection: pc?.connectionState || null,
+        peers: count ? Number(count[0]) : -1,
+      };
+    }, offererPcId);
+    assert(afterReject.code.trim().length > 0,
+      'rejected answer consumed the pending invite code');
+    assert(afterReject.signaling === 'have-local-offer',
+      `rejected answer changed the pending PC state: ${JSON.stringify(afterReject)}`);
+    assert(afterReject.connection !== 'closed' && afterReject.connection !== 'failed',
+      `rejected answer closed the pending invite PC: ${JSON.stringify(afterReject)}`);
+    assert(afterReject.peers === 0,
+      `rejected answer bound a peer session: ${JSON.stringify(afterReject)}`);
+    assert(!(await success.offerer.page.locator('#globalStatusPill').evaluate((el) => el.classList.contains('live'))),
+      'rejected answer reported a live connection');
+  }
   await success.offerer.page.locator('#manualAnswerCode').fill(answer);
   await success.offerer.page.locator('#manualApplyAnswerBtn').click();
   for (const peer of [success.offerer, success.answerer]) {
@@ -490,6 +532,24 @@ try {
     const pc = window.__manualHarness?.peerConnections.find((record) => record.id === id)?.pc;
     return pc?.connectionState === 'connected';
   }, answererPcId, { timeout: 30000 });
+  // The offerer must render the answerer's camera and keep decoding frames.
+  await success.offerer.page.locator('#videoGrid .video-tile:not(#tile_local) video').first()
+    .waitFor({ state: 'visible', timeout: 30000 });
+  await success.offerer.page.evaluate(() => {
+    const video = document.querySelector('#videoGrid .video-tile:not(#tile_local) video');
+    if (video) { video.muted = true; video.play().catch(() => {}); }
+  });
+  await success.offerer.page.waitForFunction(() => {
+    const video = document.querySelector('#videoGrid .video-tile:not(#tile_local) video');
+    return !!(video && video.readyState >= 2 && video.videoWidth > 0);
+  }, undefined, { timeout: 30000 });
+  const frameT1 = await success.offerer.page.evaluate(() =>
+    document.querySelector('#videoGrid .video-tile:not(#tile_local) video')?.currentTime ?? -1);
+  await success.offerer.page.waitForTimeout(900);
+  const frameT2 = await success.offerer.page.evaluate(() =>
+    document.querySelector('#videoGrid .video-tile:not(#tile_local) video')?.currentTime ?? -1);
+  assert(frameT2 > frameT1,
+    `offerer remote video frames did not advance across the answer bind: ${frameT1} -> ${frameT2}`);
   for (const [sender, receiver] of [[success.offerer, success.answerer], [success.answerer, success.offerer]]) {
     const message = `manual-ctrl-${sender.role}-${TOKEN}`;
     await sender.page.locator('#chatInput').fill(message);

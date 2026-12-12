@@ -41,6 +41,8 @@ jobs:
       - run: npm run test:tombstone
       - run: npm run test:ordering
       - run: npm run test:manual
+      - run: npm run test:ui
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
       - run: npx playwright install --with-deps --no-shell firefox
         if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
       - run: npm run test:storage

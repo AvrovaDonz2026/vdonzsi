@@ -18,8 +18,12 @@ import { WebSocketServer } from 'ws';
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { openSignalSocket } from '../signaling.js';
+import * as nobleCurves from '../vendor/noble/curves/secp256k1.js';
+import * as nobleHashes from '../vendor/noble/hashes/sha2.js';
+import { randomBytes as nobleRandomBytes } from '../vendor/noble/hashes/utils.js';
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TESTS_DIR, '..');
@@ -39,6 +43,110 @@ async function waitFor(probe, { timeout = 20000, interval = 250, label = 'condit
       throw new Error(`timed out waiting for ${label}${lastErr ? ' (last error: ' + (lastErr.message || lastErr) + ')' : ''}`);
     }
     await sleep(interval);
+  }
+}
+
+// ---------------- Nostr transport eligibility (Node-level fake relay) ----------------
+// Finite defensive checks of the published eligibility contract: our own relay
+// echo is dropped, stale/future timestamps and oversized tag sets are rejected
+// before crypto, a positively verified event is delivered once, and a valid
+// fresh event still reaches onMessage. No network, no load, no exploit payload.
+class FakeRelaySocket {
+  static OPEN = 1;
+  static instances = [];
+  constructor(url) {
+    this.url = url;
+    this.readyState = 0;
+    this.sent = [];
+    this.onopen = null;
+    this.onmessage = null;
+    this.onerror = null;
+    this.onclose = null;
+    FakeRelaySocket.instances.push(this);
+    queueMicrotask(() => {
+      if (this.readyState !== 0) return;
+      this.readyState = 1;
+      try { this.onopen?.(); } catch {}
+    });
+  }
+  send(data) { this.sent.push(String(data)); }
+  close() {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    try { this.onclose?.(); } catch {}
+  }
+  deliver(message) { try { this.onmessage?.({ data: JSON.stringify(message) }); } catch {} }
+}
+
+const localHex = (bytes) => Buffer.from(bytes).toString('hex');
+function signNostrEvent(priv, { content, createdAt, tags, kind = 20000 }) {
+  const pubkey = localHex(nobleCurves.schnorr.getPublicKey(priv));
+  const event = { pubkey, created_at: createdAt, kind, tags, content };
+  const id = nobleHashes.sha256(new TextEncoder().encode(
+    JSON.stringify([0, event.pubkey, event.created_at, event.kind, event.tags, event.content])));
+  return { ...event, id: localHex(id), sig: localHex(nobleCurves.schnorr.sign(id, priv)) };
+}
+
+async function runNostrEligibilityChecks() {
+  const topic = 'v-donz-si/elig-' + randomBytes(4).toString('hex');
+  const RealWebSocket = globalThis.WebSocket;
+  const received = [];
+  let checks = 0;
+  FakeRelaySocket.instances.length = 0;
+  globalThis.WebSocket = FakeRelaySocket;
+  let socket = null;
+  try {
+    socket = openSignalSocket('nostr', {
+      url: 'ws://127.0.0.1:1', topic,
+      onReady: () => {},
+      onMessage: (text) => received.push(text),
+      onClose: () => {},
+    });
+    const ws = await waitFor(() => {
+      const candidate = FakeRelaySocket.instances[0];
+      return candidate && candidate.sent.length ? candidate : null;
+    }, { timeout: 5000, interval: 25, label: 'fake relay REQ' });
+    const req = JSON.parse(ws.sent[0]);
+    ok(Array.isArray(req) && req[0] === 'REQ', 'nostr REQ shape');
+    const subId = String(req[1]);
+    ws.deliver(['EOSE', subId]);
+    await waitFor(() => socket.send('probe-'.repeat(8)) === true,
+      { timeout: 5000, interval: 25, label: 'nostr socket usable' });
+    const ownEvent = ws.sent.map((raw) => {
+      try { return JSON.parse(raw); } catch { return null; }
+    }).filter((m) => Array.isArray(m) && m[0] === 'EVENT').pop()[1];
+    ws.deliver(['EVENT', subId, ownEvent]); // relay echo of OUR publish
+    await sleep(50);
+    ok(received.length === 0, `own Nostr echo must be dropped before crypto (got ${received.length})`);
+    checks++;
+
+    const priv = nobleRandomBytes(32);
+    const now = Math.floor(Date.now() / 1000);
+    const base = { content: 'A'.repeat(40), createdAt: now, tags: [['t', topic]] };
+    const ineligible = [
+      signNostrEvent(priv, { ...base, createdAt: now - 121 }),                    // stale
+      signNostrEvent(priv, { ...base, createdAt: now + 121 }),                    // future
+      signNostrEvent(priv, { ...base, kind: 20001 }),                             // wrong kind
+      signNostrEvent(priv, { ...base, tags: [['t', topic + '-other']] }),         // wrong topic
+      signNostrEvent(priv, { ...base, tags: [['t', topic], ...Array.from({ length: 16 }, () => ['x', 'y'])] }), // >16 tags
+      signNostrEvent(priv, { ...base, tags: [['t', topic], ['x', 'y'.repeat(1100)]] }), // >1024 tag chars
+    ];
+    for (const event of ineligible) ws.deliver(['EVENT', subId, event]);
+    await sleep(80);
+    ok(received.length === 0, `ineligible Nostr events must not reach onMessage (got ${received.length})`);
+    checks++;
+
+    const valid = signNostrEvent(priv, { ...base, content: 'V'.repeat(40) });
+    ws.deliver(['EVENT', subId, valid]);
+    ws.deliver(['EVENT', subId, valid]); // duplicate id: positive cache hit, no second delivery
+    await sleep(80);
+    ok(received.length === 1 && received[0] === 'V'.repeat(40),
+      `valid Nostr event delivered exactly once (got ${received.length})`);
+    checks++;
+    return { checks };
+  } finally {
+    try { socket?.close(); } catch {}
+    globalThis.WebSocket = RealWebSocket;
   }
 }
 
@@ -92,7 +200,7 @@ function startMqttBroker() {
   const clients = new Set(); // { ws, subs: Set<string> }
   // One-shot SUBACK decline (0x80) of the next subscription, like a broker
   // refusing a topic; the client's real callback then receives the error.
-  const state = { decline: 0, declined: 0 };
+  const state = { decline: 0, declined: 0, pings: 0, publishes: 0 };
   const sendPacket = (ws, type, flags, body) => {
     const remaining = body.length;
     // MQTT remaining-length variable encoding (1-2 bytes is enough here).
@@ -155,6 +263,7 @@ function startMqttBroker() {
           }
           sendPacket(ws, 11, 0, body.subarray(0, 2)); // UNSUBACK
         } else if (type === 3) { // PUBLISH (QoS 0)
+          state.publishes++;
           const topicLen = body.readUInt16BE(0);
           const topic = body.toString('utf8', 2, 2 + topicLen);
           const payload = body.subarray(2 + topicLen);
@@ -163,6 +272,7 @@ function startMqttBroker() {
             if (c.subs.has(topic)) sendPacket(c.ws, 3, 0, publish);
           }
         } else if (type === 12) { // PINGREQ
+          state.pings++;
           sendPacket(ws, 13, 0, Buffer.alloc(0));
         } else if (type === 14) { // DISCONNECT
           try { ws.close(); } catch {}
@@ -182,6 +292,8 @@ function startMqttBroker() {
     subsCount: () => { let n = 0; for (const c of clients) n += c.subs.size; return n; },
     declineNext: () => { state.decline++; },
     declinedCount: () => state.declined,
+    pingCount: () => state.pings,
+    publishCount: () => state.publishes,
   })));
 }
 
@@ -253,9 +365,11 @@ async function main() {
   // Instrumented local Tracker endpoint (assigned in the auto arm below; the
   // route filter needs it to allow that exact ws origin).
   const trackerWsInRoute = { url: 'ws://127.0.0.1:0' };
-  const results = { mode: 'local', mqtt: null, mqttDecline: null, viewer: null, voice: null, verdict: 'INCOMPLETE' };
+  const results = { mode: 'local', mqtt: null, mqttDecline: null, mqttKeepalive: null, nostrEligibility: null, viewer: null, voice: null, verdict: 'INCOMPLETE' };
   log('setup', `static :${stat.port}, mqtt ws :${broker.port}, nostr ws :${relay.port}`);
   try {
+    results.nostrEligibility = await runNostrEligibilityChecks();
+    log('nostr-eligibility', `PASS ${results.nostrEligibility.checks} cheap-gate checks (own echo/tags/time/dedup)`);
     const launchBrowser = async () => {
       const browser = await chromium.launch({
         headless: !process.env.VDS_HEADED,
@@ -276,7 +390,7 @@ async function main() {
     // Each participant: real Chromium process, fake camera/mic, only the two
     // local relay endpoints stored (the app whitelists ws://127.0.0.1), and
     // offsite traffic aborted like the other local harnesses.
-    const createParticipant = async ({ allowWs = true, trackerUrl = null } = {}) => {
+    const createParticipant = async ({ allowWs = true, trackerUrl = null, accelMqttKeepalive = false } = {}) => {
       const browser = await launchBrowser();
       const context = await browser.newContext({
         permissions: ['camera', 'microphone'],
@@ -308,6 +422,27 @@ async function main() {
         try { localStorage.setItem('v_donz_si_trackers_v2', JSON.stringify(tracker ? [tracker] : [])); } catch {}
       }, { mqtt: mqttWs, nostr: nostrWs, tracker: trackerUrl });
       await context.addInitScript(vdsInstrument);
+      if (accelMqttKeepalive) {
+        // Fixture acceleration only: the real MQTT client keeps keepalive 30 s
+        // (its manager ticks every 15 s; PINGREQ on the 2nd tick). Compress
+        // that fixture tick and the 25 s hello cadence so the test observes
+        // real PINGREQ/PUBLISH frames without a 30–45 s baseline. No app code
+        // reads these timings.
+        await context.addInitScript(() => {
+          window.__vdsCspViolations = [];
+          const record = (ev) => {
+            try { window.__vdsCspViolations.push({ directive: ev.violatedDirective || '', blocked: ev.blockedURI || '' }); } catch {}
+          };
+          window.addEventListener('securitypolicyviolation', record);
+          document.addEventListener('securitypolicyviolation', record);
+          const origSetInterval = window.setInterval;
+          window.setInterval = function (fn, ms, ...args) {
+            if (ms === 15000) ms = 250;       // MQTT keepalive manager tick
+            else if (ms === 25000) ms = 300;  // hello presence cadence
+            return origSetInterval.call(this, fn, ms, ...args);
+          };
+        });
+      }
       const page = await context.newPage();
       return { browser, context, page };
     };
@@ -334,6 +469,216 @@ async function main() {
       log('mqtt', `PASS discovery + chat over local ws broker (${JSON.stringify(seenAt)})`);
       await a.browser.close();
       await b.browser.close();
+    }
+
+    // ============ MQTT keepalive: real PINGREQ under CSP, socket stays usable ============
+    // CSP is `worker-src 'none'`; the vendored client's default 'auto' timer
+    // variant builds a Blob Worker and would never tick, so no PINGREQ would
+    // be sent. timerVariant 'native' must keep the real keepalive alive.
+    {
+      log('mqtt-keepalive', 'accelerated keepalive: native timers must send real PINGREQ');
+      const room = `mqtt-ka-${randomBytes(3).toString('hex')}`;
+      const a = await createParticipant({ accelMqttKeepalive: true });
+      const b = await createParticipant({ accelMqttKeepalive: true });
+      await enterRoom(a.page, `${baseUrl}#push=${encodeURIComponent(room)}&signal=mqtt`);
+      await enterRoom(b.page, `${baseUrl}#view=${encodeURIComponent(room)}&signal=mqtt`);
+      await waitFor(() => peerCount(b.page).then((n) => n >= 1),
+        { label: 'keepalive peers discovered', timeout: 30000 });
+      const basePings = broker.pingCount();
+      const basePublishes = broker.publishCount();
+      await waitFor(() => Promise.resolve(broker.pingCount() >= basePings + 2 ? true : null),
+        { label: 'real PINGREQ frames reached the broker', timeout: 10000, interval: 100 });
+      await waitFor(() => Promise.resolve(broker.publishCount() > basePublishes ? true : null),
+        { label: 'MQTT publish still flows after keepalive ticks', timeout: 10000, interval: 100 });
+      const summary = await a.page.evaluate(() => (document.getElementById('signalSummary')?.textContent || '').trim());
+      const ready = summary.match(/(\d+)\s*\/\s*(\d+)/);
+      ok(ready && Number(ready[1]) >= 1, `MQTT slot not ready after keepalive: ${summary}`);
+      const workerViolations = await a.page.evaluate(() =>
+        (window.__vdsCspViolations || []).filter((v) => /worker/i.test(v.directive || '')));
+      ok(workerViolations.length === 0,
+        `timerVariant native must not attempt a Worker: ${JSON.stringify(workerViolations)}`);
+      results.mqttKeepalive = { pingDelta: broker.pingCount() - basePings, signals: summary, workerViolations: 0 };
+      log('mqtt-keepalive', `PASS PINGREQ=${results.mqttKeepalive.pingDelta}, summary=${summary}, no worker CSP violation`);
+      await a.browser.close();
+      await b.browser.close();
+    }
+
+    // ============ keepEstablished settings apply: live PC-bound work survives ============
+    // Retained established sessions must keep chat, file lanes and voice
+    // usable across a signaling restart; their eventual death must still
+    // clean up through the normal close path.
+    {
+      log('keep-established', 'settings apply while chat/file/voice are live');
+      const room = `keep-${randomBytes(3).toString('hex')}`;
+      const a = await createParticipant();
+      const b = await createParticipant();
+      await enterRoom(a.page, `${baseUrl}#push=${encodeURIComponent(room)}&signal=mqtt`);
+      await enterRoom(b.page, `${baseUrl}#view=${encodeURIComponent(room)}&signal=mqtt`);
+      await waitFor(() => Promise.all([peerCount(a.page), peerCount(b.page)])
+        .then(([na, nb]) => (na >= 1 && nb >= 1 ? true : null)),
+      { label: 'keep-established peers discovered', timeout: 30000 });
+      // Voice: its own PC must survive the signaling ownership change.
+      await a.page.click('#btnVoiceJoin');
+      await b.page.click('#btnVoiceJoin');
+      await waitFor(() => a.page.locator('#btnVoiceMute').isVisible(),
+        { label: 'A joined voice before apply', timeout: 20000 });
+      await waitFor(() => b.page.locator('#voiceAudioWrap audio').count().then((n) => n >= 1),
+        { label: 'A voice reached B before apply', timeout: 30000 });
+      // Require a real, connected modern-trickle PC on the applying page and
+      // retain both its identity AND the previous owner object. The post-apply
+      // assertions then prove this SAME native PC survived, its old ICE owner
+      // is dead/cleared, and (via the chat below and the parked mid-flight
+      // file completing afterwards) control on it is still usable.
+      const retainedPcIndex = await a.page.evaluate(() => {
+        const pcs = window.__vds?.pcs || [];
+        const index = pcs.findIndex(({ pc }) => pc.connectionState === 'connected'
+          && pc._trickle && pc._trickle.dead !== true);
+        if (index >= 0) {
+          pcs[index].pc.__keepRetained = true;
+          pcs[index].pc.__keepOldTrickle = pcs[index].pc._trickle;
+        }
+        return index;
+      });
+      ok(retainedPcIndex >= 0,
+        'no connected retained PC owned a live trickle state before settings apply');
+      // Real mid-flight transfer across the panel Apply: start a genuine
+      // 180 KiB send now and park every chunk read after the first AT THE
+      // SENDER (same File.slice/Blob.arrayBuffer seam as the other local
+      // harnesses, scoped by this exact file name+size). Chunk 0 crosses
+      // the real file lane, the rest stay unread, and only then does the
+      // real panel Apply run. The gate is always released (proof of pending
+      // is above; failures below still release it in the enclosing finally).
+      const fileName = `keep-file-${TOK}.bin`;
+      const fileBytes = Buffer.alloc(180 * 1024);
+      for (let i = 0; i < fileBytes.length; i++) fileBytes[i] = (i * 31 + 7) & 0xff;
+      let receivedBeforeApply = null;
+      let parkedReadsBeforeApply = 0;
+      let fileSha256 = '';
+      const releaseKeepFileGate = async () => {
+        try {
+          await a.page.evaluate(() => {
+            const s = window.__keepFileGate;
+            if (!s || s.released) return;
+            s.released = true;
+            File.prototype.slice = s.origSlice;
+            s.gate.resolve();
+          });
+        } catch (_) {}
+      };
+      try {
+        const armed = await a.page.evaluate(({ name, size }) => {
+          if (window.__keepFileGate) throw new Error('keep-established: stale file gate');
+          const origSlice = File.prototype.slice;
+          const gate = Promise.withResolvers();
+          const s = { origSlice, gate, parked: 0, released: false };
+          window.__keepFileGate = s;
+          File.prototype.slice = function (start, end, type) {
+            const blob = origSlice.call(this, start, end, type);
+            if (!s.released && this.name === name && this.size === size && start >= 64 * 1024) {
+              const read = blob.arrayBuffer.bind(blob);
+              blob.arrayBuffer = () => { s.parked++; return gate.promise.then(read); };
+            }
+            return blob;
+          };
+          return true;
+        }, { name: fileName, size: fileBytes.length });
+        ok(armed === true, 'failed to arm the sender file-chunk gate');
+        await a.page.setInputFiles('#fileInput', {
+          name: fileName, mimeType: 'application/octet-stream', buffer: fileBytes,
+        });
+        await waitFor(() => a.page.evaluate(() => (window.__keepFileGate?.parked || 0) > 0),
+          { label: 'a real sender chunk read parked mid-transfer', timeout: 20000 });
+        parkedReadsBeforeApply = await a.page.evaluate(() => window.__keepFileGate.parked);
+        receivedBeforeApply = await waitFor(() => b.page.evaluate((name) => {
+          const row = Array.from(document.querySelectorAll('.transfer-item'))
+            .find((el) => (el.textContent || '').includes(name));
+          if (!row) return null;
+          const m = (row.querySelector('[data-bytes]')?.textContent || '').match(/([\d.]+)\s*(B|KB|MB|GB)/);
+          const mult = { B: 1, KB: 1024, MB: 1024 * 1024, GB: 1024 * 1024 * 1024 };
+          const bytes = m ? Math.round(Number(m[1]) * mult[m[2]]) : 0;
+          return { bytes, done: /完成|Done/.test(row.textContent || ''), saved: !!row.querySelector('[data-dl]') };
+        }, fileName).then((s) => (s && s.bytes >= 64 * 1024 ? s : null)),
+        { label: 'first file chunk reached B before apply', timeout: 20000 });
+        ok(!receivedBeforeApply.done && !receivedBeforeApply.saved,
+          `file was not mid-flight before apply: ${JSON.stringify(receivedBeforeApply)}`);
+        const senderPending = await a.page.evaluate((name) => {
+          const row = Array.from(document.querySelectorAll('.transfer-item'))
+            .find((el) => (el.textContent || '').includes(name));
+          return row ? { done: /完成|Done/.test(row.textContent || ''), saved: !!row.querySelector('[data-dl]') } : null;
+        }, fileName);
+        ok(senderPending && !senderPending.done && !senderPending.saved,
+          `sender did not report a pending transfer before apply: ${JSON.stringify(senderPending)}`);
+        // Apply saved settings (same local endpoint) through the real panel.
+        await a.page.click('#signalConfigBtn');
+        await a.page.waitForSelector('#signalApplyBtn', { state: 'visible', timeout: 10000 });
+        await a.page.click('#signalApplyBtn');
+        await waitFor(() => peerCount(a.page).then((n) => (n >= 1 ? true : null)),
+          { label: 'established peer retained after settings apply', timeout: 20000 });
+        const retainedPc = await a.page.evaluate(() => {
+          const entry = (window.__vds?.pcs || []).find(({ pc }) => pc.__keepRetained);
+          if (!entry) return null;
+          return {
+            connected: entry.pc.connectionState === 'connected',
+            hasTrickle: !!entry.pc._trickle,
+            candSink: entry.pc._candSink != null,
+            oldTrickleDead: entry.pc.__keepOldTrickle?.dead === true,
+            oldFlushTimer: entry.pc.__keepOldTrickle?.flushTimer ?? null,
+          };
+        });
+        ok(retainedPc && retainedPc.connected,
+          `retained native PC did not survive settings apply: ${JSON.stringify(retainedPc)}`);
+        // The old owner must be DEAD and detached, not merely absent from the
+        // PC: chat/file below then prove control on this same retained PC.
+        ok(retainedPc.hasTrickle === false && retainedPc.candSink === false
+          && retainedPc.oldTrickleDead === true && retainedPc.oldFlushTimer === null,
+          `old trickle/ICE owner was not disposed on the retained PC: ${JSON.stringify(retainedPc)}`);
+        ok(await a.page.locator('#btnVoiceMute').isVisible(), 'voice join state lost after settings apply');
+        ok(await b.page.locator('#voiceAudioWrap audio').count() >= 1, 'remote voice audio lost after settings apply');
+        const chatText = `keep-chat-${TOK}`;
+        await sendChat(a.page, chatText);
+        await waitFor(() => chatTexts(b.page).then((list) => list.includes(chatText)),
+          { label: 'chat over the retained session', timeout: 20000 });
+        // Same native PC and old-owner disposal are proven; release the
+        // parked reads and require the transfer to finish normally.
+        await releaseKeepFileGate();
+        await waitFor(() => b.page.evaluate((name) => {
+          const row = Array.from(document.querySelectorAll('.transfer-item'))
+            .find((el) => (el.textContent || '').includes(name));
+          return !!(row && /完成|Done/.test(row.textContent || '') && row.querySelector('[data-dl]'));
+        }, fileName), { label: 'file transfer completed on B after apply', timeout: 30000 });
+        await waitFor(() => a.page.evaluate((name) => {
+          const row = Array.from(document.querySelectorAll('.transfer-item'))
+            .find((el) => (el.textContent || '').includes(name));
+          return !!(row && /完成|Done/.test(row.textContent || ''));
+        }, fileName), { label: 'sender completed the transfer after apply', timeout: 30000 });
+        // Verify the receiver's ACTUAL browser download: click its real Save
+        // button, then compare the downloaded bytes' length and sha256.
+        const [download] = await Promise.all([
+          b.page.waitForEvent('download', { timeout: 25000, predicate: (d) => d.suggestedFilename() === fileName }),
+          b.page.locator('.transfer-item').filter({ hasText: fileName }).locator('button[data-dl]').click(),
+        ]);
+        const chunks = [];
+        for await (const chunk of await download.createReadStream()) chunks.push(Buffer.from(chunk));
+        const received = Buffer.concat(chunks);
+        fileSha256 = createHash('sha256').update(received).digest('hex');
+        const wantSha256 = createHash('sha256').update(fileBytes).digest('hex');
+        ok(received.length === fileBytes.length && received.equals(fileBytes) && fileSha256 === wantSha256,
+          `receiver download mismatch: ${received.length} bytes sha256=${fileSha256}, want ${fileBytes.length} sha256=${wantSha256}`);
+      } finally {
+        await releaseKeepFileGate();
+      }
+      // Abrupt peer death (no leave message): the retained session's own
+      // close/liveness path must still remove it from A.
+      await b.browser.close();
+      await waitFor(() => peerCount(a.page).then((n) => (n === 0 ? true : null)),
+        { label: 'retained session death cleaned up on A', timeout: 35000 });
+      results.keepEstablished = {
+        chat: true, file: true, voiceKept: true, peerCleaned: true,
+        filePendingBeforeApply: { parkedReads: parkedReadsBeforeApply, receivedBytes: receivedBeforeApply?.bytes ?? null },
+        fileSha256
+      };
+      log('keep-established', 'PASS chat/file/voice survived apply; parked mid-flight file completed byte-identically; abrupt peer death cleaned up');
+      await a.browser.close();
     }
 
     // ================= MQTT declined SUBACK, then app-owned retry =================

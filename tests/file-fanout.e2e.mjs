@@ -14,6 +14,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { waitForBufferDrain, FILE_HIGH_WATERMARK, FILE_LOW_WATERMARK } from '../file-transfer.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sha256 = (b) => createHash('sha256').update(b).digest('hex');
@@ -21,6 +22,62 @@ const HIGH = 1024 * 1024; // app FILE_HIGH_WATERMARK
 const FAILED = /Failed|传输失败/;
 const DONE = /完成|Done/;
 const ok = (c, m) => { if (!c) throw new Error(m); };
+
+// Finite, local contract check for the per-lane drain helper: a closed lane or
+// a cancelled wait must never report success, a real close settles promptly,
+// bufferedamountlow is honored only while the lane is open, and no listener is
+// left behind. No browser, no network.
+function drainLane({ state = 'open', buffered = 0 } = {}) {
+  const listeners = new Map();
+  return {
+    readyState: state,
+    bufferedAmount: buffered,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+    emit(type) { for (const fn of Array.from(listeners.get(type) || [])) fn(); },
+    get listenerCount() { let n = 0; for (const set of listeners.values()) n += set.size; return n; },
+  };
+}
+
+async function assertDrainContract() {
+  const closed = drainLane({ state: 'closed', buffered: FILE_HIGH_WATERMARK * 2 });
+  ok((await waitForBufferDrain(closed, Date.now() + 1000)) === false,
+    'drain: closed lane reported success');
+  const canceled = drainLane({ state: 'open', buffered: 0 });
+  ok((await waitForBufferDrain(canceled, Date.now() + 1000, () => true)) === false,
+    'drain: canceled wait reported success');
+  const low = drainLane({ state: 'open', buffered: 10 });
+  ok((await waitForBufferDrain(low, Date.now() + 1000)) === true,
+    'drain: already-low lane did not resolve true');
+
+  const closing = drainLane({ state: 'open', buffered: FILE_HIGH_WATERMARK + 1 });
+  const closeStart = Date.now();
+  const closeWait = waitForBufferDrain(closing, closeStart + 5000);
+  setTimeout(() => { closing.readyState = 'closed'; closing.emit('close'); }, 10);
+  ok((await closeWait) === false, 'drain: close did not settle false');
+  ok(Date.now() - closeStart < 1000, 'drain: close did not settle promptly');
+
+  const lowEvent = drainLane({ state: 'open', buffered: FILE_HIGH_WATERMARK + 1 });
+  const lowWait = waitForBufferDrain(lowEvent, Date.now() + 5000);
+  setTimeout(() => {
+    lowEvent.bufferedAmount = FILE_LOW_WATERMARK;
+    lowEvent.emit('bufferedamountlow');
+  }, 10);
+  ok((await lowWait) === true, 'drain: bufferedamountlow did not succeed on an open lane');
+
+  const lateClose = drainLane({ state: 'open', buffered: FILE_HIGH_WATERMARK + 1 });
+  const lateWait = waitForBufferDrain(lateClose, Date.now() + 5000);
+  setTimeout(() => {
+    lateClose.readyState = 'closed';
+    lateClose.emit('bufferedamountlow');
+  }, 10);
+  ok((await lateWait) === false, 'drain: closed lane succeeded via bufferedamountlow');
+  ok(closing.listenerCount === 0 && lowEvent.listenerCount === 0 && lateClose.listenerCount === 0,
+    'drain: event listeners leaked after settlement');
+}
 
 async function waitFor(probe, { timeout = 30000, interval = 400, label = 'condition' } = {}) {
   const end = Date.now() + timeout;
@@ -278,6 +335,7 @@ export async function runFileFanout({ parts, baseUrl, relayUrl, scratchDir } = {
   ok(typeof relayUrl === 'string' || relayUrl == null, 'runFileFanout: relayUrl must be a string');
   for (let i = 0; i < 4; i++) ok(parts[i]?.page && parts[i]?.context, `runFileFanout: parts[${i}] needs page+context`);
   await fs.mkdir(scratchDir, { recursive: true });
+  await assertDrainContract();
 
   const [p1, p2, p3, p4] = parts;
   const tok = randomBytes(3).toString('hex');
@@ -358,8 +416,10 @@ export async function runFileFanout({ parts, baseUrl, relayUrl, scratchDir } = {
     ] };
   }
 
-  // Pressure (simulated): app parks at the fake watermark, packets freeze;
-  // after release the native sender queue is sampled (no WAN claim).
+  // Pressure (simulated): the pressured recipient's lanes park at the fake
+  // watermark, but per-recipient cursors keep the other recipients moving
+  // (no cross-recipient head-of-line blocking). After release the native
+  // sender queue is sampled (no WAN claim).
   {
     const f = fx.pressure;
     const freshP1P4 = await waitFor(() => findP1P4(p1.page, p4.page), { timeout: 20000, interval: 500, label: 'P1<->P4 file PC pair (pressure rediscovery)' });
@@ -369,6 +429,7 @@ export async function runFileFanout({ parts, baseUrl, relayUrl, scratchDir } = {
       throw new Error(`pressure: expected 4 scoped lanes, got ${scoped} pcIdx=${freshP1P4.p1} openByPc=${JSON.stringify(diag)}`);
     }
     const before = await packets(p1.page);
+    cases.pressure = { simulated: true };
     try {
       await p1.page.setInputFiles('#fileInput', { name: f.name, mimeType: 'application/octet-stream', buffer: f.buf });
       await waitFor(async () => {
@@ -376,13 +437,29 @@ export async function runFileFanout({ parts, baseUrl, relayUrl, scratchDir } = {
         return r >= 4 ? r : null;
       }, { timeout: 20000, interval: 200, label: 'workers parked on simulated watermark' });
       const mid = await packets(p1.page);
-      await sleep(600);
-      ok((await packets(p1.page)) === mid, 'pressure: packets moved while simulated drain blocked');
-      cases.pressure = { simulated: true, heldPacketDelta: mid - before };
+      // Fast recipients (P2/P3) must finish while P4's lanes stay parked.
+      await waitFor(async () => {
+        const [r2, r3] = await Promise.all([row(p2.page, f.name), row(p3.page, f.name)]);
+        return DONE.test(r2.speed) && DONE.test(r3.speed) ? { r2: r2.speed, r3: r3.speed } : null;
+      }, { timeout: 30000, interval: 500, label: 'fast recipients finish while the pressured recipient is parked' });
+      const afterFast = await packets(p1.page);
+      // The fast recipients may already have completed before `mid` was
+      // sampled; their DONE rows above are the progress evidence. Only a
+      // regressed packet count would be wrong.
+      ok(afterFast >= mid, 'pressure: packet count regressed while the pressured recipient was parked');
+      const p4Parked = await row(p4.page, f.name);
+      ok(p4Parked.found && !DONE.test(p4Parked.speed),
+        `pressure: pressured recipient finished while its lanes were parked: ${JSON.stringify(p4Parked)}`);
+      Object.assign(cases.pressure, { fastCompleted: true, parkedRecipientDone: false, heldPacketDelta: afterFast - before });
     } finally {
       cases.pressure.nativeMaxAfterRelease = await pressure(p1.page, 'release', freshP1P4.p1).catch(() => null);
     }
     await Promise.all([p2, p3, p4].map((p) => waitRowReady(p, f.name)));
+    // Release settles P4 without disturbing the already-complete recipients.
+    await waitFor(async () => {
+      const r4 = await row(p4.page, f.name);
+      return DONE.test(r4.speed) ? r4 : null;
+    }, { timeout: 30000, interval: 500, label: 'pressured recipient completes after release' });
     cases.pressure.downloads = [
       await downloadOk(p2, f, 'P2', scratchDir), await downloadOk(p3, f, 'P3', scratchDir), await downloadOk(p4, f, 'P4', scratchDir),
     ];

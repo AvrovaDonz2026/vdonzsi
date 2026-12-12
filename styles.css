@@ -28,9 +28,16 @@
       --code-ink: #2D2921;
 
       --success: #5F6B54;
-      --warn: #A2673A;
+      --warn: #96592C; /* AA on panel/panel-3 in light mode (was 4.02:1) */
       --danger: #9C3A24;
       --info: #565F6A;
+
+      /* Fixed dark stage palette: the video surface stays near-black in BOTH
+         themes, so stage text must never come from theme ink tokens. */
+      --stage-bg: #110F0C;
+      --stage-ink: #F2EDE3;
+      --stage-ink-muted: #B8AE9E;
+      --focus-ring: var(--seal);
 
       --grid-dot: rgba(21, 20, 15, 0.065);
       --radius: 0px;
@@ -84,6 +91,7 @@
 
       --grid-dot: rgba(242, 237, 227, 0.045);
       --accent: var(--signal);
+      --focus-ring: var(--signal-led);
     }
 
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -113,6 +121,26 @@
     button { cursor: pointer; border: none; background: none; }
     .hidden { display: none !important; }
 
+    /* Keyboard-only focus ring. Placed after the outline:none field rules'
+       ancestors with an element+pseudo selector so no field lookup style can
+       cancel it; --focus-ring is theme-aware and overridden on the dark stage. */
+    a:focus-visible, button:focus-visible, input:focus-visible,
+    select:focus-visible, textarea:focus-visible, summary:focus-visible,
+    [tabindex]:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 2px;
+    }
+    .input:focus-visible, .textarea:focus-visible, .select:focus-visible,
+    .chat-input:focus-visible, .link-row input:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 1px;
+      border-color: var(--focus-ring);
+    }
+    .stage-hud :focus-visible, .tile-btn:focus-visible,
+    .stage-placeholder :focus-visible {
+      outline-color: var(--stage-ink);
+    }
+
     /* Top Bar — Editorial Masthead */
     .topbar {
       display: flex;
@@ -129,7 +157,11 @@
       display: flex;
       align-items: center;
       gap: 11px;
+      padding: 4px;
+      margin: -4px;
       cursor: pointer;
+      color: inherit;
+      font: inherit;
     }
 
     .brand-sigil {
@@ -260,6 +292,13 @@
       font-size: 12px;
       font-family: var(--font-mono);
       letter-spacing: 0.04em;
+    }
+    @media (pointer: coarse) {
+      /* Touch targets: report-named small controls reach >=36x36 (44 for the
+         roomy chat composer row where it fits without clipping). */
+      .btn-sm, .tile-btn, button.hud-chip, .chat-del { min-width: 36px; min-height: 36px; }
+      .chat-composer-row .btn { min-height: 44px; }
+      .chat-del { padding: 8px; }
     }
 
     /* Landing View — Filed Document Sheet */
@@ -539,7 +578,11 @@
       pointer-events: auto;
     }
 
-    .video-tile:hover .tile-actions { opacity: 1; }
+    .video-tile:hover .tile-actions,
+    .video-tile:focus-within .tile-actions { opacity: 1; }
+    @media (hover: none) {
+      .tile-actions { opacity: 1; }
+    }
 
     .tile-btn {
       background: rgba(17, 15, 12, 0.88);
@@ -548,6 +591,11 @@
       padding: 3px 8px;
       font-family: var(--font-mono);
       font-size: 11px;
+    }
+    @media (hover: none) {
+      /* No hover reveal on touch: keep the controls tappable without overlap. */
+      .tile-bar { bottom: 4px; left: 4px; right: 4px; }
+      .tile-btn { padding: 6px 10px; }
     }
 
     .tile-btn:hover { background: var(--seal); border-color: var(--seal); }
@@ -565,9 +613,12 @@
       gap: 10px;
       padding: 28px;
       text-align: center;
-      color: #9A9184;
-      background: #110F0C;
+      color: var(--stage-ink-muted);
+      background: var(--stage-bg);
     }
+
+    #placeholderTitle { color: var(--stage-ink); }
+    #placeholderSub { color: var(--stage-ink-muted); }
 
     .stage-hud {
       position: absolute;
@@ -894,10 +945,14 @@
 
     /* File Transfer */
     .drop-zone {
+      display: block;
+      width: 100%;
       border: 1px dashed var(--rule-2);
       padding: 18px 14px;
       text-align: center;
       background: var(--panel-3);
+      color: var(--ink);
+      font: inherit;
       transition: all 160ms var(--ease);
       cursor: pointer;
     }
@@ -907,7 +962,13 @@
       background: var(--panel-2);
     }
 
-    .drop-zone p {
+    .drop-zone-title {
+      font-weight: 600;
+      font-size: 13px;
+    }
+
+    .drop-zone-sub {
+      display: block;
       font-size: 12px;
       color: var(--muted);
       margin-top: 4px;
@@ -1004,7 +1065,14 @@
     }
 
     body.obs-clean .stage-hud { opacity: 0; transition: opacity 0.2s; }
-    body.obs-clean .video-stage:hover .stage-hud { opacity: 1; }
+    body.obs-clean .video-stage:hover .stage-hud,
+    body.obs-clean .stage-hud:focus-within { opacity: 1; }
+    @media (hover: none) {
+      /* Touch has no hover: reveal only the explicit exit, not the full HUD. */
+      body.obs-clean .stage-hud { opacity: 1; }
+      body.obs-clean #hudRoleChip,
+      body.obs-clean #hudStreamChip { display: none; }
+    }
 
     /* Toast */
     .toast-wrap {
@@ -1063,12 +1131,12 @@
       flex: none;
       background: none;
       border: none;
-      color: var(--muted);
+      color: var(--ink-2); /* AA with margin on panel-3 in both themes; opacity 1 as rendered */
       font-size: 12px;
       line-height: 1;
       cursor: pointer;
       padding: 0 2px;
-      opacity: 0.55;
+      opacity: 1;
     }
     .chat-del:hover { color: var(--danger); opacity: 1; }
     .chat-text { white-space: pre-wrap; color: var(--ink); }
@@ -1089,7 +1157,11 @@
       text-align: center;
     }
     .chat-composer { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
-    .chat-composer-row { display: flex; gap: 6px; }
+    .chat-composer-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .chat-composer-row .btn { max-width: 100%; }
+    /* No spacer span: keep Send at the trailing edge on one line, and still
+       right-aligned on its own line after wrapping at narrow widths. */
+    .chat-composer-row #chatSendBtn { margin-left: auto; }
     .chat-input {
       flex: 1;
       min-width: 0;

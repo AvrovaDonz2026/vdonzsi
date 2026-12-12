@@ -111,9 +111,9 @@ function storageHelpers() {
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
-  const writeEntry = async (token, records, expiresAt, withSidecar) => {
+  const writeEntry = async (token, records, expiresAt, withSidecar, exclusions = []) => {
     const { key, fp } = await derive(token);
-    const bytes = await seal(key, { v: 3, expiresAt, records, exclusions: [] });
+    const bytes = await seal(key, { v: 3, expiresAt, records, exclusions });
     const db = await openDb();
     await new Promise((resolve, reject) => {
       const tx = db.transaction('msgs', 'readwrite');
@@ -134,6 +134,81 @@ function storageHelpers() {
     await new Promise((resolve, reject) => {
       const tx = db.transaction('files', 'readwrite');
       tx.objectStore('files').put({ at: Date.now(), total: bytesLen, senderAttested: false, chunks: [merged] }, fp + '|' + aid);
+      tx.oncomplete = resolve; tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  };
+  // ---- v4 attachment fixture (row version/own key/AAD as the app writes) ----
+  const deriveAttachment = async (token) => {
+    const prk = await crypto.subtle.importKey('raw', enc.encode('v-donz-si/chat-seed/v2:' + token), 'HKDF', false, ['deriveKey']);
+    const attachmentKey = await crypto.subtle.deriveKey(
+      { name: 'HKDF', hash: 'SHA-256', salt: enc.encode('v-donz-si/chat-salt/v2'), info: enc.encode('v-donz-si/chat-idb-attachment/v4') },
+      prk, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+    const fpBuf = await crypto.subtle.digest('SHA-256', enc.encode('v-donz-si/chat-fp/v3:' + token));
+    const fp = Array.from(new Uint8Array(fpBuf)).slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
+    return { attachmentKey, fp };
+  };
+  const fillPattern = (size, seed) => {
+    const out = new Uint8Array(size);
+    for (let i = 0; i < size; i++) out[i] = (i * 31 + seed) & 255;
+    return out;
+  };
+  const writeFileRowV4 = async (token, aid, sizes, opts = {}) => {
+    const { attachmentKey, fp } = await deriveAttachment(token);
+    const entryKey = opts.useEntryKey ? (await derive(token)).key : attachmentKey;
+    const total = sizes.reduce((a, b) => a + b, 0);
+    const totalChunks = total === 0 ? 0 : sizes.length;
+    const attested = opts.attested === true;
+    const parts = [];
+    for (let chunkIdx = 0; chunkIdx < sizes.length; chunkIdx++) {
+      const plain = fillPattern(sizes[chunkIdx], (opts.seed || 0) + chunkIdx);
+      const aad = enc.encode(JSON.stringify([4, fp, aid, total, chunkIdx, totalChunks, attested]));
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, entryKey, plain));
+      const merged = new Uint8Array(12 + ct.length);
+      merged.set(iv, 0); merged.set(ct, 12);
+      parts.push(merged);
+    }
+    const packedParts = opts.swap && parts.length > 1 ? parts.slice().reverse() : parts;
+    const row = {
+      at: Date.now(),
+      total: opts.storedTotal != null ? opts.storedTotal : total,
+      senderAttested: attested,
+      packed: new Blob(packedParts),
+    };
+    // Fixture-only version control: production always writes v: 4. Tests can
+    // simulate a stripped discriminator or an unknown future version.
+    if (opts.omitVersion) delete row.v;
+    else row.v = opts.version !== undefined ? opts.version : 4;
+    const db = await openDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('files', 'readwrite');
+      tx.objectStore('files').put(row, fp + '|' + aid);
+      tx.oncomplete = resolve; tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+    return { total };
+  };
+  // Old (pre-version) packed layout: one iv||cipher record per 1 MiB chunk
+  // under the record-entry key, no AAD. Must remain readable until expiry.
+  const writeFileRowLegacyPacked = async (token, aid, size, seed, opts = {}) => {
+    const { key, fp } = await derive(token);
+    const parts = [];
+    for (let offset = 0; offset < size; offset += 1024 * 1024) {
+      const plain = fillPattern(Math.min(1024 * 1024, size - offset), seed);
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain));
+      const merged = new Uint8Array(12 + ct.length);
+      merged.set(iv, 0); merged.set(ct, 12);
+      parts.push(merged);
+    }
+    let packed = new Blob(parts);
+    // Fixture-only geometry tamper: append bytes no legitimate writer emitted.
+    if (opts.trailingBytes > 0) packed = new Blob([packed, new Uint8Array(opts.trailingBytes)]);
+    const db = await openDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('files', 'readwrite');
+      tx.objectStore('files').put({ at: Date.now(), total: size, senderAttested: false, packed }, fp + '|' + aid);
       tx.oncomplete = resolve; tx.onerror = () => reject(tx.error);
     });
     db.close();
@@ -174,7 +249,10 @@ function storageHelpers() {
     db.close();
     return bytes ? open(key, bytes) : null;
   };
-  return { derive, seal, open, openDb, writeEntry, writeFileRow, snapshot, readEntry };
+  return {
+    derive, seal, open, openDb, writeEntry, writeFileRow, snapshot, readEntry,
+    deriveAttachment, fillPattern, writeFileRowV4, writeFileRowLegacyPacked,
+  };
 }
 
 function callHelpers(page, fn, arg) {
@@ -191,6 +269,36 @@ async function poll(fn, label, timeout = 15000) {
     await sleep(150);
   }
   throw new Error(`timeout: ${label} (last=${JSON.stringify(last)})`);
+}
+
+const patternBytes = (size, seed) => {
+  const b = Buffer.alloc(size);
+  for (let i = 0; i < size; i++) b[i] = (i * 31 + seed) & 255;
+  return b;
+};
+const patternChunks = (sizes, seed) => Buffer.concat(sizes.map((n, i) => patternBytes(n, seed + i)));
+
+async function downloadCardBytes(page, name) {
+  const card = page.locator('#chatList .chat-msg').filter({ hasText: name }).first();
+  await card.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 30000 });
+  const [dl] = await Promise.all([
+    page.waitForEvent('download', { timeout: 30000 }),
+    card.locator('[data-chat-dl]').click(),
+  ]);
+  return { name: dl.suggestedFilename(), buf: await fs.readFile(await dl.path()) };
+}
+
+async function expectNoDownloadAndUnavailable(page, name, label) {
+  const card = page.locator('#chatList .chat-msg').filter({ hasText: name }).first();
+  const btn = card.locator('[data-chat-dl]');
+  await btn.waitFor({ state: 'visible', timeout: 30000 });
+  const gotDownload = page.waitForEvent('download', { timeout: 2500 }).then(() => true).catch(() => false);
+  await btn.click();
+  assert(!(await gotDownload), `${label}: tampered v4 row must not decrypt/download`);
+  await poll(async () => {
+    const text = await card.locator('[data-chat-file-status]').textContent().catch(() => '');
+    return /unavailable|不可用/i.test(text || '') ? text : null;
+  }, `${label}: card reports unavailable`, 15000);
 }
 
 let ok = false;
@@ -236,6 +344,27 @@ try {
     await context.addInitScript((url) => {
       try { localStorage.setItem('v_donz_si_nostr_v1', JSON.stringify([url])); } catch {}
     }, relayUrl);
+    // Deterministic gate for the chat entry decrypt: arm only for the next
+    // same-origin navigation (sessionStorage marker), skip the startup
+    // retention decrypt (1), and hold the entry decrypt until released.
+    await context.addInitScript(() => {
+      const g = { arm: false, skip: 0, hits: 0, release: null };
+      window.__vdsGate = g;
+      try {
+        if (sessionStorage.getItem('vds-gate-pending') === '1') {
+          sessionStorage.removeItem('vds-gate-pending');
+          g.arm = true;
+          g.skip = 1; // pruneChatRetention decrypts first
+        }
+      } catch {}
+      const orig = crypto.subtle.decrypt.bind(crypto.subtle);
+      crypto.subtle.decrypt = function (...args) {
+        if (!g.arm) return orig(...args);
+        if (g.skip > 0) { g.skip--; return orig(...args); }
+        g.hits++;
+        return orig(...args).then((val) => new Promise((resolve) => { g.release = () => resolve(val); }));
+      };
+    });
     const page = await context.newPage();
     page.on('pageerror', (e) => log(name + ':pageerror', String((e && e.message) || e)));
     const home = async (p) => {
@@ -359,6 +488,177 @@ try {
         assert(buf.length === 8 && buf.every((b) => b === 5), `${name} legacy attachment bytes wrong: len=${buf.length}`);
         log(name, 'legacy attachment download delivered legacy.bin with the exact seeded bytes');
       }
+      await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+    }
+
+    // ---- Gated load vs durable writes: a pre-merge flush (pagehide) must not
+    // replace the stored snapshot; the merge must preserve served records +
+    // exclusions and write them once after loading, including attachment bytes.
+    {
+      const gateTok = `st-gate-${TOK}`;
+      const gateAid = 'gateaid1';
+      const gateRecs = [
+        { id: 'gate-old-1', from: 'p', name: 'P', text: 'gated-old', ts: 10, kind: 'text' },
+        { id: 'gate-old-2', from: 'p', name: 'P', text: '', ts: 11, kind: 'file',
+          file: { transferId: 'seed-gate', aid: gateAid, name: 'gate.bin', size: 4096, mime: 'application/octet-stream' } },
+      ];
+      await callHelpers(page, async (h, t) => {
+        await h.writeEntry(t.tok, t.recs, Date.now() + 3600000, true, [{ id: 'gate-gone', ts: 9 }]);
+        await h.writeFileRowV4(t.tok, t.aid, [4096], { seed: 41 });
+      }, { tok: gateTok, recs: gateRecs, aid: gateAid });
+      await page.evaluate(() => sessionStorage.setItem('vds-gate-pending', '1'));
+      // A hash-only goto would reuse the current document and never rerun
+      // the init script. Reload first (armed but still on home), then enter
+      // the room via the hash so the entry load runs under the gate.
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      const gateUrl = `${baseUrl}#push=${encodeURIComponent(gateTok)}&signal=nostr`;
+      await page.goto(gateUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await poll(() => page.evaluate(() => !!(window.__vdsGate && window.__vdsGate.hits >= 1)),
+        `${name} chat entry decrypt gated`, 30000);
+      // A pagehide during loading asks for a flush synchronously. It must be
+      // deferred (not write the empty pre-merge record set), then honored once
+      // after the merge with the complete snapshot + exclusions.
+      await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+      await sleep(300); // bounded: let any pre-fix empty write reach IDB
+      await page.evaluate(() => {
+        const g = window.__vdsGate;
+        g.arm = false;
+        if (g.release) g.release();
+        g.release = null;
+      });
+      await poll(() => page.evaluate(() =>
+        (document.getElementById('chatList')?.textContent || '').includes('gated-old')),
+      `${name} merged stored record visible`, 20000);
+      const merged = await poll(async () => {
+        const e = await callHelpers(page, async (h, t) => h.readEntry(t.tok), { tok: gateTok });
+        return e && Array.isArray(e.records) && e.records.length === 2
+          && Array.isArray(e.exclusions) && e.exclusions.some((x) => x && x.id === 'gate-gone') ? e : null;
+      }, `${name} post-merge durable snapshot kept served records + exclusion`, 20000);
+      assert(merged.records.some((r) => r.text === 'gated-old'),
+        `${name} gated load durable snapshot lost the served record: ${JSON.stringify(merged.records)}`);
+      // Reload from the durable store (no gate): history and its attachment
+      // must come back from the post-merge write.
+      await page.goto(gateUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.waitForSelector('#chatInput', { state: 'visible', timeout: 30000 });
+      await poll(() => page.evaluate(() =>
+        (document.getElementById('chatList')?.textContent || '').includes('gated-old')),
+      `${name} reloaded gated history visible`, 20000);
+      const got = await downloadCardBytes(page, 'gate.bin');
+      assert(got.name === 'gate.bin', `${name} gated attachment filename: ${got.name}`);
+      const expected = patternChunks([4096], 41);
+      assert(got.buf.length === expected.length && got.buf.equals(expected),
+        `${name} gated attachment bytes wrong: len=${got.buf.length}`);
+      log(name, 'gated load kept durable records/exclusion and the v4 attachment');
+      await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+    }
+
+    // ---- Attachment v4: separate key + AAD bound to fp/aid/geometry/trust,
+    // including multi-chunk and zero-byte rows; tampered rows fail closed
+    // (never a legacy fallback); legacy packed rows stay readable.
+    {
+      const v4Tok = `st-v4-${TOK}`;
+      const v4Recs = [
+        { id: 'v4-reg', from: 'p', name: 'P', text: '', ts: 20, kind: 'file',
+          file: { transferId: 'seed-a', aid: 'v4aid-reg', name: 'v4-reg.bin', size: 4096, mime: 'application/octet-stream' } },
+        { id: 'v4-multi', from: 'p', name: 'P', text: '', ts: 21, kind: 'file',
+          file: { transferId: 'seed-b', aid: 'v4aid-multi', name: 'v4-multi.bin', size: 1024 * 1024 + 1234, mime: 'application/octet-stream' } },
+        { id: 'v4-empty', from: 'p', name: 'P', text: '', ts: 22, kind: 'file',
+          file: { transferId: 'seed-c', aid: 'v4aid-empty', name: 'v4-empty.bin', size: 0, mime: 'application/octet-stream' } },
+      ];
+      await callHelpers(page, async (h, t) => {
+        await h.writeEntry(t.tok, t.recs, Date.now() + 3600000, true);
+        await h.writeFileRowV4(t.tok, 'v4aid-reg', [4096], { seed: 11 });
+        await h.writeFileRowV4(t.tok, 'v4aid-multi', [1024 * 1024, 1234], { seed: 23 });
+        await h.writeFileRowV4(t.tok, 'v4aid-empty', [0], { seed: 31 });
+      }, { tok: v4Tok, recs: v4Recs });
+      await page.goto(`${baseUrl}#push=${encodeURIComponent(v4Tok)}&signal=nostr`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.waitForSelector('#chatInput', { state: 'visible', timeout: 30000 });
+      const reg = await downloadCardBytes(page, 'v4-reg.bin');
+      assert(reg.name === 'v4-reg.bin' && reg.buf.equals(patternChunks([4096], 11)),
+        `${name} v4 regular attachment roundtrip failed (len=${reg.buf.length})`);
+      const multi = await downloadCardBytes(page, 'v4-multi.bin');
+      assert(multi.name === 'v4-multi.bin' && multi.buf.equals(patternChunks([1024 * 1024, 1234], 23)),
+        `${name} v4 multi-chunk attachment roundtrip failed (len=${multi.buf.length})`);
+      const empty = await downloadCardBytes(page, 'v4-empty.bin');
+      assert(empty.name === 'v4-empty.bin' && empty.buf.length === 0,
+        `${name} v4 zero-byte attachment roundtrip failed (len=${empty.buf.length})`);
+      log(name, 'v4 regular/multi/empty attachment rows roundtrip with owned key + AAD');
+
+      const tamperTok = `st-v4t-${TOK}`;
+      const tamperRecs = [
+        { id: 't-order', from: 'p', name: 'P', text: '', ts: 30, kind: 'file',
+          file: { transferId: 'seed-o', aid: 'tamper-order', name: 'tamper-order.bin', size: 1024 * 1024 + 100, mime: 'application/octet-stream' } },
+        { id: 't-size', from: 'p', name: 'P', text: '', ts: 31, kind: 'file',
+          file: { transferId: 'seed-s', aid: 'tamper-size', name: 'tamper-size.bin', size: 4096, mime: 'application/octet-stream' } },
+        { id: 't-key', from: 'p', name: 'P', text: '', ts: 32, kind: 'file',
+          file: { transferId: 'seed-k', aid: 'tamper-key', name: 'tamper-key.bin', size: 4096, mime: 'application/octet-stream' } },
+      ];
+      await callHelpers(page, async (h, t) => {
+        await h.writeEntry(t.tok, t.recs, Date.now() + 3600000, true);
+        await h.writeFileRowV4(t.tok, 'tamper-order', [1024 * 1024, 100], { seed: 43, swap: true });
+        await h.writeFileRowV4(t.tok, 'tamper-size', [4096], { seed: 47, storedTotal: 4097 });
+        await h.writeFileRowV4(t.tok, 'tamper-key', [4096], { seed: 53, useEntryKey: true });
+      }, { tok: tamperTok, recs: tamperRecs });
+      await page.goto(`${baseUrl}#push=${encodeURIComponent(tamperTok)}&signal=nostr`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.waitForSelector('#chatInput', { state: 'visible', timeout: 30000 });
+      await expectNoDownloadAndUnavailable(page, 'tamper-order.bin', `${name} changed chunk order`);
+      await expectNoDownloadAndUnavailable(page, 'tamper-size.bin', `${name} changed total`);
+      await expectNoDownloadAndUnavailable(page, 'tamper-key.bin', `${name} changed key`);
+      log(name, 'v4 AAD/key/geometry tampering fails closed (no legacy fallback)');
+
+      const lpTok = `st-lp-${TOK}`;
+      const lpRecs = [{ id: 'lp1', from: 'p', name: 'P', text: '', ts: 40, kind: 'file',
+        file: { transferId: 'seed-lp', aid: 'lpaid1', name: 'legacy-packed.bin', size: 1234, mime: 'application/octet-stream' } }];
+      await callHelpers(page, async (h, t) => {
+        await h.writeEntry(t.tok, t.recs, Date.now() + 3600000, true);
+        await h.writeFileRowLegacyPacked(t.tok, 'lpaid1', 1234, 17);
+      }, { tok: lpTok, recs: lpRecs });
+      await page.goto(`${baseUrl}#push=${encodeURIComponent(lpTok)}&signal=nostr`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.waitForSelector('#chatInput', { state: 'visible', timeout: 30000 });
+      const lp = await downloadCardBytes(page, 'legacy-packed.bin');
+      assert(lp.name === 'legacy-packed.bin' && lp.buf.equals(patternChunks([1234], 17)),
+        `${name} legacy packed attachment read failed (len=${lp.buf.length})`);
+      log(name, 'legacy packed (no v) attachment row still readable');
+      await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+    }
+
+    // ---- Legacy packed geometry: the payload must be exactly the expected
+    // record set. A genuine pre-version zero-byte row keeps an EMPTY packed
+    // Blob and stays readable; a v4 zero-byte row with its discriminator
+    // stripped carries one 28-byte record and must NOT be accepted as legacy;
+    // trailing bytes and unknown versions fail closed.
+    {
+      const geomTok = `st-geom-${TOK}`;
+      const geomRecs = [
+        { id: 'geom-zero', from: 'p', name: 'P', text: '', ts: 50, kind: 'file',
+          file: { transferId: 'seed-geom-z', aid: 'geom-zero', name: 'legacy-zero.bin', size: 0, mime: 'application/octet-stream' } },
+        { id: 'geom-strip', from: 'p', name: 'P', text: '', ts: 51, kind: 'file',
+          file: { transferId: 'seed-geom-s', aid: 'geom-strip', name: 'v4-empty-noversion.bin', size: 0, mime: 'application/octet-stream' } },
+        { id: 'geom-trail', from: 'p', name: 'P', text: '', ts: 52, kind: 'file',
+          file: { transferId: 'seed-geom-t', aid: 'geom-trail', name: 'legacy-trailing.bin', size: 8, mime: 'application/octet-stream' } },
+        { id: 'geom-unknown', from: 'p', name: 'P', text: '', ts: 53, kind: 'file',
+          file: { transferId: 'seed-geom-u', aid: 'geom-unknown', name: 'unknown-version.bin', size: 8, mime: 'application/octet-stream' } },
+      ];
+      await callHelpers(page, async (h, t) => {
+        await h.writeEntry(t.tok, t.recs, Date.now() + 3600000, true);
+        await h.writeFileRowLegacyPacked(t.tok, 'geom-zero', 0, 3);
+        await h.writeFileRowV4(t.tok, 'geom-strip', [0], { seed: 31, omitVersion: true });
+        await h.writeFileRowLegacyPacked(t.tok, 'geom-trail', 8, 5, { trailingBytes: 1 });
+        await h.writeFileRowV4(t.tok, 'geom-unknown', [8], { seed: 7, version: 5 });
+      }, { tok: geomTok, recs: geomRecs });
+      await page.goto(`${baseUrl}#push=${encodeURIComponent(geomTok)}&signal=nostr`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.waitForSelector('#chatInput', { state: 'visible', timeout: 30000 });
+      const zero = await downloadCardBytes(page, 'legacy-zero.bin');
+      assert(zero.name === 'legacy-zero.bin' && zero.buf.length === 0,
+        `${name} genuine zero-byte legacy packed row must stay readable (len=${zero.buf.length})`);
+      await expectNoDownloadAndUnavailable(page, 'v4-empty-noversion.bin', `${name} v4 zero row with stripped version`);
+      await expectNoDownloadAndUnavailable(page, 'legacy-trailing.bin', `${name} legacy packed trailing byte`);
+      await expectNoDownloadAndUnavailable(page, 'unknown-version.bin', `${name} unknown attachment row version`);
+      log(name, 'legacy packed geometry: zero-byte legacy kept; stripped-v4/trailing/unknown rejected');
       await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
     }

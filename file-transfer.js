@@ -97,19 +97,32 @@ export function sanitizeIncomingMime(raw) {
 
 // Resolve true once this lane has drained below the low watermark, false on
 // close/cancel/deadline. Same timing and thresholds as the pre-split inline
-// loop: immediate true when already under the high watermark.
+// loop. A closed or cancelled lane NEVER reports success — not even when its
+// bufferedAmount is already under the high watermark — and a real close
+// settles the wait immediately instead of waiting for the next poll.
 export function waitForBufferDrain(dc, deadline, canceled) {
+  const isCanceled = () => {
+    try { return !!(canceled && canceled()); } catch { return true; }
+  };
+  const laneUsable = () => dc.readyState === 'open' && !isCanceled();
+  if (!laneUsable()) return Promise.resolve(false);
   if (dc.bufferedAmount <= FILE_HIGH_WATERMARK) return Promise.resolve(true);
   return new Promise((resolve) => {
+    let done = false;
     const finish = (ok) => {
+      if (done) return;
+      done = true;
       clearInterval(poll);
       dc.removeEventListener('bufferedamountlow', onLow);
-      resolve(ok);
+      dc.removeEventListener('close', onClose);
+      resolve(ok && laneUsable());
     };
     const onLow = () => finish(true);
+    const onClose = () => finish(false);
     dc.addEventListener('bufferedamountlow', onLow);
+    dc.addEventListener('close', onClose);
     const poll = setInterval(() => {
-      if (dc.readyState !== 'open' || canceled?.()) finish(false);
+      if (!laneUsable()) finish(false);
       else if (dc.bufferedAmount <= FILE_LOW_WATERMARK) finish(true);
       else if (Date.now() >= deadline) finish(false);
     }, 40);

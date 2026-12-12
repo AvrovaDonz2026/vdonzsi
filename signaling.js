@@ -113,6 +113,12 @@ function openMqtt({ url, topic, onReady, onMessage, onClose }) {
         reconnectPeriod: 0,             // no built-in reconnect; caller controls retries
         connectTimeout: 10000,
         keepalive: 30,
+        // CSP (`worker-src 'none'`) intentionally blocks Worker construction.
+        // The vendored keepalive defaults to 'auto', which picks worker-timers
+        // (a Blob Worker) in a browser: under this CSP that Worker never runs,
+        // so PINGREQ is never sent and a broker drops the connection after
+        // 1.5×keepalive. Window timers keep the transport contract and CSP.
+        timerVariant: 'native',
       });
     } catch { fireClose(); return; }
     client.on('connect', () => {
@@ -202,15 +208,42 @@ function nostrSign(mod, priv, ev) {
 const HEX64 = /^[0-9a-f]{64}$/;
 const HEX128 = /^[0-9a-f]{128}$/;
 
+// Cheap, bounded eligibility shared by the transport prefilter and the
+// verifier: exact ephemeral kind/topic, an O(1) envelope gate, a finite clock
+// skew window and bounded tag geometry/text. None of this hashes or verifies.
+const NOSTR_MAX_CLOCK_SKEW = 120; // seconds, symmetric
+const NOSTR_MAX_TAG_RECORDS = 16;
+const NOSTR_MAX_TAG_FIELDS = 8;
+const NOSTR_MAX_TAG_TEXT = 1024; // total tag characters per event
+const NOSTR_VERIFIED_ID_MAX = 1024; // positive-only replay cache bound
+const NOSTR_VERIFY_BUDGET = 64; // signature verifications
+const NOSTR_VERIFY_WINDOW_MS = 10000; // ...per socket per rolling window
+
+function nostrEventEligible(ev, expectedTopic) {
+  if (!ev || typeof ev !== 'object') return false;
+  if (ev.kind !== NOSTR_EPHEMERAL_KIND_BASE || !isSealedEnvelope(ev.content)) return false;
+  if (!Array.isArray(ev.tags) || ev.tags.length > NOSTR_MAX_TAG_RECORDS || typeof expectedTopic !== 'string') return false;
+  if (typeof ev.created_at !== 'number' || !Number.isFinite(ev.created_at)) return false;
+  if (Math.abs(ev.created_at - nowSeconds()) > NOSTR_MAX_CLOCK_SKEW) return false;
+  let topicSeen = false;
+  let tagChars = 0;
+  for (const tag of ev.tags) {
+    if (!Array.isArray(tag) || !tag.length || tag.length > NOSTR_MAX_TAG_FIELDS) return false;
+    for (const field of tag) {
+      if (typeof field !== 'string') return false;
+      tagChars += field.length;
+      if (tagChars > NOSTR_MAX_TAG_TEXT) return false;
+    }
+    if (tag[0] === NOSTR_TOPIC_TAG && tag[1] === expectedTopic) topicSeen = true;
+  }
+  return topicSeen;
+}
+
 function verifyNostrEvent(mod, ev, expectedTopic) {
   try {
-    if (!ev || typeof ev !== 'object') return null;
-    // The REQ proposes ONE ephemeral kind and ONE topic. Reject mismatches
-    // before hashing the event or invoking Schnorr verification.
-    if (ev.kind !== NOSTR_EPHEMERAL_KIND_BASE || !isSealedEnvelope(ev.content)) return null;
-    if (!Array.isArray(ev.tags) || typeof expectedTopic !== 'string' ||
-      !ev.tags.some(t => Array.isArray(t) && t[0] === NOSTR_TOPIC_TAG && t[1] === expectedTopic)) return null;
-    if (typeof ev.created_at !== 'number' || !Number.isFinite(ev.created_at)) return null;
+    // All fail-fast gates (kind/topic/time/tags/envelope) run before the
+    // event-id hash; only a fully eligible event pays Schnorr verification.
+    if (!nostrEventEligible(ev, expectedTopic)) return null;
     // Require canonical, lowercase, fixed-width hex before any crypto work.
     if (typeof ev.id !== 'string' || !HEX64.test(ev.id) ||
       typeof ev.pubkey !== 'string' || !HEX64.test(ev.pubkey) ||
@@ -232,6 +265,10 @@ function openNostr({ url, topic, onReady, onMessage, onClose }) {
   let keyPair = null;
   let subId = null;
   let ready = false;
+  let pubHex = null; // our own pubkey: relay echoes of our events are dropped cheaply
+  const verifiedIds = new Map(); // positively verified event ids only (bounded; no negative cache)
+  let verifyWindowStart = 0;
+  let verifyWindowUsed = 0;
   const fireClose = () => { if (!closeFired && !closed) { closeFired = true; try { ws?.close(); } catch {} safeCall(onClose); } };
   try { ws = new WebSocket(url); } catch { fireClose(); return { send: () => false, close() {} }; }
   ws.onopen = async () => {
@@ -241,6 +278,7 @@ function openNostr({ url, topic, onReady, onMessage, onClose }) {
       mod = { schnorr: curves.schnorr, sha256: hashes.sha256, randomBytes: utils.randomBytes };
       if (closed || ws.readyState !== WebSocket.OPEN) return;
       keyPair = nostrKeyPair(mod);
+      pubHex = bytesToHex(keyPair.pub);
     } catch { fireClose(); return; }
     if (closed || ws.readyState !== WebSocket.OPEN) return;
     subId = 'v-' + bytesToHex(mod.randomBytes(6));
@@ -254,8 +292,32 @@ function openNostr({ url, topic, onReady, onMessage, onClose }) {
     if (!Array.isArray(arr)) return;
     if (arr[0] === 'EOSE' && arr[1] === subId && !ready) { ready = true; safeCall(onReady); return; }
     if (arr[0] === 'EVENT' && arr[1] === subId) {
-      const parsed = verifyNostrEvent(mod, arr[2], topic);
+      const ev = arr[2];
+      // Cheap eligibility BEFORE hashing or Schnorr: drop our own relay echo,
+      // malformed/oversized tags and stale/future events at O(1)/O(tags) cost.
+      if (!ev || typeof ev !== 'object' || ev.pubkey === pubHex) return;
+      if (!nostrEventEligible(ev, topic)) return;
+      // A positively verified event is delivered once; a duplicate id costs
+      // no second verification. Only successful verifications enter the cache
+      // (a failed event can never poison it).
+      if (typeof ev.id === 'string' && verifiedIds.has(ev.id)) return;
+      const now = Date.now();
+      if (now < verifyWindowStart || now - verifyWindowStart >= NOSTR_VERIFY_WINDOW_MS) {
+        verifyWindowStart = now;
+        verifyWindowUsed = 0;
+      }
+      // Small per-socket verification budget: a flood beyond this window is
+      // dropped rather than verified. Legitimate handshake/chat fanout is far
+      // below the budget; the app's own publish cadence is unchanged.
+      if (verifyWindowUsed >= NOSTR_VERIFY_BUDGET) return;
+      verifyWindowUsed++;
+      const parsed = verifyNostrEvent(mod, ev, topic);
       if (!parsed || !mod.schnorr.verify(parsed.sig, parsed.id, parsed.pubBytes)) return;
+      if (typeof ev.id === 'string') {
+        verifiedIds.delete(ev.id);
+        if (verifiedIds.size >= NOSTR_VERIFIED_ID_MAX) verifiedIds.delete(verifiedIds.keys().next().value);
+        verifiedIds.set(ev.id, now);
+      }
       safeCall(onMessage, parsed.content);
     }
     if (arr[0] === 'CLOSED' && arr[1] === subId) {

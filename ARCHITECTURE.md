@@ -143,6 +143,7 @@ flowchart LR
 | MQTT/Nostr 信封密钥 | 同一 IKM，HKDF info `v-donz-si/signal-key/v1` 取 128 bit，导入为 AES-GCM 密钥 | 仅内存 | `signaling.js` |
 | 手动码房间指纹 | `SHA-1("v-donz-si-v1:" + id)` 的前 4 字节，hex | 码内 `fp` 字段 | `manual-code.js` |
 | 聊天持久化密钥 | `HKDF` 的 IKM 为 UTF-8 `"v-donz-si/chat-seed/v2:" + id`，salt 为 `"v-donz-si/chat-salt/v2"`，info 为 `"v-donz-si/chat-idb-entry/v3"`，导出 AES-GCM 256 | `state.chatRoomCtx.key` | `app.js` |
+| 附件持久化密钥 | 同一 IKM 与 salt，info 为 `"v-donz-si/chat-idb-attachment/v4"`，导出 AES-GCM 256 | `state.chatRoomCtx.attachmentKey` | `app.js` |
 | 聊天房间指纹 | `SHA-256("v-donz-si/chat-fp/v3:" + id)` 前 12 字节，hex（24 字符） | IndexedDB 键 `msgs.<fp>` 与由 `<fp>`、附件 id 组成的 `files` 键 | `app.js` |
 
 手动码指纹用于拒绝贴错房间的码（仅防误贴，不做认证）。聊天指纹只用于查找与分区，本身不是机密。
@@ -200,8 +201,8 @@ sequenceDiagram
 
 - MQTT / Nostr 的默认节点见 `signaling.js`（当前内置 4 个 MQTT、7 个 Nostr 中继），Tracker 的默认列表在 `app.js`（当前 10 个）；两者都可在本机配置面板修改。
 - `hello`、`offer`、`answer` 和 `ice` 用房间派生密钥做 AES-GCM 加密。两种传输上的密封载荷按 **base64url 编码后**的长度限制为 48 KiB，而非允许 48 KiB 明文。按 12 字节 IV + 16 字节 GCM tag 计算，明文上限为 36,836 字节；`seal` 在加密前先按 JSON 文本字节数与编码结果双重检查，`open` 只接受合法 base64url 且长度在 38 字符到 49,152 字符之间的载荷。双方都声明支持时才使用紧凑对象格式，仍可接收旧版字符串信封。发现与去重记录的数量有上限（hello 128 条、已见 offer 400 条）。
-- `openSignalSocket` 只负责单节点连接与收发，**自身不重试**；重试与退避由页面侧按与 Tracker 相同的策略驱动（≥8 秒稳定重置、抖动退避）。MQTT 客户端使用 `clean:true`、MQTT 3.1.1、`reconnectPeriod:0`、连接超时 10 秒、keepalive 30 秒；只有收到唯一一个被授予的订阅（拒绝码 0x80 视为失败）后才报告 ready。发布固定 QoS 0、不保留。
-- Nostr 走 NIP-01 临时事件：kind 固定 20000，`t` 标签为派生 topic，`limit:0`；收到 `EOSE` 才算 ready。每个事件先校验 kind、标签、长度、规范小写 hex，再校验事件 id 与 Schnorr 签名；`CLOSED` 针对本订阅时按连接失败处理。每次连接随机生成 secp256k1 密钥，仅用于事件签名，与房间密钥无绑定。
+- `openSignalSocket` 只负责单节点连接与收发，**自身不重试**；重试与退避由页面侧按与 Tracker 相同的策略驱动（≥8 秒稳定重置、抖动退避），连接尝试的所有权始终在页面侧。MQTT 客户端使用 `clean:true`、MQTT 3.1.1、`reconnectPeriod:0`、连接超时 10 秒、keepalive 30 秒；keepalive 使用窗口原生定时器（`timerVariant: 'native'`），因为 CSP 的 `worker-src 'none'` 禁止 Worker 定时器，而 keepalive 只维持 broker 会话，不接管重连。只有收到唯一一个被授予的订阅（拒绝码 0x80 视为失败）后才报告 ready。发布固定 QoS 0、不保留。
+- Nostr 走 NIP-01 临时事件：kind 固定 20000，`t` 标签为派生 topic，`limit:0`；收到 `EOSE` 才算 ready。事件在哈希与 Schnorr 之前先经过有界资格筛选：丢弃自己的中继回显，校验 kind/topic、信封形态、时间偏差窗口以及标签数量与文本长度；通过后再校验规范小写 hex、事件 id 与签名。已验证事件 id 缓存与每 socket 的签名验证预算进一步限制工作量，不合格事件不进入验证。`CLOSED` 针对本订阅时按连接失败处理。每次连接随机生成 secp256k1 密钥，仅用于事件签名，与房间密钥无绑定。
 - 发现用确定性的发起方规则：收到 `hello` 后按 peerId 字典序由较小一方为该对端创建带 `offerId` 的 pending 连接并计时失效（30 秒），较大一方只应答；跨节点重复靠去重窗口合并。pending 的 offer 在到期前不重放陈旧 SDP，到期后新的 `hello` 可重建。
 - 加密路径的 offer 提前建好 sendrecv 音视频槽位，后续开/关摄像头是轨道替换而非重新协商。
 - 加密路径的在线证据有 30 秒新鲜度窗口（`ENCRYPTED_PRESENCE_FRESH_MS`）；hello 以 25 秒节奏重发，保留 25 秒的存在回放窗口。
@@ -236,7 +237,7 @@ sequenceDiagram
 
 ### 4.4 节点配置面板
 
-顶栏「信令节点」在首页与房间内共用同一面板，三组（Tracker / MQTT / Nostr）各一个多行输入（每行一个 `wss://`，`ws://` 仅本地测试）、逐组保存：非法行使整组拒绝并标行号，重复地址按首次出现去重，至少保留一个有效节点；「恢复默认」移除该组本机覆盖、回到代码内置列表。编辑/保存只写本浏览器 `localStorage`（键：`v_donz_si_trackers_v2`、`v_donz_si_mqtt_v1`、`v_donz_si_nostr_v1`），不改当前连接；房间内点「应用已保存节点」才按现行模式重新寻址（清理未完成握手，已建立 P2P 会话保留）。节点只参与握手，面板不改变媒体路径。载入时还会用 `isUsableStoredEndpoint` 复核存量条目，被篡改的存储无法把信令降级为明文。
+顶栏「信令节点」在首页与房间内共用同一面板，三组（Tracker / MQTT / Nostr）各一个多行输入（每行一个 `wss://`，`ws://` 仅本地测试）、逐组保存：非法行使整组拒绝并标行号，重复地址按首次出现去重，至少保留一个有效节点；「恢复默认」移除该组本机覆盖、回到代码内置列表。编辑/保存只写本浏览器 `localStorage`（键：`v_donz_si_trackers_v2`、`v_donz_si_mqtt_v1`、`v_donz_si_nostr_v1`），不改当前连接；房间内点「应用已保存节点」才按现行模式重新寻址：只清理未完成的握手，已建立的 P2P 会话及其媒体、聊天、文件与语音工作保留（它们改用新的信令运行身份，但房间纪元不变），完整重连才会递增房间纪元并拆除全部对端。节点只参与握手，面板不改变媒体路径。载入时还会用 `isUsableStoredEndpoint` 复核存量条目，被篡改的存储无法把信令降级为明文。
 
 ### 4.5 信令模块契约
 
@@ -288,7 +289,7 @@ sequenceDiagram
 
 ### 5.3 生命周期、计时器与所有权的实现约束
 
-- **一次进房一个 run**：`enterMode` 递增 `state.runId`，并快照 `runRoomToken = state.roomId`；所有异步链（信令、聊天加载、存储写、文件发送、统计循环）都用 run/房间身份守卫。`leaveCurrentRoom` 再次递增 run，使旧回调失效。
+- **两个身份：信令 run 与房间纪元**：`enterMode` 递增 `state.runId` 与 `state.roomEpoch`，并快照 `runRoomToken = state.roomId`。信令链（socket、握手、通告）用 run 守卫；与 PeerConnection 绑定的异步链（文件发送与回放、统计循环、语音加入、附件读取、聊天加载）用 `roomEpoch` 与房间身份守卫。`leaveCurrentRoom` 同时递增两者，使旧回调失效。房间内「应用已保存节点」等保留已建立会话的重寻址只递增 run、不改房间纪元，因此已接入对端的在途工作继续有效；完整重连递增两者。
 - **状态所有权**：`state.peers` 是唯一的在线会话表；`session` 对象持有 pc、dc、文件/语音子连接与计时器。重新绑定（rebind）会把新对象放进 `state.peers`，旧对象的迟到帧只有在其通道仍是唯一可用通道时才被「收养」到新对象；否则丢弃。延时清理只允许删除它捕获的那个 session 对象，不能按 peerId 误删新会话。
 - **时长表**（均为代码常量，不是浏览器承诺）：
 
@@ -382,7 +383,7 @@ sequenceDiagram
 
 同一时刻最多发送两个文件。其余文件留在发送队列中等待。每个文件开始发送时固定一份收件人名单。名单之后的加入者不参加这一次发送。没有可发送收件人时，这次发送直接失败。
 
-每位收件人有独立的文件会话和四条通道。各会话共用单通道缓冲上限。某条通道不可用时，只结束该收件人这一份。发送进度只累计已经进入通道的字节，界面进度按动画帧合并刷新。全部收件人结束后再写入发送行的结果。
+每位收件人有独立的文件会话和四条通道。各会话共用单通道缓冲上限。某条通道不可用时，只结束该收件人这一份。每个收件人有独立的发送游标：较慢的收件人不会阻塞其他收件人；分片通过一个有界共享缓存复用，缓存淘汰后落后收件人只重读该分片，不会为每人保留整文件副本。进度条按分片计一次（无论几个收件人收到），界面进度按动画帧合并刷新；全部收件人结束后再写入发送行的结果。
 
 ### 7.4 新版回执 `fa1`
 
@@ -494,7 +495,7 @@ sequenceDiagram
 
 记录和附件共享房间期限，每次成功写入或退出时刷新为 48 小时。启动时无需房间密钥即可依据期限记录清理过期房间。没有期限记录的旧条目在下次持钥进房时处理；对缺失期限或期限为零的可解密旧记录，迁移时保留未被排除的历史和加载期间收到的消息，原子补写加密记录及新的期限。
 
-进房先恢复记录和卡片，不因渲染而批量解密附件。卡片元信息不等于本机仍有字节；可下载性取决于实际可用的附件，点击时才读取并解密。聊天附件的发送目标只包含已声明聊天能力的在线成员；旧版本对端不会成为聊天附件的收件人，也不会因此把一次发送判为失败。部分收件人失败但至少一位确认收齐时，发送方仍把本机副本写入房间加密历史（传输行如实显示该收件人失败），重新进房后按需下载。
+进房加载先读入已持久化的密文批并解密，再把本机内存中已经到达的实时记录与排除标记合并进去，然后才允许写入：加载期间记录与排除的落盘被推迟，实时消息不会用不完整的快照覆盖已有历史。合并完成后若加载期间有新内容，按合并后的完整记录集与排除集再写一次。进房先恢复记录和卡片，不因渲染而批量解密附件。卡片元信息不等于本机仍有字节；可下载性取决于实际可用的附件，点击时才读取并解密。聊天附件的发送目标只包含已声明聊天能力的在线成员；旧版本对端不会成为聊天附件的收件人，也不会因此把一次发送判为失败。部分收件人失败但至少一位确认收齐时，发送方仍把本机副本写入房间加密历史（传输行如实显示该收件人失败），重新进房后按需下载。
 
 清理过期房间时，删除该房间的消息、期限记录和附件字节，不影响其他房间；处理并发写入时，不能凭旧快照把已更新的记录或期限覆盖。存储不可用时不改用明文持久化。删除单条记录同时删其本机附件字节；清空删除本机当前房间的记录和附件字节。两者均写入排除标记（记录 id 及附件标识），不传播到其他成员，也不删除已下载的文件。存储操作失败时如实提示。
 
@@ -504,13 +505,13 @@ sequenceDiagram
 | --- | --- |
 | 数据库 | `v_donz_si_chat_v3`，版本 2（`CHAT_IDB_VERSION`）。 |
 | `msgs` store | 无 keyPath。键 `<fp>`（24 位 hex）存整间房的密文批；键由 `expiry` 前缀加 `<fp>` 组成，存明文 `{ expiresAt }` 期限旁路，和密文同事务写入。 |
-| `files` store | 无 keyPath。键由 `<fp>`、分隔符与 `<aid>` 依次组成；值 `{ at, total, senderAttested, packed }`，`packed` 为分段密文 Blob；`atTotal` 索引建在 `[at, total]` 上。 |
+| `files` store | 无 keyPath。键由 `<fp>`、分隔符与 `<aid>` 依次组成；新行值 `{ v: 4, at, total, senderAttested, packed }`，`packed` 为分段密文 Blob；`atTotal` 索引建在 `[at, total]` 上。 |
 | 房间密文批明文 | `{ v: 3, expiresAt, records: [...], exclusions: [{ id, ts, aid? }] }`，AES-GCM 密文前缀 12 字节 IV。 |
-| 附件加密 | 每 1 MiB 明文单独 AES-GCM；存由 12 字节 IV 与密文依次拼接成的 Blob；每段解密校验长度，最后核对总大小。 |
+| 附件加密 | 每 1 MiB 明文单独 AES-GCM，使用附件密钥；AAD 为版本、房间指纹、附件 id、总大小、分片序号、分片总数与发送方声明字段的固定类型 JSON 数组。存由 12 字节 IV 与密文依次拼接成的 Blob；每段解密校验长度，最后核对总大小与完整分片集合。 |
 | 密钥/指纹 | 见 3.3；密钥只驻留内存，指纹可出现在键名中。 |
 | 逐出 | 记录超过 200 条时保留最新 200；附件总量超过 512 MiB 时按 `[at,total]` 从最旧开始逐出，直到新附件能放下；新附件本身过大时拒绝。 |
 | 排除标记 | `state.chatExclusions`，上限 1,000 条，随房间 48 小时期限一起清理；持久化为 `exclusions` 数组。 |
-| 旧格式 | 附件旧的 `{ chunks: Uint8Array[] }` 行仍可读；聊天记录旧嵌套形状在解密时归一化。 |
+| 旧格式 | 无 `v` 的附件行按旧记录密钥、无 AAD 读取（旧的 `packed` 与 `{ chunks: Uint8Array[] }` 布局）；未知版本拒绝；聊天记录旧嵌套形状在解密时归一化。新旧附件行共享同一房间 48 小时期限。 |
 
 存储失败（`QuotaExceededError`、IDB 被 block、事务中止）统一置 `chatStorageOk = false` 并提示，绝不退回明文或假装成功。附件下载成功后才撤销一次性 URL；删除附件以事务提交后的再读结果为准。
 
@@ -527,7 +528,7 @@ flowchart TD
     F -->|否| H["保留，等持钥进房再按密文内 expiresAt 判定"]
     H --> I["进房：deriveChatRoomMaterial"]
     I --> J["pruneChatRetention：过期/超 200 条时修剪"]
-    J --> K["解密、恢复卡片、合并本机记录与排除标记"]
+    J --> K["解密、恢复卡片、合并本机记录与排除标记（合并完成前推迟落盘）"]
     K --> L["写入：刷新 now+48h，原子写密文 + 旁路"]
     L --> M["离开：flush 快照，保留 48h；到期后下次启动清理"]
 ```
@@ -540,6 +541,7 @@ flowchart TD
 
 - 能力在 `chat-hello` 里用 `voice:true` 声明，状态另由 `voice-state` 帧同步；状态为 `off`、`live`、`muted`。
 - 每对成员一条独立语音 PC，候选池 0；与媒体/文件连接相互独立，离开语音只拆语音 PC，不影响视频与文件。
+- OBS 纯净模式的 HUD 默认隐藏：桌面悬停或键盘焦点（`focus-within`）时显示；触摸设备没有悬停，只保留「退出纯净模式」按钮。
 - 语音轨用独立的 `getUserMedia({ audio })` 流；加入前不请求麦克风，离开后停止轨道并移除远端音频元素。
 - 非纯净模式下才显示语音按钮；语音状态文字放入 `#voiceStatus` 的 live region。
 - 语音采集固定开启回声消除、降噪与自动增益（与摄像头的 Pro Audio 链路无关）；每条远端语音用独立的 `<audio>` 元素播放，拆除时清空 `srcObject` 并移除元素。
@@ -627,26 +629,28 @@ Cookie 只用于旧版聊天记录的一次性迁移：进房时读取本房间�
 
 | 命令 | 文件 | 浏览器 | 运行条件 | 覆盖重点 |
 | --- | --- | --- | --- | --- |
-| `npm test` | `tests/meeting.e2e.mjs` | Chromium | 每次 CI | 会议、Tracker、聊天、文件扇出、CSP；`--tracker-only` / `--chat` 可单跑阶段。 |
+| `npm test` | `tests/meeting.e2e.mjs` | Chromium | 每次 CI（本地）；线上冒烟仅会议场景 | 会议、Tracker、聊天、文件扇出、CSP；`--tracker-only` / `--chat` / `--fanout` 可单跑阶段。文件扇出由 `meeting.e2e.mjs` 导入 `file-fanout.e2e.mjs` 执行，没有独立命令；设置 `VDS_BASE_URL` 的线上冒烟不运行聊天与文件扇出。 |
 | `npm run test:late-join` | `tests/late-join-name.e2e.mjs` | Chromium | 每次 CI | 进房后保存名称、首帧丢失后的重试同步。 |
 | `npm run test:tombstone` | `tests/chat-tombstone.e2e.mjs` | Chromium | 每次 CI | 本机删除/清空不被回放复活、零期限迁移。 |
-| `npm run test:ordering` | `tests/chat-ordering.e2e.mjs` | Chromium | 每次 CI | O1–O6 选定的确定性竞态。 |
-| `npm run test:manual` | `tests/manual-handoff.e2e.mjs` | Chromium | 每次 CI | 手动码交接计时、错房/损坏拒绝。 |
-| `npm run test:storage` | `tests/storage.e2e.mjs` | Chromium + Firefox | PR/push（安装 Firefox 后） | 过期清理、旧条目、超限修剪、跨标签页、迁移下载。 |
-| `npm run test:signaling-media` | `tests/signaling-media.e2e.mjs` | Chromium | PR/push | 本地 ws MQTT 发现、画质请求、独立语音 PC、SUBACK 失败恢复。 |
+| `npm run test:ordering` | `tests/chat-ordering.e2e.mjs` | Chromium | 每次 CI | O1–O12 选定的有限确定性竞态（ctrl 与文件通道的合法跨通道类；含同 aid 实时先完成与实时未完成时历史后到的去重类）。 |
+| `npm run test:manual` | `tests/manual-handoff.e2e.mjs` | Chromium | 每次 CI | 手动码交接计时、错房/损坏拒绝；被拒绝的应答码保留邀请，重试成功后远端画面帧持续推进。 |
+| `npm run test:storage` | `tests/storage.e2e.mjs` | Chromium + Firefox | PR/push（安装 Firefox 后） | 过期清理、旧条目、超限修剪、跨标签页、迁移下载；加载期合并与 pagehide 写入、v4 附件往返/旧行/篡改拒绝。 |
+| `npm run test:signaling-media` | `tests/signaling-media.e2e.mjs` | Chromium | PR/push | 本地 ws MQTT 发现、CSP 下原生定时器发送真实 PINGREQ、Nostr 资格筛选与去重、画质请求、独立语音 PC、SUBACK 失败恢复；应用已保存节点后已建立对端的工作继续，其中一次真实分片读取在 Apply 期间被暂停、释放后按 SHA-256 校验完整字节；随后离开仍被清理。 |
+| `npm run test:ui` | `tests/ui.e2e.mjs` | Chromium | PR/push | 界面/无障碍回归：双主题对比度、布局换行、键盘焦点、触控目标、OBS 纯净 HUD。 |
 | 线上冒烟 | `tests/meeting.e2e.mjs` | Chromium | schedule/workflow_dispatch，`VDS_BASE_URL=https://v.donz.si/` | 对已部署页面跑主测试。 |
 
 - **主测试** `tests/meeting.e2e.mjs` 在回环夹具中运行四个真实浏览器，检查双向媒体、摄像头预览镜像、文件内容、下载前不触发自动保存、通道中断、非法元数据、页面 CSP 与字体请求。普通文件路径还验证文件名中的成对 Unicode 隔离标记（FSI/PDI）被剥离、其余字符保留，且该文件仍可下载、字节摘要一致。Tracker 阶段验证：开启摄像头后，先发布到 Tracker 的待处理 offer 保持有效，一条真实的应答仍能在同一 PC 上接通，且后续视频帧持续前进；摄像头→屏幕→摄像头的切换在同一连接上进行；文件通道中断后的恢复与零字节下载仍然成立。`node meeting.e2e.mjs --tracker-only` 只运行这一阶段。
 - **聊天测试**使用会议、观看和文件三种页面各一名成员。它检查实时文字只收到一次并显示正确发送者，标记内容按纯文本显示。它检查后来加入者能收到先前文字与附件，回放附件摘要与原件一致，并通过聊天卡片下载、刷新后从本机历史重新下载核对。它检查加入语音前的数据隔离、双方加入后的真实音频、静音/离开语音对轨道的影响，以及离开房间后语音不再增加。它检查本机 IndexedDB 的内容保密（无消息明文、名称、房间口令或附件字节）与房间隔离，删除单条消息只影响本机且不会从历史复活，刷新恢复与清除结果符合预期。它覆盖零字节与单分片附件边界、空聊天占位在删除最后一条后恢复并随语言切换重译，以及 65 条历史附件回放（刚超过 64 条接收上限）全部持久化、可下载、接收端不残留这些回放传输行，随后一条实时附件仍能落在配额内。
-- **文件扇出测试**先按住一位收件人的接受回复，确认文件正文尚未发送。再按住组装确认，确认发送方继续等待。测试用可控方式增加通道缓冲压力。它把一个副本改为明确拒绝。它关闭这位收件人的一条通道。其他收件人得到的文件内容不变且摘要正确。它还用注入方式把一位已连接成员建模为旧版非聊天端（抑制该页发出的 `chat-*` ctrl 帧）：聊天附件不得发往该端；另一个真实可用的合格收件人在一次明确的接受拒绝期间仍能收齐；发送方对至少一位成功收件人保留本机副本，重新进房前后都按摘要核对同一字节。它不会运行真实的历史版本，也不证明任意版本组合的兼容性。这个测试只在本地运行，不覆盖发送期间新加入的成员。
-- **手动交接测试** `tests/manual-handoff.e2e.mjs` 由 `npm run test:manual` 运行：应答码发布后不自动开始计时，只有点「复制应答码」才启动应答方的 15 秒期限，重置与离开会取消它；发布超过 15 秒的应答码仍可用，码经 DOM 文本区传递即可直连；错房指纹、以及确定性地破坏一个存储 CRC 字节的码都会被拒绝且不创建原生 RTCPeerConnection，损坏码显示损坏提示，原邀请保留。只在本地 Chromium 运行。
-- **加密信令/媒体测试** `tests/signaling-media.e2e.mjs` 由 `npm run test:signaling-media` 运行：本地 ws MQTT broker 上的真实发现与聊天、观看端码率上限到达发送端且回退自动时恢复、语音作为独立 RTCPeerConnection（会议与语音各有独立的麦克风轨道和独立的静音按钮；离开语音只拆除语音，静音只停用对应轨道）。它还让 broker 一次性拒绝 SUBACK（0x80），验证应用不会误置 ready 或发现成员，随后由应用自身的重试重新订阅并恢复聊天。只在本地运行。
+- **文件扇出测试** `tests/file-fanout.e2e.mjs` 由 `meeting.e2e.mjs` 导入 `runFileFanout` 执行（默认 `npm test` 的本地流程包含它，`--fanout` 可单跑，没有独立 npm 命令）：先按住一位收件人的接受回复，确认文件正文尚未发送。再按住组装确认，确认发送方继续等待。测试用可控方式增加通道缓冲压力：制造压力的那一位收件人必须保持暂停，而不受压的收件人必须在此期间完成，释放后受压收件人才完成。它把一个副本改为明确拒绝。它关闭这位收件人的一条通道。其他收件人得到的文件内容不变且摘要正确。它还用注入方式把一位已连接成员建模为旧版非聊天端（抑制该页发出的 `chat-*` ctrl 帧）：聊天附件不得发往该端；另一个真实可用的合格收件人在一次明确的接受拒绝期间仍能收齐；发送方对至少一位成功收件人保留本机副本，重新进房前后都按摘要核对同一字节。它不会运行真实的历史版本，也不证明任意版本组合的兼容性。这个测试只在本地运行，不覆盖发送期间新加入的成员。
+- **手动交接测试** `tests/manual-handoff.e2e.mjs` 由 `npm run test:manual` 运行：应答码发布后不自动开始计时，只有点「复制应答码」才启动应答方的 15 秒期限，重置与离开会取消它；发布超过 15 秒的应答码仍可用，码经 DOM 文本区传递即可直连；错房指纹、以及确定性地破坏一个存储 CRC 字节的码都会被拒绝且不创建原生 RTCPeerConnection，损坏码显示损坏提示，原邀请保留。它还填入一个字符串校验通过、但浏览器会拒绝的应答 SDP：只报错，不消耗或关闭原邀请，不绑定会话，也不显示已连接；随后真正的应答码仍能完成直连。这次成功重试使用真实开启摄像头的应答方浏览器：邀请方必须渲染远端画面并持续解码，`currentTime` 在等待后继续前进，证明绑定应答后帧没有停住。只在本地 Chromium 运行。
+- **界面测试** `tests/ui.e2e.mjs` 由 `npm run test:ui` 运行：只启动本地静态服务器并屏蔽外部请求，不连接任何信令节点（需要房间时用手动码房间）。它覆盖双主题下舞台占位文字的可读性、聊天控件在桌面与移动宽度下的换行、可聚焦控件的焦点环、原生按钮的键盘可操作性、本地化无障碍名称、粗指针下的触控目标尺寸、键盘焦点/触摸时的瓦片操作与 OBS 纯净 HUD，以及徽标和删除按钮的对比度。只在 PR/push 的 Chromium 运行。
+- **加密信令/媒体测试** `tests/signaling-media.e2e.mjs` 由 `npm run test:signaling-media` 运行：本地 ws MQTT broker 上的真实发现与聊天、观看端码率上限到达发送端且回退自动时恢复、语音作为独立 RTCPeerConnection（会议与语音各有独立的麦克风轨道和独立的静音按钮；离开语音只拆除语音，静音只停用对应轨道）。在聊天、文件和语音都进行中时，通过真实面板点「应用已保存节点」（同一本地端点）：已建立的对端仍保留，语音加入状态、远端语音元素、聊天与文件传输都继续可用，其中一次真实文件分片读取在 Apply 期间被暂停、释放后传输继续并按 SHA-256 校验完整字节；随后对端浏览器被直接关闭（不发离开消息），保留的会话仍通过自身的关闭/存活路径从本机移除。它还让 broker 一次性拒绝 SUBACK（0x80），验证应用不会误置 ready 或发现成员，随后由应用自身的重试重新订阅并恢复聊天。在 `worker-src 'none'` 的 CSP 下，它压缩 keepalive 周期并断言 broker 收到真实的 PINGREQ 帧、socket 仍可用且没有 Worker 相关的 CSP 违规，证明 `timerVariant: 'native'` 生效。对 Nostr，它用 Node 级假中继验证：自己的事件回显在验签前被丢弃；过期/未来事件、错误 kind/topic、超量标签与超长标签文本都不进入 `onMessage`；同一有效事件去重后只投递一次。只在本地运行。
 - **删除/清空定向验收** `tests/chat-tombstone.e2e.mjs` 由 `npm run test:tombstone` 运行：三人对等场景下验证本机删除或清空后回放不得复活已删内容（排除标记覆盖记录 id 与持久附件标识），且只删除本房间的附件字节行、捐赠者副本不受影响；另以无对端的手动房间验证零期限旧条目迁移会保留未排除历史和加载期间的实时消息、过滤已清除或排除的记录，并补齐 48 小时期限边车。
-- **存储测试** `npm run test:storage` 在 Chromium 和 Firefox 中覆盖过期条目清理、零期限或缺失期限的旧条目不误删、超上限加载修剪、跨标签页期限可见性，并从迁移后的卡片下载 `legacy.bin`，核对文件名和全部 8 个字节，而不只检查下载按钮可见。
-- **顺序测试** `tests/chat-ordering.e2e.mjs` 由 `npm run test:ordering` 运行，是选定的确定性竞态检查，不是所有顺序排列：O1 在捐赠方 Blob 读取被门控时验证回放卡片、文字与元信息先到、卡片保持待定、释放后内容与摘要一致（不验证历史协议 `done:true` 先于附件字节：`done:true` 在文件发送和 ACK 等待结束后才发出，只有收到确认时才说明接收方已确认）；O2 按住接收方最后一个分片，验证 ctrl file-done 先到时不提前完成、释放后只完成一次并收到确认；O3 验证离开后旧房间立即逻辑分离，旧房间的后续 ctrl 帧不进入新房间，反之亦然（传输层尾流数据有界排空，与逻辑分离正交）；O4 以真实门控让同一 aid 的历史持有请求与实时 file-meta 竞争，验证中途加入者只保留一张卡片、以该 aid 下载到与原件一致的字节，并确定性覆盖同 aid 的实时采用；O5 验证捐赠者对首个回放附件的 ACK 在其等待计时结束前到达时被复用，下一个附件立即继续，两个附件的总回放耗时有上限（不断言所有排列）；O6 在真实回放中扣留尾片并关闭捐赠方实际使用过的文件通道，验证发送方不发 file-done 而中止、file-abort 仅在 ctrl 仍活动时发出且中止迅速、发送方的回放行被清理而原有已完成传输行保留、请求方不会误报 Done（不断言所有排列）。
+- **存储测试** `npm run test:storage` 在 Chromium 和 Firefox 中覆盖过期条目清理、零期限或缺失期限的旧条目不误删、超上限加载修剪、跨标签页期限可见性，并从迁移后的卡片下载 `legacy.bin`，核对文件名和全部 8 个字节，而不只检查下载按钮可见。它还门控聊天记录解密，在加载窗口内触发 `pagehide`，断言这次写入不会用未合并的快照覆盖已持久化记录，最终合并结果保留持久化记录与 v4 附件。附件 v4 部分验证常规、多分片与零字节行用独立密钥 + AAD 往返成功；被篡改的分片顺序、总大小或用错密钥的行一律不可解密/下载，也不会回退到旧格式；无版本的旧 packed 行仍可读。
+- **顺序测试** `tests/chat-ordering.e2e.mjs` 由 `npm run test:ordering` 运行，是选定的有限确定性竞态矩阵，只覆盖协议导出的合法跨通道类，不覆盖所有交错：ctrl 按方向有序，fa1 的 accept 先于二进制，因此 chunk-before-accept、done-ack-before-accept 以及 done/abort-before-meta 不属于合法调度；四条文件通道彼此独立。覆盖类包括：O1 在捐赠方 Blob 读取被门控时验证回放卡片、文字与元信息先到、卡片保持待定、释放后内容与摘要一致（不验证历史协议 `done:true` 先于附件字节：`done:true` 在文件发送和 ACK 等待结束后才发出，只有收到确认时才说明接收方已确认）；O2 按住接收方最后一个分片，验证 ctrl file-done 先到时不提前完成、释放后只完成一次并收到确认；O3 验证离开后旧房间立即逻辑分离，旧房间的后续 ctrl 帧不进入新房间，反之亦然（传输层尾流数据有界排空，与逻辑分离正交）；O4 以真实门控让同一 aid 的历史持有请求与实时 file-meta 竞争，验证中途加入者只保留一张卡片、以该 aid 下载到与原件一致的字节，并确定性覆盖同 aid 的实时采用；O5 验证捐赠者对首个回放附件的 ACK 在其等待计时结束前到达时被复用，下一个附件立即继续，两个附件的总回放耗时有上限（不断言所有排列）；O6 在真实回放中扣留尾片并关闭捐赠方实际使用过的文件通道，验证发送方不发 file-done 而中止、file-abort 仅在 ctrl 仍活动时发出且中止迅速、发送方的回放行被清理而原有已完成传输行保留、请求方不会误报 Done（不断言所有排列）；O7 把接收方的 file-done-ack 提前到发送方 file-done 派发之前（发送方的 done 帧被扣住），验证早到的 ACK 被缓存、发送方只派发一次 done、释放后不产生第二个 ACK，最终一张卡片/一次完成且字节摘要一致；O8 在接收方已 finalize 后才投递 file-abort，验证晚到的 abort 不会撤销 Done、不产生重复 ACK 或传输行，字节仍可下载且摘要一致；O9 覆盖零字节 live 与零字节历史回放（done→持久化→ACK），验证 0 个二进制分片、恰好一次 done、accept 先于 ACK、0 字节下载；O10 在接收方扣住一个非尾部分片时先送 ctrl file-done，验证尾片已到也不提前完成、释放中间片后只 finalize/ACK 一次且分片不重复，字节摘要一致；O11 反向覆盖 O4：加入者在尚不知附件时发出的真实 chat-sync-request 被原生 ctrl 发送边界扣住，一次真实实时附件的 file-meta 先到后原样释放该 request，实时字节完成并被接受、卡片 Done、下载 SHA-256 一致后，再释放其产生的真实 chat-sync-pull；捐赠者按同一 aid 回放，历史批次中的文件记录按 aid 去重，随后 hist:true file-meta 被显式拒绝且不 accept/ack，最终只有一张卡片和一条接收行，下载字节与原件一致。O12 覆盖同一 aid 在加入者实时接收仍未完成时由真实第三成员提供历史回放的顺序：测试只扣住并释放真实原生通道帧，待两条路径都结算后断言最终只有一张卡片、没有残留的 pending 行，下载字节与原件一致。
 - **迟到名称同步** `tests/late-join-name.e2e.mjs` 由 `npm run test:late-join` 运行：成员已进房后保存名称，新成员再通过会议链接加入；首个 `display-name`/`device-info` ctrl 帧被丢弃时，重试同步仍会把名称和设备信息送达。
-- **CI 条件**（`.github/workflows/ci.yml`）：PR 和推送到 `main` 时依次运行 `npm test`（会议、Tracker、聊天、文件扇出、CSP）、`test:late-join`、`test:tombstone`、`test:ordering`、`test:manual`；PR/push 额外安装 Firefox 运行 `test:storage` 与 `test:signaling-media`；定时或手动触发的线上冒烟用 `VDS_BASE_URL` 对已部署页面运行 `npm test`。工作流固定 Node 22、Playwright 1.62.0，并上传 `VDS_EVIDENCE_PATH` 证据（保留 7 天）。
-- **触发条件的实际范围**：`VDS_BASE_URL` 只被 `tests/meeting.e2e.mjs` 读取，因此定时/手动触发的线上冒烟只改变 `npm test` 的页面来源；同一工作流中的其余脚本仍对本地回环夹具运行。
+- **CI 条件**（`.github/workflows/ci.yml`）：PR 和推送到 `main` 时依次运行 `npm test`（会议、Tracker、聊天、文件扇出、CSP）、`test:late-join`、`test:tombstone`、`test:ordering`、`test:manual`；PR/push 额外安装 Firefox 运行 `test:storage`（唯一使用 Firefox 的用例），并用 Chromium 运行 `test:signaling-media` 与 `test:ui`；定时或手动触发的线上冒烟用 `VDS_BASE_URL` 对已部署页面运行 `npm test`。工作流固定 Node 22、Playwright 1.62.0，并上传 `VDS_EVIDENCE_PATH` 证据（保留 7 天）。
+- **触发条件的实际范围**：`VDS_BASE_URL` 只被 `tests/meeting.e2e.mjs` 读取，因此定时/手动触发的线上冒烟只改变 `npm test` 的页面来源；同一工作流中的其余脚本仍对本地回环夹具运行。线上冒烟中 `meeting.e2e.mjs` 跳过聊天与文件扇出阶段，它们只在本地 `npm test` 运行。
 - **边界**：回环测试验证协议行为，不代表公共节点、真实旧版本兼容性或跨网络 NAT 在生产可用；测试中的「旧版」是抑制聊天帧的注入模型，不是真实历史构建。生产冒烟说明见 [README](./README.md#本地测试)。
 
 ## 12. 已知限制
@@ -674,7 +678,7 @@ Cookie 只用于旧版聊天记录的一次性迁移：进房时读取本房间�
 | 改文件上限/分片 | `file-transfer.js` 常量与几何函数；`app.js` 的接收配额。 | 同时检查发送端镜像、历史回放、测试与 README。 |
 | 改聊天保留/逐出 | `CHAT_RETENTION_*`、`pruneChatRetention`、`pruneExpiredRoomsAtStartup`。 | 保持「密文 + 期限旁路同事务」与旧格式读取；更新 8.3/8.4。 |
 | 改 CSP | `index.html` 的 meta。 | 与 `connect-src` 的 `ws://` 例外、README 部署说明同步。 |
-| 改测试/CI | `tests/package.json`、`.github/workflows/ci.yml`。 | 更新第 11 节的命令/浏览器/触发条件。 |
+| 改测试/CI | `tests/package.json`、`.github/workflows/ci.yml`。 | 更新第 11 节的命令/浏览器/触发条件；`test:ui` 是 `ui.e2e.mjs` 的入口，PR/push 运行。 |
 
 ### 13.2 关键常量索引
 
@@ -686,6 +690,7 @@ Cookie 只用于旧版聊天记录的一次性迁移：进房时读取本房间�
 | 连接预算 | `MAX_BASE_PCS` 16、`MAX_HELLOS` 128、`MAX_SEEN_OFFERS` 400、`TRICKLE_MAX_CANDS` 64。 |
 | 文件 | `FILE_CHANNEL_COUNT` 4、`FILE_CHUNK_SIZE` 64 KiB、高/低水位 1 MiB/256 KiB、单文件 512 MiB、接收记录 64 条/合计 512 MiB、接受 5 秒、确认 30 秒。 |
 | 聊天 | 文本 2000 码点、名称 24 码点、每房间 200 条、每源附件 512 MiB、加密块 1 MiB、排除 1000 条、回放 200 条/12 KiB/50 条、报价 3 秒、尝试 3 次、捐赠窗口 60 秒、退避 800 ms、等字节 20 秒。 |
+| Nostr 资格 | 时钟偏差 ±120 秒、每事件 16 个标签记录/每标签 8 字段/标签文本 1024 字符、已验证 id 缓存 1024、每 socket 64 次签名验证/10 秒。 |
 | 加密信封 | 编码后 48 KiB、明文 36,836 字节、base64url、AES-GCM 12 字节 IV、MQTT/Nostr topic 128 bit、密钥 128 bit。 |
 
 ### 13.3 文档与代码的对应
