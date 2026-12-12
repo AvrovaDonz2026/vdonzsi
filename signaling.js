@@ -9,12 +9,22 @@
 
 let mqttLoad = null;
 let nobleLoad = null;
-const loadMqtt = () => (mqttLoad ??= import('./vendor/mqtt.esm.js'));
+// A rejected dynamic import is NOT cached forever: clear the slot on
+// rejection so a later call (a new user action or endpoint attempt) can try
+// again, preserving the original error. Best-effort only: a genuine native
+// ESM resolution failure may recur, and there is no automatic retry loop here.
+const loadMqtt = () => (mqttLoad ??= import('./vendor/mqtt.esm.js').catch((err) => {
+  mqttLoad = null;
+  throw err;
+}));
 const loadNoble = () => (nobleLoad ??= Promise.all([
   import('./vendor/noble/curves/secp256k1.js'),
   import('./vendor/noble/hashes/sha2.js'),
   import('./vendor/noble/hashes/utils.js'),
-]));
+]).catch((err) => {
+  nobleLoad = null;
+  throw err;
+}));
 
 // Public defaults are best-effort. See README.md for how to replace them.
 export const SIGNAL_ENDPOINTS = {
@@ -107,11 +117,18 @@ function openMqtt({ url, topic, onReady, onMessage, onClose }) {
     } catch { fireClose(); return; }
     client.on('connect', () => {
       if (closed) { client.end(true); return; }
-      // Ready only after a successful SUBACK (granted QoS != 0x80) for the requested topic.
+      // Ready only after exactly ONE granted subscription for the requested
+      // topic with a successful QoS. The current vendored client passes
+      // `granted` as the subscription array ({topic, qos} entries) and
+      // reports a declined (0x80) grant as `err`; older APIs passed numeric
+      // reason codes, accepted here only for 0..2.
       client.subscribe(topic, { qos: 0 }, (err, granted) => {
         if (closed) { client.end(true); return; }
-        const ok = !err && Array.isArray(granted) && granted.length === 1 && granted[0] !== 0x80;
-        if (!ok) { client.end(true); fireClose(); return; }
+        const grant = Array.isArray(granted) && granted.length === 1 ? granted[0] : undefined;
+        const grantOk = grant && typeof grant === 'object'
+          ? grant.topic === topic && Number.isInteger(grant.qos) && grant.qos >= 0 && grant.qos <= 2
+          : Number.isInteger(grant) && grant >= 0 && grant <= 2;
+        if (err || !grantOk) { client.end(true); fireClose(); return; }
         ready = true;
         safeCall(onReady);
       });

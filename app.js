@@ -1935,7 +1935,7 @@ import {
             const activeReceives = new Set();
             state.peers.forEach((peer) => peer.incomingFiles.forEach((item) => activeReceives.add(item)));
             const recvItems = Array.from(state.transfers.values()).filter((item) => item.dir === 'recv'
-              && !item.failed && !item.histAwait
+              && !item.failed && !item.histAwait && !item.bytesPersisted
               && (activeReceives.has(item) || (item.done && item.blobUrl)));
             const recvCount = recvItems.length;
             const recvTotalBytes = recvItems.reduce((sum, item) => sum + (Number.isSafeInteger(item.size) ? item.size : 0), 0);
@@ -2773,6 +2773,71 @@ import {
         }
       }
 
+      // One done-ack per transfer. The last-chunk path and the explicit
+      // zero-byte file-done path must not double-ack the same seq.
+      function sendFileDoneAck(session, tObj) {
+        if (!tObj || tObj.ackSent) return;
+        tObj.ackSent = true;
+        if (!session || !session.fileAckCapable || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
+        try { session.dcCtrl.send(JSON.stringify({ type: 'file-done-ack', seq: tObj.seq })); } catch (_) {}
+      }
+
+      // Free a completed historical receive ONLY after its durable bytes row
+      // committed AND its card is repointed to this transfer. Before the
+      // repoint the card still names the metadata placeholder; after it, the
+      // normal absent-row fallback downloads from IndexedDB exactly like a
+      // reloaded historical card.
+      function releaseHistoricalTransferIfLinked(tObj) {
+        if (!tObj || tObj.hist !== true || !tObj.bytesPersisted) return false;
+        if (state.transfers.get(tObj.id) !== tObj) return false;
+        const rec = state.chatRecords.find((r) => r.kind === 'file' && r.file && r.file.aid === tObj.chatAid);
+        if (!rec || rec.file.transferId !== tObj.id) return false;
+        if (tObj.blobUrl) { try { URL.revokeObjectURL(tObj.blobUrl); } catch (_) {} tObj.blobUrl = null; }
+        tObj.chunks = [];
+        tObj.file = null;
+        tObj.histBlob = null;
+        state.transfers.delete(tObj.id);
+        renderTransfers();
+        refreshChatFileCards();
+        return true;
+      }
+
+      // Historical replay bytes: the donor waits for this ack before its
+      // next serialized attachment, so commit first. The ack still means
+      // assembled/available, not that durable storage is guaranteed: a
+      // failed persist keeps the page-only transfer/download and still acks.
+      async function settleHistoricalChatTransfer(session, tObj, blob) {
+        const syncIn = state.chatSyncIn;
+        if (syncIn && tObj.histAid) syncIn.persistPending = (syncIn.persistPending || 0) + 1;
+        let persisted = false;
+        try {
+          persisted = await persistChatAttachmentBytes(tObj.chatCtx, tObj.chatAid, blob, false);
+        } catch (_) {
+          persisted = false;
+        } finally {
+          if (syncIn) {
+            syncIn.persistPending = Math.max(0, (syncIn.persistPending || 1) - 1);
+            if (state.chatSyncIn === syncIn) {
+              // Settlement was blocked while this commit was outstanding.
+              // Re-check now (success or failure) so a completed replay ends
+              // on its own settle path; otherwise keep the progress watchdog
+              // armed, bounded by the same hard deadline.
+              if (historySyncBytesSettled(syncIn)) {
+                endChatSyncIn('settled');
+                scheduleChatPersist();
+              } else {
+                armChatSyncSilence(syncIn);
+              }
+            }
+          }
+        }
+        if (persisted && state.transfers.get(tObj.id) === tObj) {
+          tObj.bytesPersisted = true;
+          releaseHistoricalTransferIfLinked(tObj);
+        }
+        sendFileDoneAck(session, tObj);
+      }
+
       function finalizeIncomingFile(session, tObj) {
         if (tObj.done || tObj.failed) return;
         const blob = new Blob(tObj.chunks, { type: tObj.mime });
@@ -2786,8 +2851,16 @@ import {
         // Chat attachment bytes go into the durable 48h store (receiver side
         // too, so a reload can still re-download them from IndexedDB). Never
         // for ordinary (non-chat) transfers — those auto-download once.
+        const settleHistory = tObj.hist === true && !!(tObj.chat && tObj.chatAid && tObj.chatCtx);
         if (tObj.chat && tObj.chatAid && tObj.chatCtx) {
-          persistChatAttachmentBytes(tObj.chatCtx, tObj.chatAid, blob, false).catch(() => {});
+          if (settleHistory) {
+            // Historical replay: bounded persistence completes (or fails)
+            // before the ACK, so the next serialized attachment does not
+            // consume this retained row against the 64-row receive cap.
+            settleHistoricalChatTransfer(session, tObj, blob);
+          } else {
+            persistChatAttachmentBytes(tObj.chatCtx, tObj.chatAid, blob, false).catch(() => {});
+          }
         }
         // Replay session end: once every historical attachment settled.
         if (state.chatSyncIn && historySyncBytesSettled(state.chatSyncIn)) {
@@ -2801,9 +2874,7 @@ import {
         // Completion means the bytes are assembled and the download has been
         // triggered here; it does not promise the user saved them to disk.
         // A capable sender is waiting on exactly this confirmation.
-        if (session.fileAckCapable && session.dcCtrl && session.dcCtrl.readyState === 'open') {
-          try { session.dcCtrl.send(JSON.stringify({ type: 'file-done-ack', seq: tObj.seq })); } catch (_) {}
-        }
+        if (!settleHistory) sendFileDoneAck(session, tObj);
       }
 
       // Abort one unfinished receive: free its buffered chunks, drop it from
@@ -3252,23 +3323,38 @@ import {
       }
 
       // ---------- rendering (textContent only; no innerHTML on peer data) ----------
+      // ONE reusable, translated placeholder node: it survives partial chat
+      // re-renders (delete-last, append-trim) and locale switches, and is
+      // hidden while any record is rendered. renderChatMessages replaces the
+      // list children, so the same node is re-attached rather than recreated.
+      function ensureChatEmptyElement() {
+        const list = els.chatList;
+        if (!list) return null;
+        let empty = els.chatEmpty && els.chatEmpty.isConnected ? els.chatEmpty : document.getElementById('chatEmpty');
+        if (!empty && els.chatEmpty) empty = els.chatEmpty;
+        if (!empty) {
+          empty = document.createElement('div');
+          empty.className = 'chat-empty';
+          empty.id = 'chatEmpty';
+          empty.setAttribute('data-i18n', 'chat.empty');
+        }
+        if (!list.contains(empty)) list.prepend(empty);
+        empty.textContent = t('chat.empty');
+        els.chatEmpty = empty;
+        return empty;
+      }
       function renderChatMessages() {
         const list = els.chatList;
         if (!list) return;
         list.replaceChildren();
-        const empty = document.createElement('div');
-        empty.className = 'chat-empty';
-        empty.id = 'chatEmpty';
-        empty.setAttribute('data-i18n', 'chat.empty');
-        empty.textContent = t('chat.empty');
-        if (!state.chatRecords.length) { list.appendChild(empty); }
+        ensureChatEmptyElement();
         for (const rec of state.chatRecords) list.appendChild(chatRecordElement(rec));
         list.scrollTop = list.scrollHeight;
         updateChatEmptyState();
         refreshChatFileCards();
       }
       function updateChatEmptyState() {
-        const e = document.getElementById('chatEmpty');
+        const e = ensureChatEmptyElement();
         if (e) e.classList.toggle('hidden', state.chatRecords.length > 0);
       }
       function chatRecordElement(rec) {
@@ -3469,6 +3555,7 @@ import {
             if (btn) btn.dataset.chatDl = tObj.id;
           }
           refreshChatFileCards();
+          if (tObj.bytesPersisted) releaseHistoricalTransferIfLinked(tObj);
         } catch (_) {}
       }
 
@@ -3487,8 +3574,8 @@ import {
         state.chatRecords.push(rec);
         const list = els.chatList;
         if (list) {
-          const emptyEl = document.getElementById('chatEmpty');
-          if (emptyEl) emptyEl.remove();
+          // Keep the reusable placeholder attached; updateChatEmptyState()
+          // only hides it while records exist.
           list.appendChild(chatRecordElement(rec));
           list.scrollTop = list.scrollHeight;
         }
@@ -3912,7 +3999,7 @@ import {
       // suppressed (the per-room guard state.chatSyncIn), so a second peer's
       // ctrl-open callback cannot start a duplicate replay.
       function historySyncBytesSettled(syncIn) {
-        if (!syncIn || !syncIn.doneReceived) return false;
+        if (!syncIn || !syncIn.doneReceived || (syncIn.persistPending || 0) > 0) return false;
         for (const tid of syncIn.pendingHistIds || []) {
           const t = state.transfers.get(tid);
           if (t && !t.done && !t.failed) return false;
@@ -4236,7 +4323,15 @@ import {
         if (syncIn.silenceTimer) return;
         const check = () => {
           if (state.chatSyncIn !== syncIn) return;
-          const remaining = syncIn.silenceDeadline - Date.now();
+          let remaining = syncIn.silenceDeadline - Date.now();
+          // A historical attachment may spend time committing its bytes
+          // before it can ACK. Hold the replay open within its hard bound
+          // while that persistence is pending; normal progress tracking
+          // resumes when settlement re-arms the timer.
+          if (remaining <= 0 && (syncIn.persistPending || 0) > 0 && Date.now() < syncIn.hardDeadline) {
+            syncIn.silenceDeadline = Math.min(syncIn.hardDeadline, Date.now() + CHAT_SYNC_EXPIRY_MS);
+            remaining = syncIn.silenceDeadline - Date.now();
+          }
           if (remaining > 0) syncIn.silenceTimer = setTimeout(check, remaining);
           else endChatSyncIn('expired');
         };
@@ -4363,11 +4458,14 @@ import {
             let buf;
             try { buf = await blob.slice(start, end).arrayBuffer(); } catch (_) { interrupted = true; break; }
             if (buf.byteLength !== end - start) { interrupted = true; break; }
+            // A sibling worker or a room change may have latched during the
+            // awaited read: do not build/send another chunk after that.
+            if (interrupted || myRun !== state.runId) { interrupted = true; break; }
             const packet = encodeFilePacket(tObj.seq, idx, buf);
             const dc = lanes[laneIdx];
             if (!dc || dc.readyState !== 'open') { interrupted = true; break; }
             if (dc.bufferedAmount > FILE_HIGH_WATERMARK && !await waitForBufferDrain(dc, deadline, () => interrupted || tObj.failed || !isCurrentPeerSession(session))) { interrupted = true; break; }
-            if (Date.now() >= deadline || myRun !== state.runId || !isCurrentPeerSession(session) || dc.readyState !== 'open') { interrupted = true; break; }
+            if (interrupted || Date.now() >= deadline || myRun !== state.runId || !isCurrentPeerSession(session) || dc.readyState !== 'open') { interrupted = true; break; }
             try { dc.send(packet); } catch (_) { interrupted = true; break; }
             tObj.sent += buf.byteLength;
             scheduleTransferProgress(tObj);
@@ -4375,6 +4473,16 @@ import {
           }
         };
         await Promise.all(Array.from({ length: laneCount }, (_, i) => worker(i)));
+        // Used-lane sweep BEFORE completion: a lane closed after its final
+        // send check would otherwise be followed by file-done although the
+        // receiver can no longer assemble from that lane's data. Only lanes
+        // this replay actually used are checked; a sticky early ACK is
+        // terminal receiver evidence and skips the sweep.
+        if (!interrupted && !tObj.failed && !receipt.confirmed) {
+          for (let i = 0; i < laneCount; i++) {
+            if (!lanes[i] || lanes[i].readyState !== 'open') { interrupted = true; break; }
+          }
+        }
         if (tObj.failed || interrupted || Date.now() >= deadline || myRun !== state.runId || !isCurrentPeerSession(session)
           || !session.dcCtrl || session.dcCtrl.readyState !== 'open') {
           try { if (session.dcCtrl && session.dcCtrl.readyState === 'open') session.dcCtrl.send(JSON.stringify({ type: 'file-abort', seq: tObj.seq, id: tObj.id })); } catch (_) {}
@@ -4385,8 +4493,11 @@ import {
           return;
         }
         receipt.stage = 'done';
+        // Historical replay may wait for the receiver's bounded IDB commit
+        // before it ACKs; the live 30-second confirmation bound is too short
+        // for a large retained attachment. The replay deadline still bounds it.
         const donePromise = receipt.confirmed ? Promise.resolve(true)
-          : installFileWaiter(session, receipt, Math.min(FILE_DONE_TIMEOUT_MS, Math.max(1, deadline - Date.now())));
+          : installFileWaiter(session, receipt, Math.max(1, deadline - Date.now()));
         try { session.dcCtrl.send(JSON.stringify({ type: 'file-done', seq: tObj.seq, id: tObj.id })); } catch (_) { cancelFileReceipt(session, receipt); }
         const doneOk = await donePromise;
         deleteFileReceipt(session, tObj.seq, receipt);
@@ -5554,8 +5665,9 @@ import {
         stream.getAudioTracks()[0].addEventListener('ended', () => {
           if (state.voiceStream === stream) stopVoiceChat(true);
         });
+        // Per-peer announcements above already reached every current session;
+        // a second broadcast would duplicate the initial voice-state frame.
         state.peers.forEach((se) => { sendChatHello(se); sendVoiceState(se); maybeInitVoice(se); });
-        broadcastVoiceState();
         updateVoiceUI();
       }
       function stopVoiceChat(announce) {

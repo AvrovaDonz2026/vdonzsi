@@ -855,6 +855,32 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
   await p1.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
   await sleep(1200);
   assert((await p1.page.locator('#chatList .chat-msg').count()) === 0, 'cleared room A history returned after reload');
+  // Empty-state placeholder is a reusable translated node: visible with zero
+  // records, hidden while a record exists, back after deleting the last one
+  // (partial re-render, not a full renderChatMessages), and retranslated in
+  // place on a locale switch.
+  {
+    const empty = p1.page.locator('#chatEmpty');
+    await until(async () => (await empty.isVisible()) || null, 'empty chat placeholder visible after clear');
+    const zhWant = await p1.page.evaluate(() => window.VDonzI18n.t('chat.empty'));
+    assert((await empty.textContent() || '').trim() === String(zhWant).trim(), 'cleared-room placeholder is not the localized chat.empty text');
+    const echo = `emptystate-${tag}`;
+    secrets.push(echo);
+    await send(p1.page, echo);
+    await waitText(p1.page, echo, 1, 'empty-state probe message echoed');
+    await until(async () => !(await empty.isVisible()) || null, 'empty placeholder hidden while a record exists');
+    p1.page.once('dialog', async (d) => { try { await d.accept(); } catch {} });
+    await p1.page.locator('#chatList .chat-msg').filter({ hasText: echo }).first().locator('[data-chat-del]').click();
+    await until(async () => (await p1.page.locator('#chatList .chat-msg').count()) === 0 || null, 'probe message deleted (last record)');
+    await until(async () => (await empty.isVisible()) || null, 'empty placeholder returns after deleting the last record');
+    await p1.page.selectOption('#languageSelect', 'en');
+    await until(async () => {
+      const want = await p1.page.evaluate(() => window.VDonzI18n.t('chat.empty'));
+      const got = (await p1.page.locator('#chatEmpty').textContent()) || '';
+      return /No messages/i.test(want) && got.trim() === want.trim() ? true : null;
+    }, 'empty placeholder retranslated on locale switch');
+    await p1.page.selectOption('#languageSelect', 'zh-CN');
+  }
   await p1.page.goto(uB, { waitUntil: 'domcontentloaded', timeout: 30000 });
   await p1.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
   await waitText(p1.page, markerB, 1, 'room B preserved after clearing room A', 40000);
@@ -1796,6 +1822,152 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
     assert(hash.digest('hex') === sha256(bytes), 'restored history prevented a correct live attachment download');
   }
 
+  // Defect 7b regression: a completed historical receive row used to stay in
+  // state.transfers and count against FILE_RECEIVE_MAX_COUNT. Replaying more
+  // than 64 retained attachments then rejected the 65th file-meta. Persist
+  // each historical transfer before its ACK and release the linked completed
+  // row so a subsequent live attachment still fits. 65 is deliberately just
+  // over the 64-row cap; records and bytes are tiny, and both the 200-record
+  // and 512 MiB retention bounds remain untouched.
+  {
+    const capRoom = `chat-histcap-${randomBytes(3).toString('hex')}`;
+    const capCount = 65;
+    const capNames = Array.from({ length: capCount }, (_, i) => `hist-${String(i).padStart(2, '0')}-${tag}.bin`);
+    const capAids = capNames.map((_, i) => `hist_aid_${tag}_${i}`);
+    const capBytes = capNames.map((_, i) => Buffer.from([i & 0xff]));
+    const capHashes = capBytes.map((b) => sha256(b));
+    // p1's context is deliberately killed by the earlier failover arm; the
+    // surviving legacy/migration peers are p3 (donor) and p2 (joiner).
+    const capDonor = p3;
+    const capJoiner = p2;
+    const capSeed = await capDonor.page.evaluate(async ({ room, names, aids, bytesArr, count }) => {
+      const token = String(room).trim().toLowerCase();
+      const enc = new TextEncoder();
+      const prk = await crypto.subtle.importKey('raw', enc.encode('v-donz-si/chat-seed/v2:' + token), 'HKDF', false, ['deriveKey']);
+      const key = await crypto.subtle.deriveKey({
+        name: 'HKDF', hash: 'SHA-256', salt: enc.encode('v-donz-si/chat-salt/v2'),
+        info: enc.encode('v-donz-si/chat-idb-entry/v3'),
+      }, prk, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+      const fpBuf = await crypto.subtle.digest('SHA-256', enc.encode('v-donz-si/chat-fp/v3:' + token));
+      const fp = Array.from(new Uint8Array(fpBuf)).slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
+      const now = Date.now();
+      const expiresAt = now + 3600000;
+      const records = names.map((name, i) => ({
+        id: `hist-record-${i}-${token}`,
+        from: 'seed-peer', fromShort: 'seed', name: 'Seed',
+        text: `hist-cap-${i}`, ts: now - (count - i) * 1000,
+        kind: 'file', mine: false, read: false,
+        file: { aid: aids[i], name, size: 1, mime: 'application/octet-stream' },
+      }));
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const plain = enc.encode(JSON.stringify({ v: 3, expiresAt, records, exclusions: [] }));
+      const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain));
+      const entry = new Uint8Array(12 + ct.length);
+      entry.set(iv, 0); entry.set(ct, 12);
+      // Encrypt every bytes row BEFORE opening the transaction: awaiting
+      // WebCrypto inside a live IDB transaction would let it auto-commit.
+      const prepared = [];
+      for (let i = 0; i < count; i++) {
+        const fiv = crypto.getRandomValues(new Uint8Array(12));
+        const fct = new Uint8Array(await crypto.subtle.encrypt(
+          { name: 'AES-GCM', iv: fiv }, key, new Uint8Array([bytesArr[i]])));
+        prepared.push({ key: fp + '|' + aids[i], at: now + i, packed: new Blob([fiv, fct]) });
+      }
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open('v_donz_si_chat_v3', 2);
+        req.onupgradeneeded = () => {
+          const d = req.result;
+          if (!d.objectStoreNames.contains('msgs')) d.createObjectStore('msgs');
+          const files = d.objectStoreNames.contains('files')
+            ? req.transaction.objectStore('files') : d.createObjectStore('files');
+          if (!files.indexNames.contains('atTotal')) files.createIndex('atTotal', ['at', 'total']);
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(['msgs', 'files'], 'readwrite');
+        tx.objectStore('msgs').put(entry, fp);
+        tx.objectStore('msgs').put({ expiresAt }, 'expiry|' + fp);
+        const files = tx.objectStore('files');
+        for (const row of prepared) files.put({ at: row.at, total: 1, senderAttested: true, packed: row.packed }, row.key);
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+      return { fp };
+    }, {
+      room: capRoom, names: capNames, aids: capAids,
+      bytesArr: capBytes.map((b) => b[0]), count: capCount,
+    });
+    secrets.push(capRoom);
+    await enter(capDonor.page, url('push', capRoom), `HISTD-${tag}`);
+    await until(async () => (await capDonor.page.locator('#chatList .chat-msg').count()) === capCount || null,
+      `donor loaded ${capCount} seeded history cards`, 45000);
+    await enter(capJoiner.page, url('view', capRoom), `HISTJ-${tag}`);
+    await waitNumber(capDonor.page, '#peerCountLabel', 1, 'history-cap donor sees joiner');
+    await waitNumber(capJoiner.page, '#peerCountLabel', 1, 'history-cap joiner sees donor');
+    await waitNumber(capDonor.page, '#fileChannelStatus', 4, 'history-cap donor ready lanes');
+    await waitNumber(capJoiner.page, '#fileChannelStatus', 4, 'history-cap joiner ready lanes');
+    const cardsSettled = () => capJoiner.page.evaluate((expected) => {
+      const cards = Array.from(document.querySelectorAll('#chatList .chat-msg'))
+        .filter((el) => el.querySelector('[data-chat-file-status]'));
+      if (cards.length !== expected) return null;
+      return cards.every((el) => {
+        const btn = el.querySelector('[data-chat-dl]');
+        return !!btn && !btn.classList.contains('hidden');
+      }) ? expected : null;
+    }, capCount);
+    await until(cardsSettled, `all ${capCount} historical cards reached Done/downloadable`, 90000);
+    await until(async () => {
+      const snap = await idbSnapshot(capJoiner);
+      if (!snap) return null;
+      const n = snap.files.filter((r) => r.fp === capSeed.fp && r.total === 1).length;
+      return n >= capCount ? n : null;
+    }, `joiner retained ${capCount} durable history byte rows`, 45000);
+    const capResidualRows = await capJoiner.page.evaluate((names) =>
+      Array.from(document.querySelectorAll('#transferList .transfer-item')).filter((el) => {
+        const rowName = el.querySelector('.transfer-name')?.textContent || '';
+        return names.some((name) => rowName.includes(name));
+      }).length, capNames);
+    assert(capResidualRows === 0,
+      `completed history transfers still occupy receive rows: ${capResidualRows}`);
+    const downloadCap = async (idx) => {
+      const name = capNames[idx];
+      const card = capJoiner.page.locator('#chatList .chat-msg').filter({ hasText: name }).first();
+      await card.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 30000 });
+      const [download] = await Promise.all([
+        capJoiner.page.waitForEvent('download', { predicate: (d) => d.suggestedFilename() === name, timeout: 30000 }),
+        card.locator('[data-chat-dl]').click(),
+      ]);
+      const chunks = [];
+      for await (const chunk of await download.createReadStream()) chunks.push(Buffer.from(chunk));
+      const got = Buffer.concat(chunks);
+      assert(got.length === 1 && sha256(got) === capHashes[idx],
+        `history-cap download ${idx} bytes/hash mismatch`);
+    };
+    await downloadCap(0);
+    await downloadCap(capCount - 1);
+    // The released rows must leave live receive quota free: a subsequent live
+    // chat attachment still lands and downloads with its exact bytes.
+    const liveName = `hist-live-${tag}.bin`;
+    const liveBytes = Buffer.from(`live-after-${capCount}-history`);
+    await capDonor.page.setInputFiles('#chatFileInput', {
+      name: liveName, mimeType: 'application/octet-stream', buffer: liveBytes,
+    });
+    const liveCard = capJoiner.page.locator('#chatList .chat-msg').filter({ hasText: liveName }).first();
+    await liveCard.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 30000 });
+    const [liveDownload] = await Promise.all([
+      capJoiner.page.waitForEvent('download', { predicate: (d) => d.suggestedFilename() === liveName, timeout: 30000 }),
+      liveCard.locator('[data-chat-dl]').click(),
+    ]);
+    const liveChunks = [];
+    for await (const chunk of await liveDownload.createReadStream()) liveChunks.push(Buffer.from(chunk));
+    assert(sha256(Buffer.concat(liveChunks)) === sha256(liveBytes),
+      'live attachment after 65-item history replay bytes/hash mismatch');
+    console.log(`[history-cap] PASS ${capCount} historical attachments settled/released/downloadable; live attachment followed`);
+  }
+
   return {
     readyLanes: { twoPeer: lanesTwo, threePeer: lanesThree },
     messages: { firstExactlyOnce: true, fanoutExactlyOnce: true, lateJoinerReplayedHistory: true, literalMarkup: true },
@@ -1823,6 +1995,6 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
       expiredPruned: true,
       encryptedAtRest: true,
     },
-    history: { idb: true, retentionHours: 48, syncSingleDonor: true, donorFailover: true },
+    history: { idb: true, retentionHours: 48, syncSingleDonor: true, donorFailover: true, replayOverReceiveCap: true },
   };
 }

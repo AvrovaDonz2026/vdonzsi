@@ -90,6 +90,9 @@ function startStaticServer() {
 function startMqttBroker() {
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   const clients = new Set(); // { ws, subs: Set<string> }
+  // One-shot SUBACK decline (0x80) of the next subscription, like a broker
+  // refusing a topic; the client's real callback then receives the error.
+  const state = { decline: 0, declined: 0 };
   const sendPacket = (ws, type, flags, body) => {
     const remaining = body.length;
     // MQTT remaining-length variable encoding (1-2 bytes is enough here).
@@ -131,8 +134,14 @@ function startMqttBroker() {
           while (off + 2 <= body.length) {
             const topic = body.toString('utf8', off + 2, off + 2 + body.readUInt16BE(off));
             off += 2 + body.readUInt16BE(off) + 1;
-            client.subs.add(topic);
-            granted.push(0x00);
+            if (state.decline > 0) {
+              state.decline--;
+              state.declined++;
+              granted.push(0x80); // declined: topic is NOT registered
+            } else {
+              client.subs.add(topic);
+              granted.push(0x00);
+            }
           }
           const pktId = body.subarray(0, 2);
           sendPacket(ws, 9, 0, Buffer.concat([pktId, Buffer.from(granted)])); // SUBACK
@@ -171,6 +180,8 @@ function startMqttBroker() {
     // Actual broker state: live topic subscriptions across clients. Used
     // instead of inferring "subscribed" from any UI text.
     subsCount: () => { let n = 0; for (const c of clients) n += c.subs.size; return n; },
+    declineNext: () => { state.decline++; },
+    declinedCount: () => state.declined,
   })));
 }
 
@@ -242,7 +253,7 @@ async function main() {
   // Instrumented local Tracker endpoint (assigned in the auto arm below; the
   // route filter needs it to allow that exact ws origin).
   const trackerWsInRoute = { url: 'ws://127.0.0.1:0' };
-  const results = { mode: 'local', mqtt: null, viewer: null, voice: null, verdict: 'INCOMPLETE' };
+  const results = { mode: 'local', mqtt: null, mqttDecline: null, viewer: null, voice: null, verdict: 'INCOMPLETE' };
   log('setup', `static :${stat.port}, mqtt ws :${broker.port}, nostr ws :${relay.port}`);
   try {
     const launchBrowser = async () => {
@@ -321,6 +332,40 @@ async function main() {
       const mqttStatus = await a.page.evaluate(() => (document.getElementById('signalSummary')?.textContent || '').trim());
       results.mqtt = { peers: seenAt, chatDelivered: true, summary: mqttStatus };
       log('mqtt', `PASS discovery + chat over local ws broker (${JSON.stringify(seenAt)})`);
+      await a.browser.close();
+      await b.browser.close();
+    }
+
+    // ================= MQTT declined SUBACK, then app-owned retry =================
+    // The broker declines the next subscription once (SUBACK 0x80). The app
+    // must not become ready (no registered subscription, no peers), and its
+    // own bounded retry must succeed once the broker is healthy again.
+    // NOTE: this covers a DECLINED grant; it does not claim a malformed grant
+    // (the vendored client never delivers one to the callback).
+    {
+      log('mqtt-decline', 'broker declines the next subscription once');
+      broker.declineNext();
+      const room = `mqtt-dec-${randomBytes(3).toString('hex')}`;
+      const a = await createParticipant();
+      const b = await createParticipant();
+      await enterRoom(a.page, `${baseUrl}#push=${encodeURIComponent(room)}&signal=mqtt`);
+      await waitFor(() => Promise.resolve(broker.declinedCount() >= 1 ? true : null),
+        { label: 'declined SUBACK observed by the broker', timeout: 15000, interval: 100 });
+      const subsAtDecline = broker.subsCount();
+      const peersAtDecline = await peerCount(a.page);
+      ok(subsAtDecline === 0, `a declined subscription was still registered (subs=${subsAtDecline})`);
+      ok(peersAtDecline === 0, `A reported peers after a declined subscription (${peersAtDecline})`);
+      // Broker healthy; B joins. A's own retry (not a test reconnect) must resubscribe.
+      await enterRoom(b.page, `${baseUrl}#view=${encodeURIComponent(room)}&signal=mqtt`);
+      await waitFor(() => Promise.all([peerCount(a.page), peerCount(b.page)])
+        .then(([na, nb]) => (na >= 1 && nb >= 1 ? { na, nb } : null)),
+      { label: 'A retried and discovered B after the broker recovered', timeout: 40000 });
+      const text = `mqtt-decline-chat-${TOK}`;
+      await sendChat(a.page, text);
+      await waitFor(() => chatTexts(b.page).then((list) => list.includes(text)),
+        { label: 'chat after recovered MQTT subscription', timeout: 20000 });
+      results.mqttDecline = { declined: broker.declinedCount(), subsAtDecline, peersAtDecline, discoveredAfterRetry: true, chatAfterRetry: true };
+      log('mqtt-decline', 'PASS declined SUBACK not ready; app retry rediscovered peer and chat flowed');
       await a.browser.close();
       await b.browser.close();
     }

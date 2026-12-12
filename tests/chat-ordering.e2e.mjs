@@ -256,6 +256,75 @@ async function createPage(relayUrl, peerSeed) {
   return { page, context };
 }
 
+// O6 seam: observe a history-replay send through the native
+// RTCDataChannel.send boundary and, on the replay's FINAL chunk, close the
+// lanes that actually carried its chunks. Installed on EVERY possible
+// replay donor: the pick is the smallest peerId among offers that arrive
+// inside the async offer window, so the owner is not fixed a priori.
+// Scoped by the O6 room token and the exact target file name/size.
+async function installO6Seam(context, { roomTok, name, size }) {
+  await context.addInitScript(({ roomTok, name, size }) => {
+    if (!location.hash.includes(roomTok)) return;
+    if (window.__ordO6) return;
+    const st = window.__ordO6 = {
+      matched: false, histSeq: null, totalChunks: 0, chunksSent: 0,
+      usedLanes: [], doneSent: [], aborts: [], closedAt: 0, abortAt: 0,
+    };
+    const origSend = RTCDataChannel.prototype.send;
+    RTCDataChannel.prototype.send = function (data) {
+      let out;
+      try {
+        if (this.label === 'ctrl' && typeof data === 'string') {
+          const m = JSON.parse(data);
+          if (m && m.type === 'file-meta' && m.hist === true
+            && m.name === name && m.size === size) {
+            st.matched = true;
+            st.histSeq = m.seq;
+            st.totalChunks = m.totalChunks;
+          }
+          if (m && m.type === 'file-done') st.doneSent.push(m.seq);
+          if (m && m.type === 'file-abort') {
+            st.aborts.push({ seq: m.seq, ctrlOpen: this.readyState === 'open' });
+            if (!st.abortAt) st.abortAt = performance.now();
+          }
+        }
+      } catch {}
+      // Intercept BEFORE the native send: the FINAL replay chunk is withheld
+      // (never forwarded) so the receiver can never assemble a transfer whose
+      // sender is about to abort. Prior chunks use the real native send and
+      // are the only ones counted as forwarded.
+      try {
+        if (/^file-\d+$/.test(String(this.label || ''))
+          && st.histSeq !== null && data instanceof ArrayBuffer && data.byteLength >= 8) {
+          const dv = new DataView(data);
+          if (dv.getUint32(0, true) === st.histSeq) {
+            const idx = dv.getUint32(4, true);
+            st.attemptedChunks = (st.attemptedChunks || 0) + 1;
+            if (!st.usedLanes.includes(this)) st.usedLanes.push(this);
+            if (idx === st.totalChunks - 1 && !st.closedAt) {
+              st.finalWithheld = { seq: st.histSeq, idx };
+              st.closedAt = performance.now();
+              // Native closure of the lanes this replay actually used; the
+              // sender's post-worker sweep then aborts instead of file-done.
+              for (const dc of st.usedLanes) { try { dc.close(); } catch {} }
+              return undefined; // withheld: no native send for this chunk
+            }
+          }
+        }
+      } catch {}
+      out = origSend.call(this, data);
+      try {
+        if (/^file-\d+$/.test(String(this.label || ''))
+          && st.histSeq !== null && data instanceof ArrayBuffer && data.byteLength >= 8) {
+          const dv = new DataView(data);
+          if (dv.getUint32(0, true) === st.histSeq) st.chunksSent++;
+        }
+      } catch {}
+      return out;
+    };
+  }, { roomTok, name, size });
+}
+
 async function until(fn, label, timeout = 30000) {
   const end = Date.now() + timeout;
   let err = '';
@@ -1104,8 +1173,124 @@ try {
     log('O4', `PASS same-aid handoff: held seq ${liveHeld.seq} adopted, rid ${reqHeld.rid}, one card hash-equal`);
   }
 
+  // ---------- O6: history-replay sender cancels on a used-lane close ----------
+  // D retains one attachment and L receives it live (proving the live path
+  // still completes); a fresh requester then joins and the real replay
+  // starts. The replay donor is the smallest peerId among offers that
+  // arrive inside the async offer window, so EITHER existing member can own
+  // the replay — the seam is installed on both and the assertions run
+  // against whichever page actually emitted the matching hist:true
+  // file-meta. On that owner, the FINAL chunk is withheld (not forwarded)
+  // and every lane that carried a replay chunk is closed natively,
+  // synchronously inside that send call — after the last send check, before
+  // workers join — so the post-worker used-lane sweep must fire: no
+  // file-done, file-abort only while ctrl is live, own transfer row removed
+  // without the 30s timeout, and the requester must never falsely report
+  // completion.
+  {
+    const room = `chatord-6-${TOK}`;
+    const name = `ord6-${TOK}.bin`;
+    const size = 150000; // 3 chunks => laneCount 3: closed used lanes are in sweep range
+    const fixture = Buffer.alloc(size);
+    for (let i = 0; i < size; i++) fixture[i] = (i * 19 + 7) & 255;
+    const hash = sha256(fixture);
+    const cap = `ord6 ${TOK}`;
+
+    // Fresh documents for BOTH potential donors so the room-scoped init
+    // script runs before the app in each; the seam is scoped by room token
+    // and the exact target file name/size.
+    await d.page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 15000 });
+    await l.page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 15000 });
+    await installO6Seam(d.context, { roomTok: room, name, size });
+    await installO6Seam(l.context, { roomTok: room, name, size });
+
+    await enter(d.page, url('push', room), `D6-${TOK}`);
+    await enter(l.page, url('view', room), `L6-${TOK}`);
+    await waitNumber(d.page, '#peerCountLabel', 1, 'O6 donor sees live member');
+    await waitNumber(d.page, '#fileChannelStatus', 4, 'O6 donor ready lanes');
+    await d.page.fill('#chatInput', cap);
+    await d.page.setInputFiles('#chatFileInput', {
+      name, mimeType: 'application/octet-stream', buffer: fixture,
+    });
+    {
+      const card = l.page.locator('#chatList .chat-msg').filter({ hasText: name }).first();
+      await card.waitFor({ state: 'visible', timeout: 40000 });
+      await card.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
+      const got = await downloadAndHash(l.page, card, name);
+      assert(got.length === size && sha256(got) === hash, 'O6 live copy bytes/hash mismatch');
+    }
+
+    // Fresh requester: real ctrl + 4 lanes, then the real history request.
+    await enter(r.page, url('file', room), `R6-${TOK}`);
+    await waitNumber(r.page, '#peerCountLabel', 2, 'O6 replay member sees two peers');
+    await waitNumber(r.page, '#fileChannelStatus', 8, 'O6 replay member ready lanes');
+
+    // The close happens inside the final replay chunk send on the REAL
+    // donor. Poll both possible owners; the one whose seam recorded the
+    // matching hist meta and closed its used lanes owns every assertion.
+    const seamPages = [['D', d.page], ['L', l.page]];
+    const readSeam = (page) => page.evaluate(() => {
+      const st = window.__ordO6;
+      if (!st) return null;
+      return {
+        matched: st.matched, histSeq: st.histSeq, chunksSent: st.chunksSent,
+        attemptedChunks: st.attemptedChunks || 0, finalWithheld: st.finalWithheld || null,
+        usedLanes: st.usedLanes.length, closedAt: st.closedAt,
+        abortAt: st.abortAt, aborts: st.aborts.slice(), doneSent: st.doneSent.slice(),
+      };
+    }).catch(() => null);
+    const o6 = await until(async () => {
+      for (const [label, page] of seamPages) {
+        const st = await readSeam(page);
+        if (st && st.closedAt) return { label, page, ...st };
+      }
+      return null;
+    }, 'O6 deterministic replay lane close observed on the actual donor', 60000);
+    assert(o6.attemptedChunks > 0, 'O6 replay attempted no chunk before the lane close');
+    const o6After = await until(() => o6.page.evaluate((fname) => {
+      const st = window.__ordO6;
+      const rows = Array.from(document.querySelectorAll('#transferList .transfer-item'))
+        .filter((el) => (el.querySelector('.transfer-name')?.textContent || '').includes(fname));
+      const nonDone = rows.filter((el) => !/Done|完成/.test(el.querySelector('[data-speed]')?.textContent || ''));
+      return st.abortAt && nonDone.length === 0 ? {
+        abortAt: st.abortAt, aborts: st.aborts.slice(), doneSent: st.doneSent.slice(),
+        rows: rows.length,
+      } : null;
+    }, name), 'O6 donor aborted and removed its replay row', 15000);
+    assert(o6After.doneSent.every((s) => s !== o6.histSeq), `O6 sent file-done for the failed replay seq ${o6.histSeq}`);
+    assert(o6After.aborts.some((a) => a.seq === o6.histSeq && a.ctrlOpen === true), `O6 missing live-ctrl file-abort for seq ${o6.histSeq}: ${JSON.stringify(o6After.aborts)}`);
+    assert(o6After.abortAt - o6.closedAt < 5000, `O6 abort took ${Math.round(o6After.abortAt - o6.closedAt)}ms after the lane close (30s-style wait)`);
+    // The live member row for this name is the only remaining row and is Done.
+    assert(o6After.rows === 1, `O6 donor transfer list kept ${o6After.rows} rows for the name, want the single live Done row`);
+    // Requester must never falsely complete: bounded 3s check after the abort.
+    const recDeadline = Date.now() + 3000;
+    let recState = null;
+    while (Date.now() < recDeadline) {
+      recState = await r.page.evaluate((fname) => {
+        const card = Array.from(document.querySelectorAll('#chatList .chat-msg')).find((el) =>
+          Array.from(el.querySelectorAll('.chat-file-meta')).some((m) => (m.textContent || '').includes(fname)));
+        if (!card) return { card: false };
+        const status = card.querySelector('[data-chat-file-status]');
+        const btn = card.querySelector('[data-chat-dl]');
+        const rows = Array.from(document.querySelectorAll('#transferList .transfer-item'))
+          .filter((el) => (el.querySelector('.transfer-name')?.textContent || '').includes(fname));
+        return {
+          card: true,
+          status: status ? status.textContent || '' : '',
+          dlVisible: !!btn && !btn.classList.contains('hidden') && btn.getClientRects().length > 0,
+          rowDone: rows.some((el) => /Done|完成/.test(el.querySelector('[data-speed]')?.textContent || '')),
+        };
+      }, name);
+      assert(!recState.card || (!/Done|完成/.test(recState.status) && !recState.dlVisible && !recState.rowDone),
+        `O6 requester falsely marked the aborted replay complete: ${JSON.stringify(recState)}`);
+      await sleep(300);
+    }
+    assert(recState && recState.card, 'O6 requester never received the replayed card metadata');
+    log('O6', `PASS replay lane close (${o6.label} donor): ${o6.usedLanes} used lane(s), forwarded=${o6.chunksSent}, final chunk withheld, abort ${Math.round(o6After.abortAt - o6.closedAt)}ms after close with live ctrl, no file-done, donor row cleaned, requester not Done`);
+  }
+
   ok = true;
-  log('result', 'PASS ordering corner-case regressions (O1 card-before-bytes, O2 done-before-tail-chunk, O3 cross-room detach, O4 same-aid handoff, O5 early ACK + next attachment)');
+  log('result', 'PASS ordering corner-case regressions (O1 card-before-bytes, O2 done-before-tail-chunk, O3 cross-room detach, O4 same-aid handoff, O5 early ACK + next attachment, O6 replay lane-close abort)');
 } catch (e) {
   console.error('FAIL', e && (e.stack || e.message || e));
   process.exitCode = 1;
@@ -1136,6 +1321,15 @@ try {
           })),
           fileChannels: (window.__vdsO2Channels || []).map((dc) => ({ label: dc.label, state: dc.readyState })),
           ctrlChannels: (window.__vdsO2CtrlChannels || []).map((dc) => ({ state: dc.readyState })),
+          o6: window.__ordO6 ? {
+            matched: window.__ordO6.matched, histSeq: window.__ordO6.histSeq,
+            totalChunks: window.__ordO6.totalChunks, chunksSent: window.__ordO6.chunksSent,
+            attemptedChunks: window.__ordO6.attemptedChunks || 0,
+            finalWithheld: window.__ordO6.finalWithheld || null,
+            usedLanes: (window.__ordO6.usedLanes || []).length,
+            closedAt: window.__ordO6.closedAt, abortAt: window.__ordO6.abortAt,
+            aborts: window.__ordO6.aborts, doneSent: window.__ordO6.doneSent,
+          } : null,
           tailHold: window.__ordTailHold ? {
             held: window.__ordTailHold.held, heldIdx: window.__ordTailHold.heldIdx,
             heldSeq: window.__ordTailHold.heldSeq, forwarded: window.__ordTailHold.forwarded,
