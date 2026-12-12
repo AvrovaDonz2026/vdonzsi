@@ -65,7 +65,7 @@ function startStaticServer() {
     try {
       const url = new URL(req.url, 'http://127.0.0.1');
       const rel = url.pathname === '/' ? '/index.html' : url.pathname;
-      const allowed = rel === '/index.html' || rel === '/i18n.js' || rel === '/signaling.js' || rel === '/manual-code.js' || rel === '/app.js' || rel === '/styles.css' || rel.startsWith('/vendor/');
+      const allowed = rel === '/index.html' || rel === '/i18n.js' || rel === '/signaling.js' || rel === '/manual-code.js' || rel === '/file-transfer.js' || rel === '/app.js' || rel === '/styles.css' || rel.startsWith('/vendor/');
       if (!allowed) { res.writeHead(404); return res.end(); }
       const file = path.normalize(path.join(REPO_ROOT, rel));
       if (!file.startsWith(REPO_ROOT)) { res.writeHead(403); return res.end(); }
@@ -585,7 +585,11 @@ try {
     // document, so the receiver page is reset to about:blank before the
     // wrapper is registered and the O2 room is entered.
     await r.page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 15000 });
-    await r.context.addInitScript(() => {
+    // Room-scoped: the init script persists in R's context, so without this
+    // check it would also wrap lanes in LATER order permutations (it leaked
+    // into O4's room). O2 assertions/evidence are unchanged.
+    await r.context.addInitScript((roomTok) => {
+      if (!location.hash.includes(roomTok)) return;
       const st = {
         lanesWrapped: 0, held: false, heldIdx: null, heldSeq: null,
         heldEvent: null, heldDc: null, heldOrig: null, heldAt: null,
@@ -683,7 +687,7 @@ try {
         try { dc.onmessage = orig; } catch (_) {}
         return { ok: true };
       };
-    });
+    }, room);
 
     await enter(l.page, url('push', room), `S-${TOK}`);
     await enter(r.page, url('file', room), `R2-${TOK}`);
@@ -905,15 +909,19 @@ try {
     log('O5', `PASS both replays completed in ${replayMs}ms (early ACK reused, next attachment flowed)`);
   }
 
-  // ---------- O4: replay placeholder stays pending, then completes ----------
-  // A replay card creates a histAwait placeholder while the donor's replay
-  // bytes are gated; the placeholder must stay pending (no fake Done) and then
-  // complete with hash-equal bytes once the replay is released. A separate
-  // normal live send under its OWN generated aid must deliver exactly one card.
-  // NOTE: strict same-aid live adoption (the histAwait repoint branch) is only
-  // reachable through the mid-flight joiner race - a normal sender always
-  // generates a fresh aid - so it is NOT asserted here; chat.e2e's mid-flight
-  // join arm exercises that race non-deterministically.
+  // ---------- O4: same-aid live/history handoff (genuine frames only) ----------
+  // D enters ALONE. R joins normally on the REAL clock with its first real
+  // chat-sync-request held at the RTCDataChannel boundary; only after R has
+  // real ctrl+4
+  // file lanes does D select one honest UI attachment, whose FIRST live
+  // file-meta is held (exact frame kept, never modified). D's record persist
+  // is scheduled synchronously, so the donor's real offer handler queues its
+  // IDB read behind it. Once R has actually RECEIVED D's chat-sync-offer, R's
+  // clock advances through the 3s donor pick; the genuine history card creates
+  // a metadata-only placeholder. Releasing D's ORIGINAL live meta delivers the
+  // bytes to that SAME record (linkHistoryBytesToRecord). The later hist:true
+  // duplicate must be rejected, never replace the completed receive.
+  // NOTE: the plain replay pending->complete path is covered by O1.
   {
     const room = `chatord-4-${TOK}`;
     const name = `ord4-${TOK}.bin`;
@@ -922,72 +930,182 @@ try {
     for (let i = 0; i < size; i++) fixture[i] = (i * 13 + 5) & 255;
     const hash = sha256(fixture);
     const cap = `ord4 ${TOK}`;
-    // Build D's retained history via a real live send: the composer rejects
-    // attachments when alone. L leaves before R joins so only D can replay.
+
+    // D alone retains history (no other member needed yet).
     await enter(d.page, url('push', room), `D4-${TOK}`);
-    await enter(l.page, url('view', room), `L4-${TOK}`);
-    await waitAttachmentPair(d.page, l.page, `ord4-ready-${TOK}`);
-    await d.page.fill('#chatInput', cap);
-    await d.page.setInputFiles('#chatFileInput', { name, mimeType: 'application/octet-stream', buffer: fixture });
-    await waitText(d.page, cap, 1, 'O4 donor echo');
-    for (const [label, page] of [['donor', d.page], ['live member', l.page]]) {
-      const card = page.locator('#chatList .chat-msg', { hasText: name });
-      await card.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
-      const got = await downloadAndHash(page, card, name);
-      assert(got.length === size && sha256(got) === hash, `O4 ${label} live fixture bytes/hash mismatch`);
-    }
-    await l.page.locator('#leaveRoomBtn').click();
-    await waitNumber(d.page, '#peerCountLabel', 0, 'O4 live member left; D is the only replay donor');
-    // Gate D's replay reads, let R join: R gets the card + a pending placeholder.
-    await armBlobGate(d.page, room, name, size, true);
+
+    // R: hold its FIRST real chat-sync-request; record real ctrl traffic.
+    await r.context.addInitScript((roomTok) => {
+      if (!location.hash.includes(roomTok)) return;
+      if (window.__ordO4) return;
+      const st = { reqHeld: null, released: false, out: [], in: [] };
+      window.__ordO4 = st;
+      const origSend = RTCDataChannel.prototype.send;
+      RTCDataChannel.prototype.send = function (data) {
+        try {
+          if (this.label === 'ctrl' && typeof data === 'string') {
+            const m = JSON.parse(data);
+            st.out.push({ type: m && m.type, seq: m && m.seq, hist: m && m.hist });
+            if (!st.reqHeld && m && m.type === 'chat-sync-request') {
+              const ch = this;
+              st.reqHeld = { rid: m.rid, data };
+              st.release = () => {
+                if (st.released) return false;
+                st.released = true;
+                origSend.call(ch, st.reqHeld.data);
+                return true;
+              };
+              return; // held: never forwarded
+            }
+          }
+        } catch {}
+        return origSend.call(this, data);
+      };
+      // Inbound ctrl recorder: the app assigns dc.onmessage, so wrap the
+      // prototype setter (test-only observation; messages untouched).
+      const desc = Object.getOwnPropertyDescriptor(RTCDataChannel.prototype, 'onmessage');
+      if (desc && desc.set) {
+        Object.defineProperty(RTCDataChannel.prototype, 'onmessage', {
+          configurable: true,
+          get() { return desc.get.call(this); },
+          set(fn) {
+            if (this.label === 'ctrl' && typeof fn === 'function') {
+              const wrapped = function (ev) {
+                try { const m = JSON.parse(ev.data); st.in.push({ type: m && m.type, seq: m && m.seq, hist: m && m.hist, done: m && m.done }); } catch {}
+                return fn.call(this, ev);
+              };
+              desc.set.call(this, wrapped);
+              return;
+            }
+            desc.set.call(this, fn);
+          },
+        });
+      }
+    }, room);
+    await r.page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 15000 });
+    // R joins on the REAL clock (pausing it would freeze Trickle ICE during the
+    // handshake). Its genuine 3s donor-pick window runs naturally; only D's
+    // clock is controlled, and only AFTER both peers are fully connected.
     await enter(r.page, url('file', room), `R4-${TOK}`);
     await waitNumber(r.page, '#peerCountLabel', 1, 'O4 replay member sees donor');
-    await waitText(r.page, cap, 1, 'O4 replay card arrived');
+    await waitNumber(r.page, '#fileChannelStatus', 4, 'O4 replay member has four file lanes');
+    const reqHeld = await until(() => r.page.evaluate(() => window.__ordO4 && window.__ordO4.reqHeld ? { rid: window.__ordO4.reqHeld.rid } : null),
+      'O4 chat-sync-request actually held', 20000);
+
+    // Both ctrl and 4 file lanes are ready, and R's request is genuinely
+    // held. D: pause its clock BEFORE selecting so the 5s accept deadline
+    // cannot expire while R's real 3s pick runs (IDB/persist work is
+    // promise-driven and continues; native RTC is unaffected).
+    await d.page.evaluate(({ name, size }) => {
+      if (window.__ordLiveHold) throw new Error('O4 live hold already installed');
+      const orig = RTCDataChannel.prototype.send;
+      const st = { held: null, released: false, sentFrame: null };
+      window.__ordLiveHold = st;
+      RTCDataChannel.prototype.send = function (data) {
+        try {
+          if (!st.held && this.label === 'ctrl' && typeof data === 'string') {
+            const m = JSON.parse(data);
+            if (m && m.type === 'file-meta' && m.chat === true && m.hist !== true && m.name === name && m.size === size) {
+              const ch = this;
+              st.held = { seq: m.seq, aid: m.aid, data };
+              st.release = () => {
+                if (st.released) return false;
+                st.released = true;
+                st.sentFrame = st.held.data;
+                orig.call(ch, st.held.data);
+                return true;
+              };
+              return; // held: never forwarded
+            }
+          }
+        } catch {}
+        return orig.call(this, data);
+      };
+      st.restore = () => { RTCDataChannel.prototype.send = orig; };
+    }, { name, size });
+    await d.page.clock.install();
+    await d.page.clock.pauseAt(new Date());
+    await d.page.fill('#chatInput', cap);
+    await d.page.setInputFiles('#chatFileInput', { name, mimeType: 'application/octet-stream', buffer: fixture });
+    const liveHeld = await until(() => d.page.evaluate(() => {
+      const st = window.__ordLiveHold;
+      return st && st.held ? { seq: st.held.seq, aid: st.held.aid } : null;
+    }), 'O4 live file-meta held at ctrl boundary', 20000);
+    // D's sender card exists locally (record persisted independently of bytes).
+    await d.page.locator('#chatList .chat-msg').filter({ hasText: name }).first().waitFor({ state: 'visible', timeout: 20000 });
+
+    // Release R's request right after D's meta is captured: R's REAL 3s pick
+    // runs, and the observed wire offer must arrive before the pick resolves.
+    const releasedReq = await r.page.evaluate(() => window.__ordO4.release());
+    assert(releasedReq === true, 'O4 chat-sync-request release failed');
+    await until(() => r.page.evaluate(() => (window.__ordO4.in || []).some((m) => m.type === 'chat-sync-offer')),
+      'O4 real chat-sync-offer arrived on R', 20000);
+    // Metadata-only placeholder: card present, pending, no download, never
+    // Done/unavailable, and bound to a record id we capture for later.
     const pending = await until(async () => {
-      const s = await cardState(r.page, name);
-      // Same honest pending predicate as O1: a percent/pending card with the
-      // download hidden; Done or unavailable is never treated as pending.
+      const s = await r.page.evaluate((fname) => {
+        const card = Array.from(document.querySelectorAll('#chatList .chat-msg')).find((el) =>
+          Array.from(el.querySelectorAll('.chat-file-meta')).some((m) => (m.textContent || '').includes(fname)));
+        if (!card) return null;
+        const status = card.querySelector('[data-chat-file-status]');
+        const btn = card.querySelector('[data-chat-dl]');
+        return {
+          recId: card.getAttribute('data-chat-id'),
+          dlId: btn ? btn.getAttribute('data-chat-dl') : null,
+          status: status ? status.textContent || '' : '',
+          dlVisible: !!btn && !btn.classList.contains('hidden') && btn.getClientRects().length > 0,
+        };
+      }, name);
       if (!s || !s.status || s.dlVisible || /Done/i.test(s.status) || s.status.includes('完成')
         || s.status.includes('文件通道不可用') || s.status.includes('File channel unavailable')) return null;
-      const gate = await gateState(d.page, 'O4 D');
-      // O4's donor is fixed (D): its genuine hist:true meta for the exact
-      // target must have matched AND its transport reads actually parked.
-      if (!gate || !gate.metaMatched || !(gate.donorLabel || '').includes(room) || gate.delayed < 1) return null;
-      return { ...s, gate };
-    }, 'O4 replay placeholder pending while bytes gated', 20000);
-    log('O4-phaseA', `replay placeholder pending: ${JSON.stringify(pending)}`);
-    // Release the SAME held replay: the pending card must now complete with
-    // hash-equal bytes and stay a single card. (No second arm on the same
-    // donor document - the gate is single-generation.)
-    await releaseBlobGate(d.page, room);
+      return s;
+    }, 'O4 metadata-only placeholder pending while live meta is held', 20000);
+    log('O4-phaseA', `same-aid placeholder pending: ${JSON.stringify(pending)}`);
+
+    // Release D's ORIGINAL held live frame and resume D's clock.
+    const released = await d.page.evaluate(() => window.__ordLiveHold.release());
+    assert(released === true, 'O4 live file-meta release failed');
+    const sameFrame = await d.page.evaluate(() => window.__ordLiveHold.sentFrame === window.__ordLiveHold.held.data);
+    assert(sameFrame, 'O4 released frame differs from the held original');
+    await d.page.clock.resume();
+
+    // The SAME record/card is adopted by the live bytes: one card, one receive
+    // row, Done, hash-equal, and the original seq was accepted + acked.
     {
       const card = r.page.locator('#chatList .chat-msg').filter({ hasText: name }).first();
-      await card.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
+      await until(async () => {
+        const s = await cardState(r.page, name);
+        return s && s.dlVisible && (/Done/i.test(s.status) || s.status.includes('完成')) ? s : null;
+      }, 'O4 card adopted live bytes and reached Done', 40000);
+      const after = await r.page.evaluate((fname) => {
+        const card = Array.from(document.querySelectorAll('#chatList .chat-msg')).find((el) =>
+          Array.from(el.querySelectorAll('.chat-file-meta')).some((m) => (m.textContent || '').includes(fname)));
+        const btn = card && card.querySelector('[data-chat-dl]');
+        return { recId: card && card.getAttribute('data-chat-id'), dlId: btn ? btn.getAttribute('data-chat-dl') : null };
+      }, name);
+      assert(after.recId === pending.recId, `O4 record id changed (${pending.recId} -> ${after.recId}); placeholder was replaced instead of adopted`);
+      assert(after.dlId && after.dlId !== pending.dlId, 'O4 download binding was not repointed from the placeholder to the live transfer');
+      const rows = await r.page.evaluate((fname) => Array.from(document.querySelectorAll('#transferList .transfer-item'))
+        .filter((el) => (el.querySelector('.transfer-name')?.textContent || '').includes(fname)).length, name);
+      assert(rows === 1, `O4 left ${rows} receive rows, want exactly 1 (no orphan placeholder)`);
       const got = await downloadAndHash(r.page, card, name);
-      assert(got.length === size && sha256(got) === hash, 'O4 replayed bytes hash mismatch after held pending placeholder');
+      assert(got.length === size && sha256(got) === hash, 'O4 adopted bytes hash mismatch');
       const n = await r.page.locator('#chatList .chat-msg').filter({ hasText: name }).count();
-      assert(n === 1, `O4 replay produced ${n} cards, want 1`);
+      assert(n === 1, `O4 produced ${n} cards, want exactly 1`);
+      const traffic = await r.page.evaluate(() => ({
+        accepts: (window.__ordO4.out || []).filter((m) => m.type === 'file-accept').map((m) => m.seq),
+        acks: (window.__ordO4.out || []).filter((m) => m.type === 'file-done-ack').map((m) => m.seq),
+      }));
+      assert(traffic.accepts.includes(liveHeld.seq), `O4 original seq ${liveHeld.seq} was never accepted (accepts=${JSON.stringify(traffic.accepts)})`);
+      assert(traffic.acks.includes(liveHeld.seq), `O4 original seq ${liveHeld.seq} was never acked (acks=${JSON.stringify(traffic.acks)})`);
     }
-    // A separate normal live send under its OWN generated aid: exactly one
-    // card, hash-equal download (the ordinary live path, not an adoption).
-    await Promise.all([d.page, r.page].map((page) => waitNumber(page, '#fileChannelStatus', 4, 'O4 live send lanes ready')));
-    const liveName = `ord4-live-${TOK}.bin`;
-    await d.page.fill('#chatInput', `ord4 live ${TOK}`);
-    await d.page.setInputFiles('#chatFileInput', { name: liveName, mimeType: 'application/octet-stream', buffer: fixture });
-    {
-      const card = r.page.locator('#chatList .chat-msg').filter({ hasText: liveName }).first();
-      await card.waitFor({ state: 'visible', timeout: 40000 });
-      await card.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
-      const got = await downloadAndHash(r.page, card, liveName);
-      assert(got.length === size && sha256(got) === hash, 'O4 live send bytes hash mismatch');
-      const n = await r.page.locator('#chatList .chat-msg').filter({ hasText: liveName }).count();
-      assert(n === 1, `O4 live send produced ${n} cards, want 1`);
-    }
-    log('O4', 'PASS gated placeholder stayed pending, completed hash-equal; separate live send delivered one card');
+
+    await d.page.evaluate(() => window.__ordLiveHold && window.__ordLiveHold.restore());
+    log('O4', `PASS same-aid handoff: held seq ${liveHeld.seq} adopted, rid ${reqHeld.rid}, one card hash-equal`);
   }
 
   ok = true;
-  log('result', 'PASS ordering corner-case regressions (O1 card-before-bytes, O2 done-before-tail-chunk, O3 cross-room detach, O4 placeholder completion, O5 early ACK + next attachment)');
+  log('result', 'PASS ordering corner-case regressions (O1 card-before-bytes, O2 done-before-tail-chunk, O3 cross-room detach, O4 same-aid handoff, O5 early ACK + next attachment)');
 } catch (e) {
   console.error('FAIL', e && (e.stack || e.message || e));
   process.exitCode = 1;

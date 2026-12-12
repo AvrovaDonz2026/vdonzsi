@@ -116,7 +116,7 @@ function startStaticServer() {
         return res.end(targetHtml(TARGETS[url.pathname.slice(10)]));
       }
       const rel = url.pathname === '/' ? '/index.html' : url.pathname;
-      const allowed = rel === '/index.html' || rel === '/i18n.js' || rel === '/signaling.js' || rel === '/manual-code.js' || rel === '/app.js' || rel === '/styles.css' || rel.startsWith('/vendor/');
+      const allowed = rel === '/index.html' || rel === '/i18n.js' || rel === '/signaling.js' || rel === '/manual-code.js' || rel === '/file-transfer.js' || rel === '/app.js' || rel === '/styles.css' || rel.startsWith('/vendor/');
       if (!allowed) { res.writeHead(404); return res.end(); }
       const file = path.normalize(path.join(REPO_ROOT, rel));
       if (!file.startsWith(REPO_ROOT)) { res.writeHead(403); return res.end(); }
@@ -1962,11 +1962,15 @@ try {
   {
     const sender = parts[0];
     const receiver = parts[1];
-    const smallName = `vdsSmall-${TOK}.bin`;
+    // Paired harmless isolation marks (FSI PDI) around a Hebrew label: the
+    // receiver must display/download the same name with ONLY those marks
+    // stripped; every other Unicode char stays.
+    const rawSmallName = `vdsSmall-\u2068\u05E9\u05DC\u05D5\u05DD-${TOK}.bin`;
+    const smallName = `vdsSmall-\u05E9\u05DC\u05D5\u05DD-${TOK}.bin`;
     const smallBuf = Buffer.alloc(5 * 1024 + 17, 9);
     const rowsBefore = await receiver.page.locator('#transferList .transfer-item').count();
-    await sender.page.evaluate(({ smallName }) => {
-      const small = new File([new Uint8Array(5 * 1024 + 17).fill(9)], smallName, { type: 'application/octet-stream' });
+    await sender.page.evaluate(({ rawSmallName }) => {
+      const small = new File([new Uint8Array(5 * 1024 + 17).fill(9)], rawSmallName, { type: 'application/octet-stream' });
       const fake = new File([new Uint8Array(64)], 'vdsOversize.bin', { type: 'application/octet-stream' });
       Object.defineProperty(fake, 'size', { value: 512 * 1024 * 1024 + 1 });
       const dt = new DataTransfer();
@@ -1975,11 +1979,16 @@ try {
       const input = document.getElementById('fileInput');
       input.files = dt.files;
       input.dispatchEvent(new Event('change', { bubbles: true }));
-    }, { smallName });
+    }, { rawSmallName });
     await sender.page.locator('.toast').filter({ hasText: /File too large|文件过大/ })
       .waitFor({ state: 'visible', timeout: 10000 });
     const smallRow = receiver.page.locator('.transfer-item', { hasText: smallName }).first();
     await smallRow.locator('[data-dl]').waitFor({ state: 'attached', timeout: 30000 });
+    const rowNames = await receiver.page.evaluate(() => Array.from(document.querySelectorAll('#transferList .transfer-name')).map((el) => el.textContent || ''));
+    // The row text is "↓ Recv · <name>": assert the exact normalized suffix.
+    const bidiRow = rowNames.find((n) => n.endsWith(smallName));
+    if (!bidiRow) throw new Error('ordinary bidi name: expected stripped display name missing; rows=' + JSON.stringify(rowNames));
+    if (rowNames.some((n) => n.includes('\u2068') || n.includes('\u2069'))) throw new Error('ordinary bidi name: isolation marks were not stripped');
     const oversizeRows = await receiver.page.locator('#transferList .transfer-item', { hasText: 'vdsOversize.bin' }).count();
     if (oversizeRows !== 0) throw new Error(`ordinary oversize precheck leaked ${oversizeRows} transfer row(s)`);
     const pending = receiver.page.waitForEvent('download', { predicate: (dl) => dl.suggestedFilename() === smallName, timeout: 20000 });

@@ -97,6 +97,16 @@ const traces = (page) => page.evaluate(() =>
     remote: pc.__vdsTrace?.remoteUfragHash || null,
   })).filter((x) => x.file));
 
+async function downloadAndHashByName(page, card, name) {
+  const pending = page.waitForEvent('download', { predicate: (dl) => dl.suggestedFilename() === name, timeout: 20000 });
+  await card.locator('[data-chat-dl]').click();
+  const dl = await pending;
+  const stream = await dl.createReadStream();
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks);
+}
+
 async function waitRowReady(part, name) {
   await part.page.locator('.transfer-item', { hasText: name })
     .locator('[data-dl]').first()
@@ -277,11 +287,28 @@ export async function runFileFanout({ parts, baseUrl, relayUrl, scratchDir } = {
     pressure: { name: `vdsFan-press-${tok}.bin`, size: 768 * 1024 + 4567, seed: 53 },
     reject: { name: `vdsFan-rej-${tok}.bin`, size: 200 * 1024 + 777, seed: 67 },
     drop: { name: `vdsFan-drop-${tok}.bin`, size: 1536 * 1024 + 8901, seed: 79 },
+    partial: { name: `vdsFan-part-${tok}.bin`, size: 256 * 1024 + 321, seed: 97 },
   };
   for (const f of Object.values(fx)) { f.buf = makeBuf(f.size, f.seed); f.sha256 = sha256(f.buf); }
   const cases = {};
 
   for (const p of parts) await p.context.addInitScript(tagInit);
+  // P4 is modelled as an OLD non-chat client: its own outgoing `chat-*` ctrl
+  // frames (chat-hello, chat-sync-request/pull, ...) are suppressed from init
+  // before it joins, while ordinary file frames and peer-leave pass through.
+  // Nothing is synthesized - only this page's own sends are filtered.
+  await p4.context.addInitScript(() => {
+    const orig = RTCDataChannel.prototype.send;
+    RTCDataChannel.prototype.send = function (data) {
+      try {
+        if (this.label === 'ctrl' && typeof data === 'string') {
+          const m = JSON.parse(data);
+          if (m && String(m.type || '').startsWith('chat-')) return;
+        }
+      } catch {}
+      return orig.call(this, data);
+    };
+  });
   // tagInit must run on a fresh document: pages already sit in a room, and
   // the goto below only swaps the hash, which would leave lanes untagged.
   await Promise.all(parts.map((p) => p.page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 15000 })));
@@ -422,6 +449,72 @@ export async function runFileFanout({ parts, baseUrl, relayUrl, scratchDir } = {
       { timeout: 25000, interval: 500, label: 'sender failed after lane drop' });
     cases.drop.senderFailed = true;
     cases.drop.downloads = [await downloadOk(p2, f, 'P2', scratchDir), await downloadOk(p3, f, 'P3', scratchDir)];
+  }
+
+  // Mixed version + partial delivery: P4 (old non-chat) never gets this
+  // attachment; P3 rejects its real accept; P2 receives it exactly. P1's own
+  // result is failed/partial, but its locally persisted card still downloads
+  // the exact bytes - also after every replay donor left and P1 re-entered.
+  {
+    const f = fx.partial;
+    await ctrlSeam(p3.page, 'install');
+    try {
+      await ctrlSeam(p3.page, 'reject');
+      // Chat attachment: the ordinary #fileInput path is a different transfer
+      // (P4 is a real file peer there and MUST receive).
+      await p1.page.fill('#chatInput', `partial ${tok}`);
+      await p1.page.setInputFiles('#chatFileInput', { name: f.name, mimeType: 'application/octet-stream', buffer: f.buf });
+      await p3.page.waitForFunction(() => (window.__ffCtrl?.rejected || 0) >= 1, null, { polling: 200, timeout: 20000 });
+      // P2's real receive (chat card): hash-equal.
+      const p2Card = p2.page.locator('#chatList .chat-msg').filter({ hasText: f.name }).first();
+      await p2Card.waitFor({ state: 'visible', timeout: 40000 });
+      await p2Card.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
+      const p2Bytes = await downloadAndHashByName(p2.page, p2Card, f.name);
+      ok(p2Bytes.length === f.size && sha256(p2Bytes) === f.sha256, 'P2 chat receive bytes/hash mismatch');
+      // P1's result is failed/partial. At that terminal state dispatch is done:
+      // P4 (non-chat) has neither the transfer row nor a chat card, while its
+      // ctrl link and remaining file lanes are still genuinely there (so the
+      // absence is not a disconnected-peer false negative).
+      await waitFor(async () => { const r = await row(p1.page, f.name); return FAILED.test(r.speed) ? r : null; },
+        { timeout: 25000, interval: 500, label: 'sender partial/failed result' });
+      const p4State = await p4.page.evaluate(({ fname, pcIdx }) => {
+        // Same validated channel list for both probes (there is no
+        // __vdsCtrlChannels in this harness).
+        const channels = window.__vds?.dataChannels || [];
+        return {
+          rows: Array.from(document.querySelectorAll('#transferList .transfer-item'))
+            .filter((el) => (el.querySelector('.transfer-name')?.textContent || '').includes(fname)).length,
+          cards: Array.from(document.querySelectorAll('#chatList .chat-msg'))
+            .filter((el) => (el.textContent || '').includes(fname)).length,
+          ctrlOpen: channels.some((dc) => dc.label === 'ctrl' && dc.readyState === 'open'),
+          openLanes: channels.filter((dc) => dc.__ffPc === pcIdx && /^file-\d+$/.test(dc.label || '') && dc.readyState === 'open').length,
+        };
+      }, { fname: f.name, pcIdx: p1p4.p4 });
+      ok(p4State.rows === 0 && p4State.cards === 0, `mixed-version: non-chat P4 received the attachment (${JSON.stringify(p4State)})`);
+      ok(p4State.ctrlOpen && p4State.openLanes > 0, `mixed-version: P4 was disconnected, absence proves nothing (${JSON.stringify(p4State)})`);
+      // P1's own retained bytes: the card must be downloadable NOW.
+      const ownCard = p1.page.locator('#chatList .chat-msg').filter({ hasText: f.name }).first();
+      await ownCard.waitFor({ state: 'visible', timeout: 30000 });
+      await ownCard.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 30000 });
+      const ownBytes = await downloadAndHashByName(p1.page, ownCard, f.name);
+      ok(ownBytes.length === f.size && sha256(ownBytes) === f.sha256, 'sender own retained bytes mismatch before leaving');
+      cases.partial = { p2: { size: p2Bytes.length, hashMatch: true }, p4Received: false, p4State, senderFailed: true };
+      // Replay donors leave, then P1 refreshes/re-enters: its durable copy
+      // must still download the exact bytes with no donor available.
+      await Promise.all([p2, p3, p4].map((p) => p.page.locator('#leaveRoomBtn').click().catch(() => {})));
+      await waitFor(() => p1.page.locator('#peerCountLabel').textContent().then((t) => /(^|\D)0(\D|$)/.test(t) ? true : null).catch(() => null),
+        { timeout: 25000, interval: 500, label: 'all other peers left' });
+      await p1.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+      await p1.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+      const afterCard = p1.page.locator('#chatList .chat-msg').filter({ hasText: f.name }).first();
+      await afterCard.waitFor({ state: 'visible', timeout: 30000 });
+      await afterCard.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 30000 });
+      const gotAfter = await downloadAndHashByName(p1.page, afterCard, f.name);
+      ok(gotAfter.length === f.size && sha256(gotAfter) === f.sha256, 'sender persisted bytes mismatch after donors left');
+      cases.partial.afterReenter = { size: gotAfter.length, hashMatch: true };
+    } finally {
+      await ctrlSeam(p3.page, 'restore').catch(() => {});
+    }
   }
 
   return cases;

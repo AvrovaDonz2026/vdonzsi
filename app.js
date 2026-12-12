@@ -1,5 +1,13 @@
 // Manual-code codec (pure helpers: VD1 envelope, CRC32, base64, room fingerprint).
 import { encodeManualCode, decodeManualCode, roomFingerprint, normalizeRoomToken } from './manual-code.js';
+// FilePc wire framing, receive geometry, name/MIME sanitation and lane
+// backpressure (pure helpers; on-wire format unchanged).
+import {
+  FILE_CHUNK_SIZE, FILE_HIGH_WATERMARK, FILE_LOW_WATERMARK,
+  FILE_RECEIVE_MAX_SIZE, validFileGeometry, encodeFilePacket,
+  readFileFrameHeader, readFileFramePayload,
+  sanitizeIncomingFileName, sanitizeIncomingMime, waitForBufferDrain,
+} from './file-transfer.js';
 
     (() => {
       'use strict';
@@ -43,14 +51,10 @@ import { encodeManualCode, decodeManualCode, roomFingerprint, normalizeRoomToken
       const DISCOVERY_TIMEOUT_MS = 20000; // Room lookup notice, distinct from ICE watchdog
       const FILE_CHANNEL_COUNT = 4; // 4 parallel binary DataChannels on dedicated filePc
       const MAX_CONCURRENT_FILES = 2; // Up to 2 files transmitting simultaneously
-      const FILE_CHUNK_SIZE = 64 * 1024; // 64KB chunks
-      const FILE_HEADER_SIZE = 8; // 4B fileSeq + 4B chunkIdx
-      const FILE_HIGH_WATERMARK = 1024 * 1024; // 1MB backpressure pause per lane
-      const FILE_LOW_WATERMARK = 256 * 1024; // 256KB resume threshold per lane
-      const FILE_RECEIVE_MAX_SIZE = 512 * 1024 * 1024; // Per-file receive cap: reject larger incoming files before allocating chunk storage.
+      // FilePc wire framing, receive geometry and per-file limits live in
+      // ./file-transfer.js (same 8-byte header, 64 KiB chunks).
       const FILE_RECEIVE_MAX_COUNT = 64; // Max simultaneous/retained incoming receive records per room.
       const FILE_RECEIVE_MAX_TOTAL = 512 * 1024 * 1024; // Aggregate per-room ceiling across all retained receive records (sum of item.size); metadata that would exceed it is rejected before allocation.
-      const FILE_NAME_MAX_CODEPOINTS = 255; // Basename cap for incoming file names.
       const FILE_ACCEPT_SUP = 'fa1'; // filePc negotiation bit: this build can file-accept/-reject/-done-ack on ctrl.
       const FILE_ACCEPT_TIMEOUT_MS = 5000; // Bounded wait for a capable receiver to accept file-meta before any binary is sent.
       const FILE_DONE_TIMEOUT_MS = 30000; // Bounded wait, from file-done dispatch, for a capable receiver to confirm assembly. Early acks are captured, so fast receivers never wait on slower workers.
@@ -1935,10 +1939,7 @@ import { encodeManualCode, decodeManualCode, roomFingerprint, normalizeRoomToken
               && (activeReceives.has(item) || (item.done && item.blobUrl)));
             const recvCount = recvItems.length;
             const recvTotalBytes = recvItems.reduce((sum, item) => sum + (Number.isSafeInteger(item.size) ? item.size : 0), 0);
-            if (!Number.isInteger(seq) || seq < 1 || seq > 0xffffffff ||
-              !Number.isSafeInteger(size) || size < 0 || size > FILE_RECEIVE_MAX_SIZE ||
-              !Number.isSafeInteger(totalChunks) || totalChunks < 0 ||
-              totalChunks !== Math.ceil(size / FILE_CHUNK_SIZE) ||
+            if (!validFileGeometry(seq, size, totalChunks) ||
               !name || session.incomingFiles.has(seq) || recvCount >= FILE_RECEIVE_MAX_COUNT ||
               recvTotalBytes + size > FILE_RECEIVE_MAX_TOTAL) {
               // A capable sender is waiting on this seq: say no explicitly
@@ -2246,29 +2247,6 @@ import { encodeManualCode, decodeManualCode, roomFingerprint, normalizeRoomToken
         if (!text) return '';
         const chars = Array.from(text);
         return chars.length <= max ? text : chars.slice(0, max).join('') + '…';
-      }
-      function sanitizeIncomingFileName(raw) {
-        if (typeof raw !== 'string') return '';
-        const base = raw.split(/[\\/]/).pop() || '';
-        // Strip control chars AND bidi overrides/isolates: a spoofed
-        // RTL-override name renders misleadingly in the file list.
-        // eslint-disable-next-line no-misleading-character-class
-        let cleaned = base.replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim();
-        // A name made only of dots hides its extension; collapse runs.
-        cleaned = cleaned.replace(/^\.+/, '').replace(/\.{2,}/g, '.').trim();
-        const capped = Array.from(cleaned).slice(0, FILE_NAME_MAX_CODEPOINTS).join('').trim();
-        // Re-check after capping: trailing dots from truncation go too.
-        return capped.replace(/\.+$/, '').trim();
-      }
-      function sanitizeIncomingMime(raw) {
-        if (typeof raw !== 'string') return 'application/octet-stream';
-        const mime = raw.trim().toLowerCase().slice(0, 128);
-        return /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/.test(mime) ? mime : 'application/octet-stream';
-      }
-      function expectedChunkLength(tObj, chunkIdx) {
-        if (tObj.size === 0) return 0;
-        const start = chunkIdx * FILE_CHUNK_SIZE;
-        return Math.min(FILE_CHUNK_SIZE, tObj.size - start);
       }
       function formatCandidateAddress(candidate) {
         if (!candidate || typeof candidate.address !== 'string') return null;
@@ -2652,28 +2630,22 @@ import { encodeManualCode, decodeManualCode, roomFingerprint, normalizeRoomToken
             }
             session = live;
           }
-          if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength < FILE_HEADER_SIZE) return;
-          const dv = new DataView(ev.data);
-          const seq = dv.getUint32(0, true);
-          const chunkIdx = dv.getUint32(4, true);
-          const rawPayloadLength = ev.data.byteLength - FILE_HEADER_SIZE;
-
-          const tObj = session.incomingFiles.get(seq);
+          const header = readFileFrameHeader(ev.data);
+          if (!header) return;
+          const tObj = session.incomingFiles.get(header.seq);
           if (!tObj || tObj.done || tObj.failed) return;
-          // Bound-check BEFORE slicing/copying: index in range, raw payload
+          // Bound-check BEFORE any payload work: index in range, raw payload
           // not over one chunk, and exact length for this chunk (the final
           // chunk is short unless size is an exact multiple). Only then is
-          // the payload slice created.
-          if (!Number.isSafeInteger(chunkIdx) || chunkIdx < 0 || chunkIdx >= tObj.totalChunks ||
-            rawPayloadLength > FILE_CHUNK_SIZE ||
-            rawPayloadLength !== expectedChunkLength(tObj, chunkIdx)) return;
-          const payload = ev.data.slice(FILE_HEADER_SIZE);
+          // the payload view created.
+          const payload = readFileFramePayload(ev.data, header, tObj.size, tObj.totalChunks);
+          if (!payload) return;
 
-          if (!tObj.chunks[chunkIdx]) {
-            tObj.chunks[chunkIdx] = payload;
+          if (!tObj.chunks[header.chunkIdx]) {
+            tObj.chunks[header.chunkIdx] = payload;
             tObj.receivedChunks++;
             tObj.received += payload.byteLength;
-            renderTransferProgress(tObj);
+            scheduleTransferProgress(tObj);
             // Any replay bytes are donor liveness: restart the replay's
             // silence watchdog so a slow-but-streaming donor keeps its
             // bounded window.
@@ -2693,9 +2665,7 @@ import { encodeManualCode, decodeManualCode, roomFingerprint, normalizeRoomToken
       function tObjForChatFile(session, msg, seq, size, totalChunks, name, mime, caption) {
         try {
           if (!session || !msg || !session.incomingFiles || !state.transfers) return false;
-          if (!Number.isInteger(seq) || seq < 1 || seq > 0xffffffff) return false;
-          if (!Number.isSafeInteger(size) || size < 0 || size > FILE_RECEIVE_MAX_SIZE) return false;
-          if (!Number.isSafeInteger(totalChunks) || totalChunks < 0 || totalChunks !== Math.ceil(size / FILE_CHUNK_SIZE)) return false;
+          if (!validFileGeometry(seq, size, totalChunks)) return false;
           if (!name || session.incomingFiles.has(seq)) return false;
           const senderName = sanitizeChatName(msg.senderName);
           const ts = Number.isSafeInteger(msg.ts) && msg.ts > 0 ? msg.ts : Date.now();
@@ -2887,6 +2857,24 @@ import { encodeManualCode, decodeManualCode, roomFingerprint, normalizeRoomToken
         return ready;
       }
 
+      // One capability predicate for the chat-file path, shared by the
+      // prechecks, the enqueue gate and the dispatch snapshot. A peer that
+      // never announced chat support must not be a target for a chat
+      // attachment: its receiver would explicitly reject the chat meta and
+      // an otherwise healthy send would then be reported as a failure.
+      function isChatFileTarget(session) {
+        return !!session && session.chatCapable === true;
+      }
+
+      function getFileSendTargets(chatOnly) {
+        const ready = getReadyFileSessions();
+        return chatOnly ? ready.filter((r) => isChatFileTarget(r.session)) : ready;
+      }
+
+      function fileSendTargets(tObj) {
+        return getFileSendTargets(!!(tObj && tObj.chat));
+      }
+
       function enqueueFilesForSend(fileList, opts) {
         if (!opts?.chat) {
           const valid = Array.from(fileList).filter((file) => file.size <= FILE_RECEIVE_MAX_SIZE);
@@ -2894,7 +2882,7 @@ import { encodeManualCode, decodeManualCode, roomFingerprint, normalizeRoomToken
           if (!valid.length) return [];
           fileList = valid;
         }
-        const ready = getReadyFileSessions();
+        const ready = getFileSendTargets(opts?.chat === true);
         if (!ready.length) {
           showToast(t('file.not.ready'), 'err');
           return [];
@@ -2929,24 +2917,6 @@ import { encodeManualCode, decodeManualCode, roomFingerprint, normalizeRoomToken
         return created;
       }
 
-      function waitForBufferDrain(dc, deadline, canceled) {
-        if (dc.bufferedAmount <= FILE_HIGH_WATERMARK) return Promise.resolve(true);
-        return new Promise((resolve) => {
-          const finish = (ok) => {
-            clearInterval(poll);
-            dc.removeEventListener('bufferedamountlow', onLow);
-            resolve(ok);
-          };
-          const onLow = () => finish(true);
-          dc.addEventListener('bufferedamountlow', onLow);
-          const poll = setInterval(() => {
-            if (dc.readyState !== 'open' || canceled?.()) finish(false);
-            else if (dc.bufferedAmount <= FILE_LOW_WATERMARK) finish(true);
-            else if (Date.now() >= deadline) finish(false);
-          }, 40);
-        });
-      }
-
       // Room-scoped send lifecycle: every queued/active send is tagged with
       // the run that enqueued it. leaveCurrentRoom bumps runId and clears
       // the queue, so old-room work must never be picked up or continued in
@@ -2963,9 +2933,28 @@ import { encodeManualCode, decodeManualCode, roomFingerprint, normalizeRoomToken
         }
       }
 
+      // Sender-side durable copy of one chat attachment, persisted exactly
+      // once after delivery settles, under THIS room's identity (the write
+      // commits this room's snapshot even if the user already left — same
+      // rule as every other durable write). The card probe is cleared so the
+      // freshly stored bytes upgrade the card without waiting for a reload.
+      function persistOwnChatFile(tObj, blob) {
+        if (!tObj || !tObj.chatAid || !tObj.chatCtx || !blob) return;
+        persistChatAttachmentBytes(tObj.chatCtx, tObj.chatAid, blob, true).then((ok) => {
+          if (state.transfers.get(tObj.id) !== tObj) return;
+          // A failed on-demand read taken while this write was in flight
+          // must not keep the card unavailable now that the bytes are
+          // durable.
+          if (ok) state.chatRestoreFailed.delete(tObj.id);
+          const el = els.chatList.querySelector(`[data-chat-file-status="${CSS.escape(tObj.id)}"]`);
+          if (el) delete el.dataset.probed;
+          refreshChatFileCards();
+        });
+      }
+
       async function sendSingleFileParallel(tObj) {
         if (tObj.runId !== state.runId) { tObj.file = null; return; }
-        const ready = getReadyFileSessions();
+        const ready = fileSendTargets(tObj);
         if (!ready.length) {
           tObj.failed = true;
           tObj.file = null;
@@ -3075,11 +3064,7 @@ import { encodeManualCode, decodeManualCode, roomFingerprint, normalizeRoomToken
             }
             if (activeRecipients === 0) break;
 
-            const packet = new Uint8Array(FILE_HEADER_SIZE + buf.byteLength);
-            const dv = new DataView(packet.buffer);
-            dv.setUint32(0, tObj.seq, true);
-            dv.setUint32(4, idx, true);
-            packet.set(new Uint8Array(buf), FILE_HEADER_SIZE);
+            const packet = encodeFilePacket(tObj.seq, idx, buf);
 
             let delivered = false;
             for (const r of ready) {
@@ -3095,7 +3080,7 @@ import { encodeManualCode, decodeManualCode, roomFingerprint, normalizeRoomToken
               if (r.failed) continue;
               if (!dc || dc.readyState !== 'open') { failRecipient(r); continue; }
               try {
-                dc.send(packet.buffer);
+                dc.send(packet);
                 delivered = true;
               } catch (_) {
                 failRecipient(r);
@@ -3104,7 +3089,7 @@ import { encodeManualCode, decodeManualCode, roomFingerprint, normalizeRoomToken
 
             if (delivered) {
               tObj.sent += buf.byteLength;
-              renderTransferProgress(tObj);
+              scheduleTransferProgress(tObj);
             }
           }
         };
@@ -3155,21 +3140,32 @@ import { encodeManualCode, decodeManualCode, roomFingerprint, normalizeRoomToken
         }
 
         if (tObj.failed || sendRunId !== state.runId) return;
+        // This browser keeps its own selected bytes for a chat attachment
+        // once at least one eligible recipient confirmed the whole file. A
+        // partial delivery still reports that recipient's failure on the
+        // transfer row and toast, but the sender's copy is not thrown away
+        // because another peer dropped: every chat card stays downloadable
+        // from the durable room store. When NO recipient received anything,
+        // no copy is retained — the explicit abort is the whole outcome and
+        // there is no delivered artifact to reopen.
         const chatBlob = tObj.chat && tObj.chatAid && tObj.chatCtx ? tObj.file : null;
+        const deliveredToAny = ready.some((r) => !r.failed);
         tObj.file = null;
-        if (ready.some((r) => r.failed)) {
+        if (!deliveredToAny) {
           tObj.failed = true;
           renderTransfers();
           showToast(t('file.send.aborted', { name: tObj.name }), 'err');
           return;
         }
+        if (ready.some((r) => r.failed)) {
+          tObj.failed = true;
+          if (chatBlob) persistOwnChatFile(tObj, chatBlob);
+          renderTransfers();
+          showToast(t('file.send.aborted', { name: tObj.name }), 'err');
+          return;
+        }
         tObj.done = true;
-        if (chatBlob) persistChatAttachmentBytes(tObj.chatCtx, tObj.chatAid, chatBlob, true).then(() => {
-          if (state.transfers.get(tObj.id) !== tObj) return;
-          const el = els.chatList.querySelector(`[data-chat-file-status="${CSS.escape(tObj.id)}"]`);
-          if (el) delete el.dataset.probed;
-          refreshChatFileCards();
-        });
+        if (chatBlob) persistOwnChatFile(tObj, chatBlob);
         renderTransfers();
         showToast(t('file.send.done', { n: laneCount, name: tObj.name }), 'ok');
       }
@@ -3320,48 +3316,57 @@ import { encodeManualCode, decodeManualCode, roomFingerprint, normalizeRoomToken
         }
         return wrap;
       }
+      // Chat-file card state. Two independent truths:
+      //  - a live in-page transfer renders its own progress while bytes are
+      //    still moving, and Done with its current Blob URL once assembled;
+      //  - every settled / failed / absent row asks the durable store whether
+      //    THIS room's encrypted bytes exist. A failed or partial DELIVERY
+      //    never fabricates "unavailable" while the local copy is still
+      //    there, and a successful row never advertises evicted bytes.
+      // Probes are memoized per card so repeated transfer renders do not
+      // re-open IndexedDB; the async result re-checks identity so a record
+      // deleted/cleared (or a room switch) during the read is never revived.
       function refreshChatFileCards() {
         if (!els.chatList) return;
         document.querySelectorAll('[data-chat-file-status]').forEach((el) => {
           const tid = el.getAttribute('data-chat-file-status');
           const item = tid ? state.transfers.get(tid) : null;
           const btn = el.parentElement ? el.parentElement.querySelector('[data-chat-dl]') : null;
-          if (!item || (item.done && item.chat && !item.blobUrl)) {
-            const rec = tid && state.chatRecords.find((record) => record.file?.transferId === tid);
-            const ctx = state.chatRoomCtx;
-            if (!ctx || !rec?.file.aid || state.chatRestoreFailed.has(tid)) {
-              el.textContent = t('chat.file.unavailable');
-              btn?.classList.add('hidden');
-              return;
-            }
-            if (el.dataset.probed === tid) return;
-            el.dataset.probed = tid;
-            el.textContent = t('chat.history.loading');
-            btn?.classList.add('hidden');
-            hasChatAttachmentBytes(ctx, rec.file.aid).then((exists) => {
-              if (!el.isConnected || state.chatRoomCtx !== ctx || el.dataset.chatFileStatus !== tid ||
-                  (state.transfers.get(tid) || null) !== (item || null) || rec.file.transferId !== tid) return;
-              el.textContent = t(exists ? 'file.tx.done' : 'chat.file.unavailable');
-              btn?.classList.toggle('hidden', !exists);
-            });
+          if (item && item.blobUrl) {
+            el.textContent = t('file.tx.done');
+            btn?.classList.remove('hidden');
             return;
           }
-          if (item.failed) {
-            // Retained bytes missing (pruned/evicted) or restore failed: show
-            // the chat-specific unavailable wording, never a download button.
-            el.textContent = t('chat.file.unavailable');
+          if (item && !item.done && !item.failed) {
+            // Bytes are still arriving (live send/receive or a replay
+            // placeholder): show that transfer's progress, not storage state.
+            const done = item.dir === 'send' ? item.sent : item.received;
+            const pct = item.size > 0 ? Math.min(100, Math.round((done / item.size) * 100)) : 100;
+            el.textContent = pct + '%';
             if (btn) btn.classList.add('hidden');
             return;
           }
-          if (item.done) {
-            el.textContent = t('file.tx.done');
-            if (btn) btn.classList.toggle('hidden', !item.blobUrl && !(item.chat && item.chatAid && state.chatRoomCtx));
+          const rec = tid && state.chatRecords.find((record) => record.file?.transferId === tid);
+          const ctx = state.chatRoomCtx;
+          if (!ctx || !rec?.file.aid || state.chatRestoreFailed.has(tid)) {
+            el.textContent = t('chat.file.unavailable');
+            btn?.classList.add('hidden');
             return;
           }
-          const done = item.dir === 'send' ? item.sent : item.received;
-          const pct = item.size > 0 ? Math.min(100, Math.round((done / item.size) * 100)) : 100;
-          el.textContent = pct + '%';
-          if (btn) btn.classList.add('hidden');
+          if (el.dataset.probed === tid) return;
+          el.dataset.probed = tid;
+          el.textContent = t('chat.history.loading');
+          btn?.classList.add('hidden');
+          hasChatAttachmentBytes(ctx, rec.file.aid).then((exists) => {
+            if (!el.isConnected || state.chatRoomCtx !== ctx || el.dataset.chatFileStatus !== tid ||
+                (state.transfers.get(tid) || null) !== (item || null) || rec.file.transferId !== tid) return;
+            // The card/record may have been deleted or cleared while the
+            // durable probe was pending: never resurrect it.
+            if (state.chatRecords.find((record) => record.file?.transferId === tid) !== rec) return;
+            if (state.chatRestoreFailed.has(tid)) return;
+            el.textContent = t(exists ? 'file.tx.done' : 'chat.file.unavailable');
+            btn?.classList.toggle('hidden', !exists);
+          });
         });
       }
       // Retained chat attachments are read on demand: the download click
@@ -4358,18 +4363,14 @@ import { encodeManualCode, decodeManualCode, roomFingerprint, normalizeRoomToken
             let buf;
             try { buf = await blob.slice(start, end).arrayBuffer(); } catch (_) { interrupted = true; break; }
             if (buf.byteLength !== end - start) { interrupted = true; break; }
-            const packet = new Uint8Array(FILE_HEADER_SIZE + buf.byteLength);
-            const dv = new DataView(packet.buffer);
-            dv.setUint32(0, tObj.seq, true);
-            dv.setUint32(4, idx, true);
-            packet.set(new Uint8Array(buf), FILE_HEADER_SIZE);
+            const packet = encodeFilePacket(tObj.seq, idx, buf);
             const dc = lanes[laneIdx];
             if (!dc || dc.readyState !== 'open') { interrupted = true; break; }
             if (dc.bufferedAmount > FILE_HIGH_WATERMARK && !await waitForBufferDrain(dc, deadline, () => interrupted || tObj.failed || !isCurrentPeerSession(session))) { interrupted = true; break; }
             if (Date.now() >= deadline || myRun !== state.runId || !isCurrentPeerSession(session) || dc.readyState !== 'open') { interrupted = true; break; }
-            try { dc.send(packet.buffer); } catch (_) { interrupted = true; break; }
+            try { dc.send(packet); } catch (_) { interrupted = true; break; }
             tObj.sent += buf.byteLength;
-            renderTransferProgress(tObj);
+            scheduleTransferProgress(tObj);
             await new Promise((r) => setTimeout(r, 15));
           }
         };
@@ -4446,7 +4447,7 @@ import { encodeManualCode, decodeManualCode, roomFingerprint, normalizeRoomToken
         });
         if (oversize) showToast(t('file.too.large'), 'err');
         if (!sendable.length) return;
-        const ready = getReadyFileSessions().filter((r) => r.session.chatCapable === true);
+        const ready = getFileSendTargets(true);
         if (!ready.length) { setChatStatus('chat.file.unavailable'); showToast(t('file.not.ready'), 'err'); return; }
         const caption = sanitizeChatText(els.chatInput ? els.chatInput.value : '');
         if (els.chatInput) els.chatInput.value = '';
@@ -5631,6 +5632,22 @@ import { encodeManualCode, decodeManualCode, roomFingerprint, normalizeRoomToken
           els.transferList.appendChild(div);
         });
         refreshChatFileCards();
+      }
+
+      // Chunk loops touch progress many times per file; coalesce DOM writes
+      // to at most one paint per animation frame. The frame callback re-checks
+      // liveness, so a queued paint can never touch a finalized/failed row or
+      // draw across a room change (leave clears state.transfers).
+      const transferProgressQueued = new WeakSet();
+      function scheduleTransferProgress(tObj) {
+        if (!tObj || transferProgressQueued.has(tObj)) return;
+        transferProgressQueued.add(tObj);
+        requestAnimationFrame(() => {
+          transferProgressQueued.delete(tObj);
+          if (tObj.done || tObj.failed) return;
+          if (state.transfers.get(tObj.id) !== tObj) return;
+          renderTransferProgress(tObj);
+        });
       }
 
       function renderTransferProgress(tObj) {

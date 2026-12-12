@@ -71,7 +71,7 @@ function startStaticServer() {
       const url = new URL(req.url, 'http://127.0.0.1');
       const rel = url.pathname === '/' ? '/index.html' : url.pathname;
       const allowed = rel === '/index.html' || rel === '/app.js' || rel === '/styles.css' ||
-        rel === '/i18n.js' || rel === '/signaling.js' || rel === '/manual-code.js' || rel.startsWith('/vendor/');
+        rel === '/i18n.js' || rel === '/signaling.js' || rel === '/manual-code.js' || rel === '/file-transfer.js' || rel.startsWith('/vendor/');
       if (!allowed) { res.writeHead(404); return res.end(); }
       const file = path.normalize(path.join(REPO_ROOT, rel));
       if (!file.startsWith(REPO_ROOT)) { res.writeHead(403); return res.end(); }
@@ -387,6 +387,23 @@ async function main() {
       await waitFor(() => peerCount(b.page).then((n) => n >= 1), { label: 'B sees A', timeout: 30000 });
       const countPcs = (page) => page.evaluate(() => (window.__vds?.pcs || []).filter((x) => x && x.pc).length);
       const mediaPcsBefore = await countPcs(a.page);
+      // A starts its camera (meeting media, which includes a mic track) BEFORE
+      // joining voice, so the two audio senders are genuinely separate tracks
+      // on separate PCs.
+      await a.page.click('#btnStartCam');
+      await waitFor(() => a.page.locator('#tile_local video').evaluate((v) => v.readyState >= 2 && v.videoWidth > 0), { label: 'A camera preview live' });
+      const mainAudioState = () => a.page.evaluate(() => {
+        const out = [];
+        for (const x of (window.__vds?.pcs || [])) {
+          const pc = x && x.pc;
+          if (!pc || pc.signalingState === 'closed') continue;
+          const hasVideo = pc.getTransceivers().some((tr) => ((tr.receiver && tr.receiver.track) || (tr.sender && tr.sender.track) || {}).kind === 'video');
+          if (!hasVideo) continue; // meeting/media PC only
+          for (const s of pc.getSenders()) if (s.track && s.track.kind === 'audio' && s.track.readyState === 'live') out.push(s.track.enabled);
+        }
+        return out;
+      });
+      await waitFor(() => mainAudioState().then((l) => l.length >= 1), { label: 'meeting mic sender live on A', timeout: 20000 });
       await waitFor(() => a.page.locator('#btnVoiceJoin').isVisible(), { label: 'voice join visible on A' });
       await a.page.click('#btnVoiceJoin');
       await waitFor(() => a.page.locator('#btnVoiceMute').isVisible(), { label: 'voice mute visible (joined)', timeout: 20000 });
@@ -416,10 +433,20 @@ async function main() {
       // Remote audio element appears once the voice track arrives.
       await waitFor(() => b.page.locator('#voiceAudioWrap audio').count().then((n) => n >= 1), { label: 'B receives A voice audio', timeout: 30000 });
       await waitFor(() => micEnabled().then((list) => list.length >= 1), { label: 'voice mic sender bound on A', timeout: 20000 });
+      // Voice mute (#btnVoiceMute) affects ONLY the voice track; the meeting
+      // mic (#btnToggleMute) affects only the meeting track. No mutual
+      // exclusion is imposed: both can be live at once.
       await a.page.click('#btnVoiceMute');
-      await waitFor(() => micEnabled().then((list) => list.length >= 1 && list.every((e) => e === false)), { label: 'mute disables mic track' });
+      await waitFor(() => micEnabled().then((list) => list.length >= 1 && list.every((e) => e === false)), { label: 'voice mute disables only the voice mic track' });
+      await waitFor(() => mainAudioState().then((list) => list.length >= 1 && list.every((e) => e === true)), { label: 'meeting mic stays enabled after voice mute' });
       await a.page.click('#btnVoiceMute');
-      await waitFor(() => micEnabled().then((list) => list.length >= 1 && list.every((e) => e === true)), { label: 'unmute re-enables mic track' });
+      await waitFor(() => micEnabled().then((list) => list.length >= 1 && list.every((e) => e === true)), { label: 'voice unmute re-enables the voice track' });
+      // Meeting mute then leaves voice untouched.
+      await a.page.click('#btnToggleMute');
+      await waitFor(() => mainAudioState().then((list) => list.length >= 1 && list.every((e) => e === false)), { label: 'meeting mute disables only the meeting mic track' });
+      await waitFor(() => micEnabled().then((list) => list.length >= 1 && list.every((e) => e === true)), { label: 'voice mic stays enabled after meeting mute' });
+      await a.page.click('#btnToggleMute');
+      await waitFor(() => mainAudioState().then((list) => list.length >= 1 && list.every((e) => e === true)), { label: 'meeting unmute re-enables the meeting track' });
       // Leave voice: the audio-only voice PC goes, the media peer stays, chat works.
       const audioOnlyWhileJoined = await countAudioOnlyPcs();
       await a.page.click('#btnVoiceLeave');
@@ -429,11 +456,23 @@ async function main() {
       // audio element and stream on voice-stop/teardown). B had A's audio.
       await waitFor(() => b.page.locator('#voiceAudioWrap audio').count().then((n) => n === 0), { label: 'B remote voice element removed after A leaves', timeout: 15000 });
       ok(await peerCount(a.page) >= 1, 'peer connection died with voice leave');
+      // Same media PC, video still live after voice leave.
+      const mediaAfter = await a.page.evaluate(() => {
+        const out = [];
+        for (const x of (window.__vds?.pcs || [])) {
+          const pc = x && x.pc;
+          if (!pc || pc.signalingState === 'closed') continue;
+          const hasVideo = pc.getTransceivers().some((tr) => ((tr.receiver && tr.receiver.track) || (tr.sender && tr.sender.track) || {}).kind === 'video');
+          if (hasVideo) { const v = pc.getSenders().find((s) => s.track && s.track.kind === 'video'); out.push({ state: pc.connectionState, videoLive: !!(v && v.track.readyState === 'live') }); }
+        }
+        return out;
+      });
+      ok(mediaAfter.length === 1 && mediaAfter[0].videoLive, 'meeting media PC/video did not survive voice leave: ' + JSON.stringify(mediaAfter));
       const text = `voice-independent-${TOK}`;
       await sendChat(a.page, text);
       await waitFor(() => chatTexts(b.page).then((list) => list.includes(text)), { label: 'chat still delivered after voice leave', timeout: 20000 });
-      results.voice = { mediaPcsBefore, audioOnlyWhileJoined, audioOnlyAfterLeave: 0, chatAfterLeave: true };
-      log('voice', `PASS voice independent of media (audio-only PCs ${audioOnlyWhileJoined} -> 0, media peer kept)`);
+      results.voice = { mediaPcsBefore, audioOnlyWhileJoined, audioOnlyAfterLeave: 0, chatAfterLeave: true, separateMicTracks: true, mediaSurvived: mediaAfter[0] };
+      log('voice', `PASS voice independent of media (audio-only PCs ${audioOnlyWhileJoined} -> 0, media peer kept; separate mic tracks)`);
       await a.browser.close();
       await b.browser.close();
     }

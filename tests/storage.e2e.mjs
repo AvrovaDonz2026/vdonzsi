@@ -48,7 +48,7 @@ function startStaticServer() {
         return res.end('<!DOCTYPE html><title>seed</title>');
       }
       const allowed = rel === '/index.html' || rel === '/i18n.js' || rel === '/signaling.js'
-        || rel === '/manual-code.js' || rel === '/app.js' || rel === '/styles.css' || rel.startsWith('/vendor/');
+        || rel === '/manual-code.js' || rel === '/file-transfer.js' || rel === '/app.js' || rel === '/styles.css' || rel.startsWith('/vendor/');
       if (!allowed) { res.writeHead(404); return res.end(); }
       const file = path.normalize(path.join(REPO_ROOT, rel));
       if (!file.startsWith(REPO_ROOT)) { res.writeHead(403); return res.end(); }
