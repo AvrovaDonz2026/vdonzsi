@@ -1934,8 +1934,13 @@ import {
             const mime = sanitizeIncomingMime(msg.mime);
             const activeReceives = new Set();
             state.peers.forEach((peer) => peer.incomingFiles.forEach((item) => activeReceives.add(item)));
+            // bytesPersisted alone does not prove the history card linked:
+            // linkHistoryBytesToRecord can exhaust its retries and leave a
+            // Blob-backed row. Linked rows are synchronously deleted by
+            // releaseHistoricalTransferIfLinked before their ACK, so only
+            // genuinely unlinked rows remain here and must stay counted.
             const recvItems = Array.from(state.transfers.values()).filter((item) => item.dir === 'recv'
-              && !item.failed && !item.histAwait && !item.bytesPersisted
+              && !item.failed && !item.histAwait
               && (activeReceives.has(item) || (item.done && item.blobUrl)));
             const recvCount = recvItems.length;
             const recvTotalBytes = recvItems.reduce((sum, item) => sum + (Number.isSafeInteger(item.size) ? item.size : 0), 0);
