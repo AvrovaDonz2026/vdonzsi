@@ -56,7 +56,9 @@ import {
       const FILE_RECEIVE_MAX_COUNT = 64; // Max simultaneous/retained incoming receive records per room.
       const FILE_RECEIVE_MAX_TOTAL = 512 * 1024 * 1024; // Aggregate per-room ceiling across all retained receive records (sum of item.size); metadata that would exceed it is rejected before allocation.
       const FILE_ACCEPT_SUP = 'fa1'; // filePc negotiation bit: this build can file-accept/-reject/-done-ack on ctrl.
+      const FILE_PC_REINIT_GRACE_MS = 800; // peer says its lanes are gone: let local close events propagate before one replacement offer.
       const FILE_ACCEPT_TIMEOUT_MS = 5000; // Bounded wait for a capable receiver to accept file-meta before any binary is sent.
+      const FILE_RECV_INACTIVITY_MS = 30000; // Bounded silence for an incomplete receive; refreshed only by a newly stored valid chunk.
       const FILE_DONE_TIMEOUT_MS = 30000; // Bounded wait, from file-done dispatch, for a capable receiver to confirm assembly. Early acks are captured, so fast receivers never wait on slower workers.
       const STORAGE_KEY_TRACKERS = 'v_donz_si_trackers_v2';
       const STORAGE_KEY_MQTT = 'v_donz_si_mqtt_v1';
@@ -88,6 +90,7 @@ import {
       const CHAT_SYNC_ATTACHMENT_MAX = 512 * 1024 * 1024; // Per-attachment replay cap (mirrors FILE_RECEIVE_MAX_SIZE).
       const CHAT_SYNC_EXPIRY_MS = 60000; // Per-donor bounded replay window (set when the pull goes out).
       const CHAT_SYNC_RETRY_DELAY_MS = 800; // Backoff before the next replay attempt after a donor window expires.
+      const CHAT_SYNC_CANCEL_ACK_MS = 1200; // Explicit user clear waits briefly for donor replay cancellation ACK.
       const CHAT_BYTES_WAIT_MS = 20000; // Donor-side cap for waiting on bytes of an in-flight live send before skipping.
       const CHAT_BYTES_POLL_MS = 300; // Donor-side poll interval while bytes are still pending.
       const DISPLAY_NAME_MAX_LENGTH = 24;
@@ -188,6 +191,7 @@ import {
         chatRoomCtx: null, // { fp, key, loadGen } for the active room's durable store; identity-guarded against room switches.
         chatSyncIn: null, // Incoming replay session: { donorPeerId, expiresAt, seen:Set(rid) }
         chatSyncOut: new Map(), // remotePeerId -> { session }
+        chatSyncCancelAcks: new Map(), // rid -> { peerId, timer, resolve } for explicit-clear cancels
         chatExclusions: null, // Local deletion tombstones for the active room: Map(rid -> { ts, aid? }); rid + durable-aid identity, survives "clear".
         chatRestorePending: new Set(), // transferIds with an in-flight durable-bytes restore (dedupes concurrent card refreshes)
         chatRestoreFailed: new Set(), // transferIds whose durable bytes could not be restored; card shows unavailable, no fake transfer row
@@ -1220,6 +1224,7 @@ import {
           offerId: null, // exchange id; trickle routing key (set by accept/apply paths)
           trickle: false, // negotiated early-SDP pair (this exchange only)
           filePc: null,
+          filePcRecovery: null, // one-shot transport recovery { attempted, requested, timer }
           fileIceQueue: null, // lazy: early file-pc-ice candidates awaiting a remote description on filePc
           voicePc: null,
           voiceAttemptId: null,
@@ -1506,6 +1511,10 @@ import {
         session.fileChannels.forEach((dc) => { try { dc.close(); } catch (_) {} });
         session.fileChannels.clear();
         try { session.filePc && session.filePc.close(); } catch (_) {}
+        if (session.filePcRecovery) {
+          clearTimeout(session.filePcRecovery.timer);
+          session.filePcRecovery = null;
+        }
         settleAllFileReceipts(session);
         failIncomingFiles(session); // Unfinished receives die with the session; finalized rows keep their blob/download.
         if (drainLeave) setTimeout(closeTransport, 150);
@@ -1864,6 +1873,8 @@ import {
             enqueueLegacyRenegotiationOp(session, () => handleLegacyRenegotiateAnswer(session, msg.sdp));
           } else if (msg.type === 'file-pc-offer') {
             await handleFilePcOffer(session, msg.sdp, msg.sup);
+          } else if (msg.type === 'file-pc-reinit') {
+            handleFilePcReinit(session);
           } else if (msg.type === 'file-pc-answer') {
             // Record the negotiated capability before the answer is applied,
             // so a file send can never race ahead of the flag on this session.
@@ -1916,6 +1927,10 @@ import {
             handleChatSyncOffer(session, msg);
           } else if (msg.type === 'chat-sync-pull') {
             handleChatSyncPull(session, msg);
+          } else if (msg.type === 'chat-sync-cancel') {
+            handleChatSyncCancel(session, msg);
+          } else if (msg.type === 'chat-sync-cancel-ack') {
+            handleChatSyncCancelAck(session, msg);
           } else if (msg.type === 'chat-history') {
             handleChatHistoryBatch(session, msg);
           } else if (msg.type === 'voice-state') {
@@ -2001,6 +2016,7 @@ import {
               };
               session.incomingFiles.set(seq, tObj);
               state.transfers.set(tObj.id, tObj);
+              armReceiveInactivity(session, tObj);
               renderTransfers();
             }
             // One acceptance for every valid setup, ordinary and chat alike:
@@ -2491,6 +2507,97 @@ import {
       // 7. Multi-Concurrent P2P File Transfer Engine
       //    Dedicated filePc (isolated from Media PC) + 4 parallel binary lanes
       // ============================================================
+      function filePcHasOpenLane(session) {
+        if (!session || !session.fileChannels) return false;
+        for (const dc of session.fileChannels.values()) if (dc.readyState === 'open') return true;
+        return false;
+      }
+      function filePcAllKnownLanesClosed(session) {
+        if (!session || !session.fileChannels || session.fileChannels.size === 0) return false;
+        for (const dc of session.fileChannels.values()) if (dc.readyState !== 'closed') return false;
+        return true;
+      }
+      function filePcReplaceable(session) {
+        if (!session || !session.filePc) return true;
+        const st = session.filePc.connectionState;
+        if (st === 'failed' || st === 'closed' || st === 'disconnected') return true;
+        return filePcAllKnownLanesClosed(session);
+      }
+      function filePcRecoveryState(session) {
+        return session.filePcRecovery || (session.filePcRecovery = { attempted: false, requested: false, timer: null, fpc: null });
+      }
+      function clearFilePcRecovery(session) {
+        if (!session || !session.filePcRecovery) return;
+        clearTimeout(session.filePcRecovery.timer);
+        session.filePcRecovery = null;
+      }
+      function beginFilePcRecovery(session) {
+        if (!isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return false;
+        const st = filePcRecoveryState(session);
+        if (st.attempted) return false;
+        st.attempted = true;
+        st.fpc = session.filePc;
+        clearTimeout(st.timer);
+        st.timer = null;
+        initFilePeerConnection(session, true).catch(() => {});
+        return true;
+      }
+      function requestFilePcReinit(session) {
+        if (!isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return false;
+        if (state.peerId > session.remotePeerId) return false;
+        const st = filePcRecoveryState(session);
+        if (st.requested) return false;
+        st.requested = true;
+        st.fpc = session.filePc;
+        try {
+          session.dcCtrl.send(JSON.stringify({ type: 'file-pc-reinit' }));
+          return true;
+        } catch (_) {
+          st.requested = false;
+          return false;
+        }
+      }
+      function onFilePcHardFailure(session, fpc) {
+        if (!isCurrentPeerSession(session) || session.filePc !== fpc || !fpc) return;
+        if (fpc.connectionState !== 'failed' && fpc.connectionState !== 'closed'
+          && !filePcAllKnownLanesClosed(session)) return;
+        const st = filePcRecoveryState(session);
+        if (st.attempted) return;
+        if (state.peerId <= session.remotePeerId && st.requested) return;
+        st.fpc = fpc;
+        // Fence the dead transport once: receipts and incomplete receives are
+        // terminal, but their failed rows stay visible. No old transfer is
+        // queued for resend.
+        settleAllFileReceipts(session);
+        failIncomingFiles(session);
+        if (state.peerId > session.remotePeerId) beginFilePcRecovery(session);
+        else requestFilePcReinit(session);
+      }
+      function handleFilePcReinit(session) {
+        if (!isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
+        if (state.peerId <= session.remotePeerId) return; // only the deterministic offerer acts
+        const st = filePcRecoveryState(session);
+        if (st.attempted) return;
+        const fpc = session.filePc;
+        if (!fpc || fpc.connectionState === 'failed' || fpc.connectionState === 'closed'
+          || fpc.connectionState === 'disconnected' || !filePcHasOpenLane(session)) {
+          beginFilePcRecovery(session);
+          return;
+        }
+        // Remote lanes died before ours observed it. One bounded grace lets
+        // close propagation land; then still act so the single request is
+        // never lost. Do not restart immediately while lanes actually live.
+        if (st.timer) return;
+        st.fpc = fpc;
+        st.timer = setTimeout(() => {
+          if (session.filePcRecovery !== st) return;
+          st.timer = null;
+          if (!isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
+          if (st.attempted || session.filePc !== fpc) return;
+          beginFilePcRecovery(session);
+        }, FILE_PC_REINIT_GRACE_MS);
+      }
+
       async function initFilePeerConnection(session, isInitiator, negotiatedAccept = false) {
         if (!isCurrentPeerSession(session)) return;
         if (session.filePc) {
@@ -2509,6 +2616,13 @@ import {
         const fpc = new RTCPeerConnection({ ...PC_SECURITY_OPTIONS, iceServers: ICE_SERVERS, iceCandidatePoolSize: 0 });
         session.filePc = fpc;
 
+        fpc.addEventListener('connectionstatechange', () => {
+          if (!isCurrentPeerSession(session) || session.filePc !== fpc) return;
+          if (fpc.connectionState === 'failed' || fpc.connectionState === 'closed') {
+            onFilePcHardFailure(session, fpc);
+          }
+        });
+
         fpc.addEventListener('icecandidate', (ev) => {
           if (ev.candidate && session.dcCtrl && session.dcCtrl.readyState === 'open') {
             session.dcCtrl.send(JSON.stringify({
@@ -2526,14 +2640,14 @@ import {
             return;
           }
           session.fileChannels.set(lane, ev.channel);
-          setupFileLane(session, ev.channel);
+          setupFileLane(session, ev.channel, fpc);
         });
 
         if (isInitiator) {
           for (let lane = 0; lane < FILE_CHANNEL_COUNT; lane++) {
             const dc = fpc.createDataChannel('file-' + lane, { ordered: true });
             session.fileChannels.set(lane, dc);
-            setupFileLane(session, dc);
+            setupFileLane(session, dc, fpc);
           }
           try {
             const offer = await fpc.createOffer();
@@ -2594,7 +2708,7 @@ import {
 
       async function handleFilePcOffer(session, sdp, sup) {
         if (!validSdp(sdp) || !isCurrentPeerSession(session) || state.peerId > session.remotePeerId) return;
-        if (session.filePc && !['failed', 'closed', 'disconnected'].includes(session.filePc.connectionState)) return;
+        if (!filePcReplaceable(session)) return;
         await initFilePeerConnection(session, false, sup === FILE_ACCEPT_SUP);
         try {
           const fpc = await applyFilePcRemoteDescription(session, { type: 'offer', sdp });
@@ -2613,18 +2727,28 @@ import {
         }
       }
 
-      function setupFileLane(session, dc) {
+      function setupFileLane(session, dc, fpc) {
         dc.binaryType = 'arraybuffer';
         dc.bufferedAmountLowThreshold = FILE_LOW_WATERMARK;
 
         dc.onopen = () => {
           if (!isCurrentPeerSession(session)) return;
+          if (fpc && session.filePc !== fpc) return;
+          // Clear recovery only when a lane of the REPLACEMENT pc opens.
+          // An old lane opening while a reinit request/timer is pending must
+          // not cancel the one authoritative request from the peer.
+          if (fpc) {
+            const st = session.filePcRecovery;
+            if (st && st.fpc !== fpc) clearFilePcRecovery(session);
+          }
           updateFileChannelBadge();
           processFileSendQueue();
         };
         dc.onclose = () => {
           if (!isCurrentPeerSession(session)) return;
+          if (fpc && session.filePc !== fpc) return;
           updateFileChannelBadge();
+          if (fpc) onFilePcHardFailure(session, fpc);
         };
 
         dc.onmessage = (ev) => {
@@ -2661,6 +2785,7 @@ import {
           if (!tObj.chunks[header.chunkIdx]) {
             tObj.chunks[header.chunkIdx] = payload;
             tObj.receivedChunks++;
+            armReceiveInactivity(session, tObj); //progress: only a stored chunk refreshes
             tObj.received += payload.byteLength;
             scheduleTransferProgress(tObj);
             // Any replay bytes are donor liveness: restart the replay's
@@ -2695,6 +2820,30 @@ import {
           // empty; final45 proof).
           const chatAid = typeof msg.aid === 'string' && /^[a-z0-9_]{8,48}$/.test(msg.aid) ? msg.aid : '';
           if (chatAid && chatAidExcluded(chatAid)) return false;
+          // Reject a stale history duplicate BEFORE registering a transfer,
+          // arming its inactivity watchdog, or rendering a zero-byte row.
+          // The current replay's donor is authoritative; file-meta has no rid
+          // on the wire (and does not need one: no-fa1 peers must remain
+          // compatible), so the ctrl replay session's donor is the gate.
+          // Completed cards protect their bytes; a live in-flight transfer
+          // protects its ownership. A failed or metadata-only histAwait
+          // placeholder remains replaceable by the next donor.
+          const existingCard = chatAid
+            ? state.chatRecords.find((r) => r.kind === 'file' && r.file && r.file.aid === chatAid)
+            : null;
+          const existingTransfer = existingCard && existingCard.file.transferId
+            ? state.transfers.get(existingCard.file.transferId)
+            : null;
+          if (isHistoryReplay) {
+            const syncIn = state.chatSyncIn;
+            if (!syncIn || !syncIn.donorPeerId || syncIn.donorPeerId !== session.remotePeerId) return false;
+            if (existingTransfer && (existingTransfer.done
+              || (!existingTransfer.failed && !existingTransfer.histAwait))) return false;
+          } else if (existingCard && (!existingTransfer || !existingTransfer.histAwait)) {
+            // Preserve ordinary live duplicate rejection; only a metadata-only
+            // placeholder may be adopted by a live transfer.
+            return false;
+          }
           const tObj = {
             chatCtx: state.chatRoomCtx,
             id: 'r_' + randomString(10),
@@ -2720,29 +2869,9 @@ import {
           };
           session.incomingFiles.set(seq, tObj);
           state.transfers.set(tObj.id, tObj);
+          armReceiveInactivity(session, tObj);
           renderTransfers();
           if (isHistoryReplay) {
-            // The replayed card comes from the ctrl batch; a SECOND donor
-            // replaying the same attachment (same aid) is rejected here so
-            // only the first donor's transfer is ever linked — no duplicate
-            // card, no orphan 0% row, no repoint race.
-            // A second donor's meta is rejected once a card with this aid
-            // already has a COMPLETE local transfer; a card still holding the
-            // batch placeholder (its bytes never existed locally) must take
-            // the first arriving donor's transfer.
-            const existing = tObj.chatAid && state.chatRecords.find((r) => r.kind === 'file' && r.file && r.file.aid === tObj.chatAid);
-            if (existing) {
-              // Sender-side transfers complete without a blobUrl (the File
-              // handle is released); treat done as settled either way so a
-              // member's OWN attachment is never re-played back to it.
-              const prev = existing.file.transferId && state.transfers.get(existing.file.transferId);
-              if (prev && prev.done && (prev.blobUrl || prev.dir === 'send')) {
-                session.incomingFiles.delete(seq);
-                state.transfers.delete(tObj.id);
-                renderTransfers();
-                return false;
-              }
-            }
             linkHistoryBytesToRecord(tObj);
           } else {
             // Two donors may replay the SAME historical attachment (same aid)
@@ -2813,6 +2942,7 @@ import {
         tObj.chunks = [];
         tObj.file = null;
         tObj.histBlob = null;
+        clearReceiveInactivity(tObj);
         state.transfers.delete(tObj.id);
         renderTransfers();
         refreshChatFileCards();
@@ -2855,8 +2985,28 @@ import {
         sendFileDoneAck(session, tObj);
       }
 
+      // Bounded inactivity for an incomplete receive (live and historical):
+      // refreshed ONLY when a new valid chunk is stored. The timer is guarded
+      // by exact session/map/object identity so a stale timer can never fail a
+      // successor transfer.
+      function clearReceiveInactivity(tObj) {
+        if (tObj && tObj.inactivityTimer) { clearTimeout(tObj.inactivityTimer); tObj.inactivityTimer = null; }
+      }
+      function armReceiveInactivity(session, tObj) {
+        if (!tObj || tObj.done || tObj.failed) return;
+        clearReceiveInactivity(tObj);
+        tObj.inactivityTimer = setTimeout(() => {
+          tObj.inactivityTimer = null;
+          if (!tObj || tObj.done || tObj.failed) return;
+          if (!session || session.incomingFiles.get(tObj.seq) !== tObj) return;
+          if (state.transfers.get(tObj.id) !== tObj) return;
+          if (failIncomingFile(session, tObj, true)) renderTransfers();
+        }, FILE_RECV_INACTIVITY_MS);
+      }
+
       function finalizeIncomingFile(session, tObj) {
         if (tObj.done || tObj.failed) return;
+        clearReceiveInactivity(tObj);
         const blob = new Blob(tObj.chunks, { type: tObj.mime });
         tObj.chunks = [];
         tObj.done = true;
@@ -2897,8 +3047,13 @@ import {
       // Abort one unfinished receive: free its buffered chunks, drop it from
       // the pending map (late chunks then find nothing), mark the row failed.
       // Finalized rows are already out of the map and keep their blob.
-      function failIncomingFile(session, tObj) {
+      // `localTimeout` marks the receiver's own inactivity expiry: that is
+      // proof of donor silence, never donor liveness, so it must not extend
+      // the chat-sync replay watchdog (a donor-initiated file-abort still
+      // re-arms it below).
+      function failIncomingFile(session, tObj, localTimeout) {
         if (!tObj || tObj.done || tObj.failed) return false;
+        clearReceiveInactivity(tObj);
         tObj.failed = true;
         tObj.chunks = [];
         session.incomingFiles.delete(tObj.seq);
@@ -2907,7 +3062,7 @@ import {
         if (state.chatSyncIn && historySyncBytesSettled(state.chatSyncIn)) {
           endChatSyncIn('settled');
           scheduleChatPersist();
-        } else if (tObj.histAid) {
+        } else if (tObj.histAid && !localTimeout) {
           armChatSyncSilence(state.chatSyncIn); // donor settle = liveness
         }
         return true;
@@ -3074,6 +3229,11 @@ import {
         const sendEpoch = tObj.epoch;
         const failRecipient = (r) => {
           if (r.failed) return;
+          // Once the receiver confirmed assembly (file-done-ack), its terminal
+          // state is success: a later used-lane close (or any other failure
+          // signal) must not mark it failed while another recipient is still
+          // active. Unconfirmed recipients keep today's failure semantics.
+          if (r.receipt && r.receipt.confirmed) return;
           r.failed = true;
           activeRecipients--;
           // Cancel this recipient's receipt so its current stage wait wakes
@@ -3553,6 +3713,42 @@ import {
         }
       }
 
+      // Purge a replaced failed/metadata-only history transfer without
+      // touching the card that now points at its replacement. The seq mapping
+      // and inactivity timer live on the old session/transfer; deleting only
+      // the state.transfers row would leave a zombie file-meta mapping.
+      function bindChatRecordTransferId(rec, tid) {
+        if (!rec || !rec.file) return;
+        rec.file.transferId = tid;
+        const node = els.chatList ? els.chatList.querySelector('[data-chat-id="' + CSS.escape(rec.id) + '"]') : null;
+        if (!node) return;
+        const row = node.querySelector('.chat-file');
+        if (row) row.dataset.chatTransferId = tid;
+        const status = node.querySelector('[data-chat-file-status]');
+        if (status) status.dataset.chatFileStatus = tid;
+        const btn = node.querySelector('[data-chat-dl]');
+        if (btn) btn.dataset.chatDl = tid;
+      }
+
+      function cleanupReplacedHistoryTransfer(old) {
+        if (!old) return;
+        clearReceiveInactivity(old);
+        for (const se of state.peers.values()) {
+          if (se.incomingFiles && se.incomingFiles.get(old.seq) === old) se.incomingFiles.delete(old.seq);
+        }
+        if (old.blobUrl) {
+          try { URL.revokeObjectURL(old.blobUrl); } catch (_) {}
+          old.blobUrl = null;
+        }
+        old.chunks = [];
+        old.file = null;
+        old.histBlob = null;
+        state.transfers.delete(old.id);
+        if (state.chatSyncIn && state.chatSyncIn.pendingHistIds) {
+          state.chatSyncIn.pendingHistIds = state.chatSyncIn.pendingHistIds.filter((tid) => tid !== old.id);
+        }
+      }
+
       // Replay bytes arrive on filePc while their card comes from the ctrl
       // history batch; both are keyed by the durable aid, so the card gets
       // pointed at whichever receiver-local transfer carried the bytes.
@@ -3577,7 +3773,7 @@ import {
           // settle evidence (done/failed on it settles or fails the replay
           // session), so a donor that drops mid-transfer is detected.
           const placeholderTid = rec.file.transferId;
-          rec.file.transferId = tObj.id;
+          bindChatRecordTransferId(rec, tObj.id);
           if (state.chatSyncIn && state.chatSyncIn.pendingHistIds) {
             state.chatSyncIn.pendingHistIds = state.chatSyncIn.pendingHistIds.filter((tid) => tid !== placeholderTid);
             state.chatSyncIn.pendingHistIds.push(tObj.id);
@@ -3589,17 +3785,8 @@ import {
           // too — its replacement carries the real bytes under the same aid.
           const ph = placeholderTid && state.transfers.get(placeholderTid);
           if (ph && (ph.histAwait || (ph.failed && ph.histAid))) {
-            state.transfers.delete(placeholderTid);
+            cleanupReplacedHistoryTransfer(ph);
             renderTransfers();
-          }
-          const node = els.chatList ? els.chatList.querySelector('[data-chat-id="' + CSS.escape(rec.id) + '"]') : null;
-          if (node) {
-            const row = node.querySelector('.chat-file');
-            if (row) row.dataset.chatTransferId = tObj.id;
-            const status = node.querySelector('[data-chat-file-status]');
-            if (status) status.dataset.chatFileStatus = tObj.id;
-            const btn = node.querySelector('[data-chat-dl]');
-            if (btn) btn.dataset.chatDl = tObj.id;
           }
           refreshChatFileCards();
           if (tObj.bytesPersisted) releaseHistoricalTransferIfLinked(tObj);
@@ -3654,7 +3841,7 @@ import {
         if (item.blobUrl) URL.revokeObjectURL(item.blobUrl);
         item.blobUrl = null;
         for (const se of state.peers.values()) {
-          if (se.incomingFiles.get(item.seq) === item) se.incomingFiles.delete(item.seq);
+          if (se.incomingFiles.get(item.seq) === item) { clearReceiveInactivity(item); se.incomingFiles.delete(item.seq); }
           if (item.dir === 'send') {
             const receipt = se.fileReceipts?.get(item.seq);
             if (receipt) cancelFileReceipt(se, receipt);
@@ -3842,7 +4029,7 @@ import {
             : null;
           const sessionKey = session.remotePeerId;
           if (state.chatSyncOut.has(sessionKey)) return; // one replay per requester
-          const replay = { session, ctx };
+          const replay = { session, ctx, rid: msg.rid };
           state.chatSyncOut.set(sessionKey, replay);
           // IMPORTANT: the read below takes the persist chain lock ONCE and
           // the replay sends happen AFTER it resolves. Never await a nested
@@ -3856,6 +4043,7 @@ import {
             return bytes ? await decryptChatRecords(ctx, bytes) : null;
           }).then(async (stored) => {
             if (!stored || !Array.isArray(stored.records)) return;
+            if (state.chatSyncOut.get(sessionKey) !== replay) return;
             // The lock chain is ASYNC: a rebind between pull arrival and
             // this resolution replaces the binding in state.peers, and the
             // batch-send guards below would fail silently on the stale
@@ -3928,11 +4116,13 @@ import {
             // this the requester would sit in its replay session until the
             // watchdog — an explicit empty done frame settles it instantly.
             if (!batches.length && !fileRecs.length) {
+              if (state.chatSyncOut.get(sessionKey) !== replay) return;
               try { session.dcCtrl.send(JSON.stringify({ type: 'chat-history', rid: msg.rid, batch: [], done: true })); } catch (_) {}
               return;
             }
             for (let i = 0; i < batches.length; i++) {
-              if (!isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
+              if (!isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open'
+                || state.chatSyncOut.get(sessionKey) !== replay) return;
               session.dcCtrl.send(JSON.stringify({ type: 'chat-history', rid: msg.rid, batch: batches[i], done: i === batches.length - 1 && fileRecs.length === 0 }));
             }
             for (const fr of fileRecs) {
@@ -3940,7 +4130,8 @@ import {
               if (!isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
               await sendChatHistoryAttachment(session, ctx, fr, msg.rid);
             }
-            if (fileRecs.length && isCurrentPeerSession(session) && session.dcCtrl && session.dcCtrl.readyState === 'open') {
+            if (fileRecs.length && isCurrentPeerSession(session) && session.dcCtrl && session.dcCtrl.readyState === 'open'
+              && state.chatSyncOut.get(sessionKey) === replay) {
               try { session.dcCtrl.send(JSON.stringify({ type: 'chat-history', rid: msg.rid, batch: [], done: true })); } catch (_) {}
             }
           }).finally(() => { if (state.chatSyncOut.get(sessionKey) === replay) state.chatSyncOut.delete(sessionKey); }).catch(() => {});
@@ -3987,16 +4178,25 @@ import {
               // repointed to fresh, complete bytes. (The seenAid guard only
               // protects against a second FULL copy inside one round.)
               const wanted = syncIn.wantAids && syncIn.wantAids.has(rec.file.aid);
-              const existingCard = state.chatRecords.some((r) => r.kind === 'file' && r.file && r.file.aid === rec.file.aid);
+              const existingCard = state.chatRecords.find((r) => r.kind === 'file' && r.file && r.file.aid === rec.file.aid);
               if (existingCard) {
-                const prev = state.chatRecords.find((r) => r.kind === 'file' && r.file && r.file.aid === rec.file.aid);
-                const prevT = prev && prev.file.transferId && state.transfers.get(prev.file.transferId);
-                const bytesHeld = prevT && prevT.done && (prevT.blobUrl || prevT.dir === 'send');
-                if (!bytesHeld && !wanted) continue; // metadata-only/failed card without a retry: keep skipping
-                if (bytesHeld) continue; // genuinely complete: never re-replay
-                // wanted & bytes missing: fall through — the record is
-                // re-ingested under the SAME durable identity (aid), the
-                // card is repointed by linkHistoryBytesToRecord.
+                const prevT = existingCard.file.transferId && state.transfers.get(existingCard.file.transferId);
+                if (!prevT || !prevT.done) {
+                  if (!wanted) continue; // no retry requested: keep the existing card
+                  // Wanted retry with missing bytes: reuse the ONE existing
+                  // card and track a fresh unresolved placeholder (or the
+                  // already-active replacement transfer). Never append a
+                  // second card for the same durable aid.
+                  syncIn.seen.add(rec.id);
+                  const holder = ensureHistoryRetryPlaceholder(existingCard, rec);
+                  if (holder) {
+                    batchPersisted = true;
+                    renderTransfers();
+                    refreshChatFileCards();
+                  }
+                  continue;
+                }
+                continue; // genuinely complete: never re-replay
               }
               if (!wanted && syncIn.seenAid.has(rec.file.aid)) continue;
               syncIn.seenAid.add(rec.file.aid);
@@ -4066,6 +4266,53 @@ import {
         }
         return false;
       }
+      // Explicit clear only: ask the selected donor to stop the exact replay
+      // it is currently serving us, and wait for its exact-rid ACK briefly.
+      // Non-clear termination never waits. A send failure resolves at once.
+      function sendChatSyncCancel(syncIn) {
+        if (!syncIn || !syncIn.donorPeerId || typeof syncIn.rid !== 'string' || syncIn.rid.length !== 32) return null;
+        const se = state.peers.get(syncIn.donorPeerId);
+        if (!se || !se.dcCtrl || se.dcCtrl.readyState !== 'open') return null;
+        const rid = syncIn.rid;
+        return new Promise((resolve) => {
+          const entry = { rid, peerId: se.remotePeerId, timer: null, resolve };
+          state.chatSyncCancelAcks.set(rid, entry);
+          entry.timer = setTimeout(() => {
+            if (state.chatSyncCancelAcks.get(rid) === entry) state.chatSyncCancelAcks.delete(rid);
+            resolve(false);
+          }, CHAT_SYNC_CANCEL_ACK_MS);
+          try {
+            se.dcCtrl.send(JSON.stringify({ type: 'chat-sync-cancel', rid }));
+          } catch (_) {
+            clearTimeout(entry.timer);
+            if (state.chatSyncCancelAcks.get(rid) === entry) state.chatSyncCancelAcks.delete(rid);
+            resolve(false);
+          }
+        });
+      }
+      function handleChatSyncCancel(session, msg) {
+        try {
+          if (!isCurrentPeerSession(session) || !msg || typeof msg.rid !== 'string' || msg.rid.length !== 32) return;
+          if (!session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
+          const replay = state.chatSyncOut.get(session.remotePeerId);
+          if (!replay || replay.rid !== msg.rid) return;
+          if (!replay.session || replay.session.remotePeerId !== session.remotePeerId) return;
+          if (!replay.session.dcCtrl || replay.session.dcCtrl !== session.dcCtrl) return;
+          if (state.chatSyncOut.get(session.remotePeerId) !== replay) return;
+          state.chatSyncOut.delete(session.remotePeerId);
+          try { session.dcCtrl.send(JSON.stringify({ type: 'chat-sync-cancel-ack', rid: msg.rid })); } catch (_) {}
+        } catch (_) {}
+      }
+      function handleChatSyncCancelAck(session, msg) {
+        try {
+          if (!isCurrentPeerSession(session) || !msg || typeof msg.rid !== 'string') return;
+          const entry = state.chatSyncCancelAcks.get(msg.rid);
+          if (!entry || entry.peerId !== session.remotePeerId) return;
+          clearTimeout(entry.timer);
+          state.chatSyncCancelAcks.delete(msg.rid);
+          entry.resolve(true);
+        } catch (_) {}
+      }
       // Single close point for an incoming replay session. `reason` is
       // 'expired' (donor's bounded window passed with unresolved
       // placeholders), 'settled' (every expected attachment done/failed),
@@ -4074,6 +4321,7 @@ import {
       function endChatSyncIn(reason) {
         const syncIn = state.chatSyncIn;
         if (!syncIn) return;
+        const cancelWait = reason === 'clear' ? sendChatSyncCancel(syncIn) : null;
         state.chatSyncIn = null;
         if (syncIn.timer) { clearTimeout(syncIn.timer); }
         if (syncIn.silenceTimer) { clearTimeout(syncIn.silenceTimer); syncIn.silenceTimer = null; }
@@ -4142,9 +4390,69 @@ import {
             }, CHAT_SYNC_RETRY_DELAY_MS);
           }
         }
+        return cancelWait;
       }
       // Ingest one replayed record: keep the donor's durable identity
       // (senderPeerId, aid) and adopt the transfer-local id only for DOM.
+      // A wanted failover retry must reuse the existing card, not append a
+      // second card for the same durable aid. Reuse an active bytes transfer
+      // when one exists; otherwise replace a failed/metadata-only placeholder
+      // with a fresh histAwait placeholder and move the pending watch to it.
+      function ensureHistoryRetryPlaceholder(existingCard, rec) {
+        try {
+          if (!existingCard || !rec || rec.kind !== 'file' || !rec.file) return null;
+          const aid = typeof rec.file.aid === 'string' ? rec.file.aid : '';
+          if (!aid) return null;
+          const prevTid = existingCard.file.transferId;
+          const prev = prevTid && state.transfers.get(prevTid);
+          if (prev && !prev.done && !prev.failed && !prev.histAwait) {
+            if (state.chatSyncIn) {
+              const pend = (state.chatSyncIn.pendingHistIds = state.chatSyncIn.pendingHistIds || []);
+              if (!pend.includes(prev.id)) pend.push(prev.id);
+            }
+            return prev;
+          }
+          const name = sanitizeIncomingFileName(rec.file.name);
+          const size = Number(rec.file.size);
+          const mime = sanitizeIncomingMime(rec.file.mime);
+          if (!name || !Number.isSafeInteger(size) || size < 0) return null;
+          const tObj = {
+            id: 'h_' + randomString(12),
+            seq: 0,
+            name,
+            size,
+            mime,
+            totalChunks: 0,
+            dir: 'recv',
+            received: 0,
+            chunks: [],
+            startedAt: performance.now(),
+            done: false,
+            blobUrl: null,
+            histAid: aid,
+            histFrom: rec.from || '',
+            histRecId: rec.id,
+            histAwait: true
+          };
+          state.transfers.set(tObj.id, tObj);
+          if (state.chatSyncIn) {
+            const pend = (state.chatSyncIn.pendingHistIds = state.chatSyncIn.pendingHistIds || []);
+            if (prevTid) {
+              const at = pend.indexOf(prevTid);
+              if (at >= 0) pend.splice(at, 1);
+            }
+            if (!pend.includes(tObj.id)) pend.push(tObj.id);
+          }
+          bindChatRecordTransferId(existingCard, tObj.id);
+          existingCard.file.name = name;
+          existingCard.file.size = size;
+          existingCard.file.mime = mime;
+          if (prev && prev.id !== tObj.id && (prev.histAwait || (prev.failed && prev.histAid))) {
+            cleanupReplacedHistoryTransfer(prev);
+          }
+          return tObj;
+        } catch (_) { return null; }
+      }
       function restoreChatRecordForLocal(rec) {
         try {
           if (rec.kind !== 'file' || !rec.file) {
@@ -4394,9 +4702,16 @@ import {
           // Only the CURRENT, live requesting session may receive replay
           // bytes: a stale or rebound peer session must never be addressed.
           if (!session || !isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
+          const sessionKey = session.remotePeerId;
+          const replay = state.chatSyncOut.get(sessionKey);
+          if (!replay || replay.rid !== rid) return;
+          const replayLive = () => state.chatSyncOut.get(sessionKey) === replay && replay.rid === rid
+            && isCurrentPeerSession(session) && session.dcCtrl && session.dcCtrl.readyState === 'open'
+            && state.chatRoomCtx === ctx;
+          if (!replayLive()) return;
           const stored = await waitChatAttachmentBytes(ctx, storedRec.file.aid, session);
-          if (!stored) return; // pruned/absent, or bytes still mid-flight: skip silently
-          if (!isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open' || state.chatRoomCtx !== ctx || !state.chatSyncOut.has(session.remotePeerId) || chatAidExcluded(storedRec.file.aid)) return;
+          if (!stored || !replayLive()) return; // pruned/absent/mid-flight, or replay cancelled while awaiting
+          if (chatAidExcluded(storedRec.file.aid)) return;
           const meta = {
             name: sanitizeIncomingFileName(storedRec.file.name),
             size: Number(storedRec.file.size),
@@ -4430,7 +4745,7 @@ import {
           await enqueueChatHistSend(() => sendHistFileParallel(session, tObj, {
             caption, senderName, ts: meta.ts,
             chatCaption: caption, chatSenderName: senderName, chatTs: meta.ts
-          }));
+          }, replayLive));
         } catch (_) {}
       }
       // History replays are serialized ONE transfer at a time and paced:
@@ -4449,7 +4764,8 @@ import {
       // sendSingleFileParallel but SINGLE-RECIPIENT (the requesting newcomer
       // only) and sourced from a stored Blob instead of a File. Reuses the
       // receiver's normal file-meta/accept/assemble path unchanged.
-      async function sendHistFileParallel(session, tObj, chatMeta) {
+      async function sendHistFileParallel(session, tObj, chatMeta, replayLive) {
+        const replayStillLive = typeof replayLive === 'function' ? replayLive : () => true;
         const myEpoch = state.roomEpoch;
         if (tObj.failed || !tObj.histBlob || state.transfers.get(tObj.id) !== tObj) return;
         const deadline = Date.now() + 5 * 60 * 1000;
@@ -4460,7 +4776,27 @@ import {
           caption: chatMeta.caption, senderName: chatMeta.senderName, ts: chatMeta.ts
         });
         if (!session || !isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open' || myEpoch !== state.roomEpoch) { state.transfers.delete(tObj.id); return; }
-        if (!session.fileAckCapable) { state.transfers.delete(tObj.id); return; }
+        if (!replayStillLive()) { state.transfers.delete(tObj.id); renderTransfers(); return; }
+        // fa1 is negotiated on the filePc handshake: the initiator starts
+        // false and only file-pc-answer flips it, while the answerer sets it
+        // before SRD. An OPEN lane proves that handshake finished (lanes open
+        // only after SRD/DTLS), so wait for one before deciding. Without this
+        // a replay enqueued right after ctrl-open is dropped as if the peer
+        // were legacy. Bounded by the same 10s lane window used below; a
+        // detached or rebuilt session exits and cleans its stale row.
+        if (!session.fileAckCapable) {
+          const readyDeadline = Math.min(deadline, Date.now() + 10000);
+          while (Date.now() < readyDeadline
+            && !Array.from(session.fileChannels.values()).some((dc) => dc.readyState === 'open')) {
+            if (!isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open' || myEpoch !== state.roomEpoch) break;
+            await new Promise((r) => setTimeout(r, 200));
+          }
+          // Re-check the call after the wait: a detached, room-switched or
+          // closed-ctrl call must not continue even if capability flipped.
+          if (!isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open' || myEpoch !== state.roomEpoch || !replayStillLive()) { state.transfers.delete(tObj.id); renderTransfers(); return; }
+        }
+        if (!replayStillLive()) { state.transfers.delete(tObj.id); renderTransfers(); return; }
+        if (!session.fileAckCapable) { state.transfers.delete(tObj.id); renderTransfers(); return; }
         if (!session.fileReceipts) session.fileReceipts = new Map();
         const receipt = { seq: tObj.seq, stage: 'accept', accepted: false, confirmed: false, canceled: false, waiter: null, timer: null, epoch: myEpoch };
         session.fileReceipts.set(tObj.seq, receipt);
@@ -4471,6 +4807,12 @@ import {
           return;
         }
         const accepted = await acceptPromise;
+        if (!replayStillLive()) {
+          deleteFileReceipt(session, tObj.seq, receipt);
+          state.transfers.delete(tObj.id);
+          renderTransfers();
+          return;
+        }
         if ((!accepted && !receipt.accepted && !receipt.confirmed) || receipt.canceled || myEpoch !== state.roomEpoch) {
           deleteFileReceipt(session, tObj.seq, receipt);
           state.transfers.delete(tObj.id);
@@ -4483,8 +4825,14 @@ import {
           while (Date.now() < laneDeadline) {
             lanes = Array.from(session.fileChannels.values()).filter((dc) => dc.readyState === 'open');
             if (lanes.length > 0) break;
-            if (!isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open' || myEpoch !== state.roomEpoch) break;
+            if (!isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open' || myEpoch !== state.roomEpoch || !replayStillLive()) break;
             await new Promise((r) => setTimeout(r, 200));
+          }
+          if (!replayStillLive()) {
+            deleteFileReceipt(session, tObj.seq, receipt);
+            state.transfers.delete(tObj.id);
+            renderTransfers();
+            return;
           }
           if (!lanes.length) {
             try { if (session.dcCtrl.readyState === 'open') session.dcCtrl.send(JSON.stringify({ type: 'file-abort', seq: tObj.seq, id: tObj.id })); } catch (_) {}
@@ -4497,23 +4845,23 @@ import {
         let nextChunk = 0;
         let interrupted = false;
         const worker = async (laneIdx) => {
-          while (nextChunk < tObj.totalChunks && !tObj.failed && !interrupted) {
+          while (nextChunk < tObj.totalChunks && !tObj.failed && !interrupted && replayStillLive()) {
             if (Date.now() >= deadline || myEpoch !== state.roomEpoch || !isCurrentPeerSession(session)
-              || !session.dcCtrl || session.dcCtrl.readyState !== 'open') { interrupted = true; break; }
+              || !session.dcCtrl || session.dcCtrl.readyState !== 'open' || !replayStillLive()) { interrupted = true; break; }
             const idx = nextChunk++;
             const start = idx * FILE_CHUNK_SIZE;
             const end = Math.min(start + FILE_CHUNK_SIZE, tObj.size);
             let buf;
             try { buf = await blob.slice(start, end).arrayBuffer(); } catch (_) { interrupted = true; break; }
-            if (buf.byteLength !== end - start) { interrupted = true; break; }
-            // A sibling worker or a room change may have latched during the
-            // awaited read: do not build/send another chunk after that.
-            if (interrupted || myEpoch !== state.roomEpoch) { interrupted = true; break; }
+            if (buf.byteLength !== end - start || !replayStillLive()) { interrupted = true; break; }
+            // A sibling worker, room change or replay cancellation may have
+            // latched during the awaited read: never build/send another chunk.
+            if (interrupted || myEpoch !== state.roomEpoch || !replayStillLive()) { interrupted = true; break; }
             const packet = encodeFilePacket(tObj.seq, idx, buf);
             const dc = lanes[laneIdx];
             if (!dc || dc.readyState !== 'open') { interrupted = true; break; }
-            if (dc.bufferedAmount > FILE_HIGH_WATERMARK && !await waitForBufferDrain(dc, deadline, () => interrupted || tObj.failed || receipt.canceled || !isCurrentPeerSession(session) || myEpoch !== state.roomEpoch)) { interrupted = true; break; }
-            if (interrupted || Date.now() >= deadline || myEpoch !== state.roomEpoch || !isCurrentPeerSession(session) || dc.readyState !== 'open') { interrupted = true; break; }
+            if (dc.bufferedAmount > FILE_HIGH_WATERMARK && !await waitForBufferDrain(dc, deadline, () => interrupted || tObj.failed || receipt.canceled || !isCurrentPeerSession(session) || myEpoch !== state.roomEpoch || !replayStillLive())) { interrupted = true; break; }
+            if (interrupted || Date.now() >= deadline || myEpoch !== state.roomEpoch || !isCurrentPeerSession(session) || dc.readyState !== 'open' || !replayStillLive()) { interrupted = true; break; }
             try { dc.send(packet); } catch (_) { interrupted = true; break; }
             tObj.sent += buf.byteLength;
             scheduleTransferProgress(tObj);
@@ -4521,6 +4869,12 @@ import {
           }
         };
         await Promise.all(Array.from({ length: laneCount }, (_, i) => worker(i)));
+        if (!replayStillLive()) {
+          deleteFileReceipt(session, tObj.seq, receipt);
+          state.transfers.delete(tObj.id);
+          renderTransfers();
+          return;
+        }
         // Used-lane sweep BEFORE completion: a lane closed after its final
         // send check would otherwise be followed by file-done although the
         // receiver can no longer assemble from that lane's data. Only lanes
@@ -4540,6 +4894,12 @@ import {
           renderTransfers();
           return;
         }
+        if (!replayStillLive()) {
+          deleteFileReceipt(session, tObj.seq, receipt);
+          state.transfers.delete(tObj.id);
+          renderTransfers();
+          return;
+        }
         receipt.stage = 'done';
         // Historical replay may wait for the receiver's bounded IDB commit
         // before it ACKs; the live 30-second confirmation bound is too short
@@ -4550,6 +4910,7 @@ import {
         const doneOk = await donePromise;
         deleteFileReceipt(session, tObj.seq, receipt);
         state.transfers.delete(tObj.id);
+        if (!replayStillLive()) { renderTransfers(); return; }
         if (doneOk || receipt.confirmed) {
           tObj.done = true;
           renderTransfers();
@@ -5423,7 +5784,7 @@ import {
         // tombstones must cover.
         const clearedRecords = state.chatRecords.slice();
         if (ctx) ctx.clearGeneration = (ctx.clearGeneration || 0) + 1;
-        endChatSyncIn('clear');
+        const cancelWait = endChatSyncIn('clear');
         for (const item of state.transfers.values()) {
           if (item.chat || item.histAid || item.histAwait) forgetChatTransfer(item);
         }
@@ -5443,6 +5804,7 @@ import {
         state.chatRestoreFailed.clear();
         state.chatRestorePending.clear();
         for (const key of Array.from(state.chatSyncOut.keys())) state.chatSyncOut.delete(key);
+        if (cancelWait) await cancelWait;
         // Exclusions/tombstones survive the clear: peers must not resurrect
         // records the user cleared within the 48h sync window.
         if (ctx) {
