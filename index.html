@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>v.donz.si</title>
   <meta name="theme-color" content="#EDEAE0">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; worker-src 'none'; base-uri 'self'; form-action 'self'">
   <script src="i18n.js"></script>
@@ -54,7 +55,7 @@
       </div>
       <div class="room-input-row">
         <input type="text" class="input" id="roomInput" data-i18n-placeholder="room.input.placeholder" data-i18n-aria-label="room.label" aria-label="房间密钥" placeholder="输入房间密钥" spellcheck="false" autocomplete="off">
-        <select class="select" id="signalSelect" style="max-width: 230px;" data-i18n-title="signal.select.title" data-i18n-aria-label="signal.select.title" title="选择信令方式" aria-label="选择信令方式">
+        <select class="select" id="signalSelect" data-i18n-title="signal.select.title" data-i18n-aria-label="signal.select.title" title="选择信令方式" aria-label="选择信令方式">
           <option value="auto" selected data-i18n="signal.auto">信令：自动并行（Tracker + MQTT + Nostr）</option>
           <option value="tracker" data-i18n="signal.tracker">信令：多 Tracker</option>
           <option value="mqtt" data-i18n="signal.mqtt">信令：MQTT over WSS</option>
@@ -67,19 +68,19 @@
 
     <div class="mode-grid">
       <div class="mode-card">
-        <h3 data-i18n="card1.h3">会议</h3>
+        <h2 data-i18n="card1.h3">会议</h2>
         <p data-i18n="card1.p">开摄像头或共享屏幕，和大家一起开会。</p>
         <button class="btn btn-primary" id="startPushBtn" data-i18n="card1.btn">进入会议</button>
       </div>
 
       <div class="mode-card">
-        <h3 data-i18n="card2.h3">观看 / OBS</h3>
+        <h2 data-i18n="card2.h3">观看 / OBS</h2>
         <p data-i18n="card2.p">观看画面，或接入 OBS。</p>
         <button class="btn btn-blue" id="startViewBtn" data-i18n="card2.btn">进入观看端</button>
       </div>
 
       <div class="mode-card">
-        <h3 data-i18n="card3.h3">文件直传</h3>
+        <h2 data-i18n="card3.h3">文件直传</h2>
         <p data-i18n="card3.p">不用开摄像头。</p>
         <button class="btn" id="startFileBtn" data-i18n="card3.btn">进入文件快传</button>
       </div>
@@ -90,6 +91,7 @@
   <!-- Studio View (Push / View / File) -->
   <main class="studio-layout hidden" id="studioView">
     <section class="stage-col">
+      <h1 class="visually-hidden" data-i18n="studio.h1">视频房与文件快传</h1>
       <!-- Video Stage -->
       <div class="video-stage" id="videoStage">
         <div class="video-grid" id="videoGrid" data-count="0"></div>

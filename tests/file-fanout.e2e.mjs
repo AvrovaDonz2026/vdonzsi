@@ -923,14 +923,28 @@ export async function runFileFanout({ parts, baseUrl, relayUrl, scratchDir } = {
 
       // Snapshot the old filePc's local ufrag, then close ONLY that PC.
       const oldUfrag = await receiver.page.evaluate((idx) => (window.__vds?.pcs || [])[idx]?.__vdsTrace?.localUfragHash || null, receiverFileIdx);
-      await receiver.page.evaluate((idx) => {
-        const pc = (window.__vds?.pcs || [])[idx];
-        if (pc) pc.close();
-      }, receiverFileIdx);
-      await receiver.page.waitForFunction((idx) => {
-        const pc = (window.__vds?.pcs || [])[idx];
-        return !!pc && pc.connectionState === 'closed';
-      }, receiverFileIdx, { polling: 200, timeout: 15000 });
+      const offerer = receiverIsOfferer ? receiver : donor;
+      const answerer = receiverIsOfferer ? donor : receiver;
+      const offererFileIdx = receiverIsOfferer ? receiverFileIdx : donorFileIdx;
+      const answererFileIdx = receiverIsOfferer ? donorFileIdx : receiverFileIdx;
+      const closeOldFilePc = async (part, idx) => {
+        await part.page.evaluate((i) => {
+          const pc = (window.__vds?.pcs || [])[i];
+          if (pc) pc.close();
+        }, idx);
+        await part.page.waitForFunction((i) => {
+          const pc = (window.__vds?.pcs || [])[i];
+          return !!pc && pc.connectionState === 'closed';
+        }, idx, { polling: 200, timeout: 15000 });
+      };
+      // Reproduce the harder ordering: the deterministic offerer detects the
+      // loss first and replaces its PC while the answerer still looks
+      // connected. The genuine replacement offer must be deferred, not
+      // discarded; the later answerer close must adopt it or trigger exactly
+      // one reinit/reoffer pair.
+      await closeOldFilePc(offerer, offererFileIdx);
+      await sleep(800);
+      await closeOldFilePc(answerer, answererFileIdx);
 
       // Wait for the APP's own recovery (no synthetic offer here): 12 open
       // lanes on a NEW connected filePc (fresh local ufrag), same session.
@@ -962,11 +976,15 @@ export async function runFileFanout({ parts, baseUrl, relayUrl, scratchDir } = {
         `recovery ${label}: more than one recovery attempt (storm): ${JSON.stringify({ c1, c2 })}`);
       ok(c2.offers === c1.offers && c2.requests === c1.requests,
         `recovery ${label}: recovery frames still arriving after restoration: ${JSON.stringify({ c1, c2 })}`);
-      // The receiver's role decides which frame it must have sent exactly once.
+      // Offerer-first ordering is bounded: one initial replacement offer,
+      // plus at most one resend if the answerer only surfaced its failure
+      // after the first offer. A deferred-offer adoption produces no reinit.
       if (receiverIsOfferer) {
-        ok(c2.offers === 1 && c2.requests === 0, `recovery ${label}: offerer-side recovery frames wrong: ${JSON.stringify(c2)}`);
+        ok(c2.offers >= 1 && c2.offers <= 2 && c2.requests === 0,
+          `recovery ${label}: offerer-side recovery frames wrong: ${JSON.stringify(c2)}`);
       } else {
-        ok(c2.requests === 1 && c2.offers === 0, `recovery ${label}: answerer-side recovery frames wrong: ${JSON.stringify(c2)}`);
+        ok(c2.offers === 0 && c2.requests <= 1,
+          `recovery ${label}: answerer-side recovery frames wrong: ${JSON.stringify(c2)}`);
       }
       await restoreRecoveryCount(receiver.page).catch(() => {});
 

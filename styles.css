@@ -1,5 +1,6 @@
     /* Antiphon v2 inspired design tokens: warm paper, near-black ink, clay signal. no radius, no gloss. */
     :root {
+      color-scheme: light;
       --wall: #EDEAE0;
       --wall-2: #E5E1D4;
       --on-wall: #15140F;
@@ -51,12 +52,14 @@
 
       /* Compatibility aliases */
       --accent: var(--seal);
+      --mono: var(--font-mono); /* inline styles and templates use var(--mono) */
       --text-primary: var(--ink);
       --text-secondary: var(--ink-2);
       --text-muted: var(--muted);
     }
 
     html[data-mode="night"] {
+      color-scheme: dark;
       --wall: #070706;
       --wall-2: #100E0B;
       --on-wall: #F2EDE3;
@@ -120,6 +123,17 @@
 
     button { cursor: pointer; border: none; background: none; }
     .hidden { display: none !important; }
+    .visually-hidden {
+      position: absolute !important;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0 0 0 0);
+      white-space: nowrap;
+      border: 0;
+    }
 
     /* Keyboard-only focus ring. Placed after the outline:none field rules'
        ancestors with an element+pseudo selector so no field lookup style can
@@ -222,6 +236,7 @@
       width: 6px;
       height: 6px;
       background: currentColor;
+      flex-shrink: 0;
     }
 
     /* Architectural Zero-Radius Buttons */
@@ -294,11 +309,19 @@
       letter-spacing: 0.04em;
     }
     @media (pointer: coarse) {
-      /* Touch targets: report-named small controls reach >=36x36 (44 for the
-         roomy chat composer row where it fits without clipping). */
-      .btn-sm, .tile-btn, button.hud-chip, .chat-del { min-width: 36px; min-height: 36px; }
+      /* Touch targets: every button/select and report-named small control
+         reaches >=36x36 (44 for the roomy chat composer row where it fits
+         without clipping). */
+      .btn, .select, .btn-sm, .tile-btn, button.hud-chip, .chat-del { min-width: 36px; min-height: 36px; }
       .chat-composer-row .btn { min-height: 44px; }
-      .chat-del { padding: 8px; }
+      .chat-del {
+        width: 36px;
+        height: 36px;
+        padding: 0;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
     }
 
     /* Landing View — Filed Document Sheet */
@@ -394,14 +417,27 @@
 
     .input:focus { border-color: var(--seal); }
 
+    /* The signaling-method select truncates its long option labels; cap it on
+       wide layouts but give it the full row on narrow ones. */
+    #signalSelect { max-width: 230px; }
+    @media (max-width: 560px) {
+      #signalSelect { max-width: none; flex: 1 1 100%; width: 100%; }
+    }
+
     /* Mode Grid — Hairline Catalog Table Feel */
     .mode-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      /* One column, or all three: a two-column state would leave the third
+         card orphaned (2+1) at tablet widths. */
+      grid-template-columns: 1fr;
       gap: 0;
       border-top: 1px solid var(--rule-strong);
       border-left: 1px solid var(--rule);
       margin-bottom: 28px;
+    }
+
+    @media (min-width: 720px) {
+      .mode-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     }
 
     .mode-card {
@@ -421,7 +457,7 @@
 
 
 
-    .mode-card h3 {
+    .mode-card h2 {
       font-family: var(--font-serif);
       font-size: 19px;
       font-weight: 500;
@@ -1119,6 +1155,7 @@
     .chat-msg.chat-self { border-left: 3px solid var(--seal); }
     .chat-head {
       display: flex;
+      align-items: center;
       justify-content: space-between;
       gap: 8px;
       font-family: var(--font-mono);
@@ -1129,6 +1166,9 @@
     .chat-name { color: var(--ink-2); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .chat-del {
       flex: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
       background: none;
       border: none;
       color: var(--ink-2); /* AA with margin on panel-3 in both themes; opacity 1 as rendered */

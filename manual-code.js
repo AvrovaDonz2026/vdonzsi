@@ -36,7 +36,18 @@ export function bytesToBase64(bytes) {
 }
 
 export function base64ToBytes(b64) {
-  const bin = atob(b64);
+  const text = String(b64);
+  // Unpadded btoa output is valid atob input for remainders 2 and 3, but a
+  // remainder of 1 can never be valid base64. Any atob failure (bad alphabet,
+  // mid-string padding, lone quantum) is the same user-facing class as a CRC
+  // mismatch: a corrupted code, never a raw DOMException and never "too big".
+  if (text.length % 4 === 1) throw new Error('corrupted');
+  let bin;
+  try {
+    bin = atob(text);
+  } catch (_) {
+    throw new Error('corrupted');
+  }
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
@@ -53,18 +64,49 @@ export async function encodeManualCode(obj) {
   const text = JSON.stringify(obj);
   const cs = new CompressionStream('deflate-raw');
   const writer = cs.writable.getWriter();
-  writer.write(new TextEncoder().encode(text));
-  writer.close();
-  const chunks = [];
   const reader = cs.readable.getReader();
+  const chunks = [];
   let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > MANUAL_CODE_MAX_BYTES) throw new Error('manual-code-too-large');
-    chunks.push(value);
+  let overflow = false;
+  let failed = false;
+  // Pump the readable while the write is in flight. Awaited sequentially,
+  // a full deflate buffer can block write() before the reader ever runs; left
+  // detached, write()/close() rejections become unhandled. On the explicit
+  // decompressed-size cap, cancel BOTH ends before awaiting the pump.
+  const pump = (async () => {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > MANUAL_CODE_MAX_BYTES) {
+          overflow = true;
+          // Never await cancel() before aborting: a blocked write() may be
+          // what keeps the stream open. Fire both, handle their rejections,
+          // and let the owner settle on the explicit size error.
+          try { writer.abort().catch(() => {}); } catch (_) {}
+          try { reader.cancel().catch(() => {}); } catch (_) {}
+          break;
+        }
+        chunks.push(value);
+      }
+    } catch (_) {
+      failed = true;
+    }
+  })();
+  try {
+    await writer.write(new TextEncoder().encode(text));
+  } catch (_) {
+    failed = true;
   }
+  if (!overflow) {
+    try { await writer.close(); } catch (_) { failed = true; }
+  }
+  await pump;
+  try { writer.releaseLock(); } catch (_) {}
+  try { reader.releaseLock(); } catch (_) {}
+  if (overflow || total > MANUAL_CODE_MAX_BYTES) throw new Error('manual-code-too-large');
+  if (failed) throw new Error('manual-code-failed');
   const payload = new Uint8Array(total);
   let off = 0;
   for (const c of chunks) { payload.set(c, off); off += c.byteLength; }
@@ -82,7 +124,8 @@ export async function decodeManualCode(code) {
   if (!raw.startsWith(MANUAL_CODE_PREFIX)) throw new Error('bad-prefix');
   let b64 = raw.slice(MANUAL_CODE_PREFIX.length).replace(/\s+/g, '');
   if (b64.length > Math.ceil((MANUAL_CODE_MAX_BYTES + 8) * 4 / 3) + 4) throw new Error('code-too-large');
-  const bytes = base64ToBytes(b64);
+  let bytes;
+  try { bytes = base64ToBytes(b64); } catch (_) { throw new Error('corrupted'); }
   if (bytes.length < 9 || bytes[0] !== 0x56 || bytes[1] !== 0x44) throw new Error('bad-magic');
   const version = bytes[2];
   if (version !== 1) throw new Error('unsupported-version');
@@ -98,9 +141,10 @@ export async function decodeManualCode(code) {
   const reader = ds.readable.getReader();
   let inflateFailed = false;
   let overflow = false;
-  // Awaited read loop (no detached pump/timer race): on decompressed-
-  // byte overflow cancel the reader and abort the writer immediately,
-  // then await drain so the specific error below is deterministic.
+  // Read loop runs concurrently with the write so neither side can block the
+  // other. On decompressed-byte overflow abort the writer and cancel the
+  // reader without awaiting either (an awaited cancel can wait on the very
+  // write that is blocked); both rejections are handled.
   const readLoop = (async () => {
     try {
       for (;;) {
@@ -109,8 +153,8 @@ export async function decodeManualCode(code) {
         total += value.byteLength;
         if (total > MANUAL_CODE_MAX_BYTES) {
           overflow = true;
-          try { await reader.cancel(); } catch (_) {}
-          try { await writer.abort(); } catch (_) {}
+          try { writer.abort().catch(() => {}); } catch (_) {}
+          try { reader.cancel().catch(() => {}); } catch (_) {}
           break;
         }
         chunks.push(value);
@@ -119,19 +163,29 @@ export async function decodeManualCode(code) {
   })();
   try {
     await writer.write(payload);
-    await writer.close();
   } catch (_) {
     if (!overflow) inflateFailed = true;
-    try { await reader.cancel(); } catch (_) {}
+  }
+  if (!overflow) {
+    try { await writer.close(); } catch (_) { if (!overflow) inflateFailed = true; }
   }
   await readLoop;
+  try { writer.releaseLock(); } catch (_) {}
   try { reader.releaseLock(); } catch (_) {}
+  // A real decompressed-byte cap is the ONLY size error. A CRC-valid
+  // deflate stream that simply cannot be inflated is a corrupted code, not
+  // an oversized one; keep those classes distinct for the UI hint.
   if (overflow || total > MANUAL_CODE_MAX_BYTES) throw new Error('decompressed-too-large');
-  if (inflateFailed) throw new Error('decompressed-too-large');
+  if (inflateFailed) throw new Error('corrupted');
   const out = new Uint8Array(total);
   let off = 0;
   for (const c of chunks) { out.set(c, off); off += c.byteLength; }
-  const obj = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(out));
+  let obj;
+  try {
+    obj = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(out));
+  } catch (_) {
+    throw new Error('corrupted');
+  }
   if (!obj || obj.v !== 1) throw new Error('bad-envelope');
   return obj;
 }

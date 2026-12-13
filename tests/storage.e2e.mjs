@@ -237,6 +237,15 @@ function storageHelpers() {
     }
     return out;
   };
+  const fileKeys = async () => {
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('files', 'readonly');
+      const req = tx.objectStore('files').getAllKeys();
+      req.onsuccess = () => { db.close(); resolve((req.result || []).map(String)); };
+      req.onerror = () => { db.close(); reject(req.error); };
+    });
+  };
   const readEntry = async (token) => {
     const { key, fp } = await derive(token);
     const db = await openDb();
@@ -250,7 +259,7 @@ function storageHelpers() {
     return bytes ? open(key, bytes) : null;
   };
   return {
-    derive, seal, open, openDb, writeEntry, writeFileRow, snapshot, readEntry,
+    derive, seal, open, openDb, writeEntry, writeFileRow, snapshot, readEntry, fileKeys,
     deriveAttachment, fillPattern, writeFileRowV4, writeFileRowLegacyPacked,
   };
 }
@@ -553,6 +562,240 @@ try {
       log(name, 'gated load kept durable records/exclusion and the v4 attachment');
       await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+    }
+
+    // ---- Loading status: must be cleared after the real load (never cached
+    // forever), and its stored translation KEY + args must re-render on a
+    // locale switch (chat.too.long's {max} is the observable arg).
+    {
+      const statusTok = `st-status-${TOK}`;
+      const statusText = `status-loaded-${TOK}`;
+      await callHelpers(page, async (h, t) => {
+        await h.writeEntry(t.tok, [
+          { id: 'status-1', from: 'p', name: 'P', text: t.txt, ts: 10, kind: 'text' },
+        ], Date.now() + 3600000, true);
+      }, { tok: statusTok, txt: statusText });
+      await page.goto(`${baseUrl}#push=${encodeURIComponent(statusTok)}&signal=nostr`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.waitForSelector('#chatInput', { state: 'visible', timeout: 30000 });
+      await poll(() => page.evaluate((txt) =>
+        (document.getElementById('chatList')?.textContent || '').includes(txt), statusText),
+      `${name} status-load record visible`, 20000);
+      const settledStatus = await poll(async () => {
+        const s = (await page.textContent('#chatStatus')) || '';
+        return !/正在读取|Loading local history/i.test(s) ? s : null;
+      }, `${name} loading status cleared after load`, 20000);
+      assert(/尚无在线对端|No peers online/.test(settledStatus),
+        `${name} loading status stayed cached after load: ${JSON.stringify(settledStatus)}`);
+      // 2001 code points > CHAT_TEXT_MAX_CODEPOINTS: an interpolated status.
+      // Playwright fill() routes textareas through keyboard insertion, which
+      // respects maxlength="2000". Set the value natively so this exercises
+      // the app's over-limit branch without changing production UX.
+      // The default UI language follows navigator.languages, which is English
+      // on most runners, so pin zh-CN through the real control before
+      // asserting the Chinese status text (the switch below still checks the
+      // en re-translation of the stored key + {max} arg).
+      await page.selectOption('#languageSelect', 'zh-CN');
+      const tooLongValue = 'x'.repeat(2001);
+      await page.locator('#chatInput').evaluate((el, v) => {
+        el.value = v;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }, tooLongValue);
+      const actualTooLongLength = await page.locator('#chatInput').evaluate((el) => el.value.length);
+      assert(actualTooLongLength === 2001,
+        `${name} too-long fixture was clamped before send (length=${actualTooLongLength})`);
+      await page.click('#chatSendBtn');
+      const zhStatus = await poll(async () => {
+        const s = (await page.textContent('#chatStatus')) || '';
+        return /消息过长/.test(s) && s.includes('2000') ? s : null;
+      }, `${name} too-long status rendered with max arg`, 15000);
+      await page.selectOption('#languageSelect', 'en');
+      const enStatus = await poll(async () => {
+        const s = (await page.textContent('#chatStatus')) || '';
+        return /Message too long/.test(s) && s.includes('2000') ? s : null;
+      }, `${name} too-long status re-translated to en with max arg`, 15000);
+      assert(enStatus.includes('2000'), `${name} en status lost the max arg: ${zhStatus} -> ${enStatus}`);
+      await page.selectOption('#languageSelect', 'zh-CN');
+      await poll(async () => {
+        const s = (await page.textContent('#chatStatus')) || '';
+        return /消息过长/.test(s) && s.includes('2000') ? s : null;
+      }, `${name} too-long status re-translated back to zh`, 15000);
+      await page.fill('#chatInput', '');
+      await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      log(name, 'loading status cleared after load; interpolated status re-rendered on language switches');
+    }
+
+    // ---- Clear during a suspended IDB read/decrypt: the stale stored
+    // snapshot must not resurrect. The user can keep sending while the clear's
+    // durable half waits, then leave, re-enter and reload: the post-clear send
+    // survives and the cleared rid/aid tombstones stay durable.
+    {
+      const clearTok = `st-cleargate-${TOK}`;
+      const oldId = `cleargate-old-${TOK}`;
+      const oldFileId = `cleargate-file-${TOK}`;
+      const oldAid = 'cleargateaid1';
+      const oldText = `cleargate-old-text-${TOK}`;
+      const oldName = `cleargate-old-${TOK}.bin`;
+      const postText = `cleargate-post-${TOK}`;
+      await callHelpers(page, async (h, t) => {
+        await h.writeEntry(t.tok, [
+          { id: t.oldId, from: 'p', name: 'P', text: t.oldText, ts: 10, kind: 'text' },
+          { id: t.oldFileId, from: 'p', name: 'P', text: '', ts: 11, kind: 'file',
+            file: { transferId: 'seed-clear', aid: t.oldAid, name: t.oldName, size: 1024, mime: 'application/octet-stream' } },
+        ], Date.now() + 3600000, true);
+        await h.writeFileRowV4(t.tok, t.oldAid, [1024], { seed: 61 });
+      }, { tok: clearTok, oldId, oldFileId, oldAid, oldText, oldName });
+      await page.evaluate(() => sessionStorage.setItem('vds-gate-pending', '1'));
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      const clearUrl = `${baseUrl}#push=${encodeURIComponent(clearTok)}&signal=nostr`;
+      await page.goto(clearUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await poll(() => page.evaluate(() => !!(window.__vdsGate && window.__vdsGate.hits >= 1)),
+        `${name} clear-arm entry decrypt suspended`, 30000);
+      page.once('dialog', (dialog) => dialog.accept().catch(() => {}));
+      await page.locator('#chatClearBtn').click();
+      // Live send during the clear window: appended locally and must survive.
+      await page.fill('#chatInput', postText);
+      await page.click('#chatSendBtn');
+      await poll(() => page.evaluate((txt) =>
+        (document.getElementById('chatList')?.textContent || '').includes(txt), postText),
+      `${name} post-clear live send rendered while decrypt suspended`, 20000);
+      const duringStatus = (await page.textContent('#chatStatus')) || '';
+      assert(!/正在读取|Loading local history/i.test(duringStatus),
+        `${name} live status during clear was clobbered by loading: ${JSON.stringify(duringStatus)}`);
+      await page.evaluate(() => {
+        const g = window.__vdsGate;
+        g.arm = false;
+        if (g.release) g.release();
+        g.release = null;
+      });
+      const cleared = await poll(async () => {
+        const e = await callHelpers(page, async (h, t) => h.readEntry(t.tok), { tok: clearTok });
+        if (!e || !Array.isArray(e.records)) return null;
+        const texts = e.records.filter((r) => r.kind === 'text').map((r) => r.text);
+        const exclusions = Array.isArray(e.exclusions) ? e.exclusions : [];
+        if (texts.length !== 1 || texts[0] !== postText) return null;
+        if (!exclusions.some((x) => x && x.id === oldId)) return null;
+        if (!exclusions.some((x) => x && x.id === oldFileId && x.aid === oldAid)) return null;
+        const keys = await callHelpers(page, async (h) => h.fileKeys(), {});
+        return keys.some((k) => k.startsWith(e.fp + '|')) ? null : { e, keys };
+      }, `${name} suspended-clear durable tombstones + post-clear send only`, 30000);
+      await poll(async () => {
+        const s = (await page.textContent('#chatStatus')) || '';
+        return !/正在读取|Loading local history/i.test(s) ? s : null;
+      }, `${name} loading status not restored after clear settles`, 20000);
+      const uiHasOld = await page.evaluate(({ oldText, oldName }) => {
+        const list = document.getElementById('chatList');
+        return !!list && (list.textContent || '').includes(oldText)
+          || Array.from(list?.querySelectorAll('.chat-file-meta') || []).some((m) => (m.textContent || '').includes(oldName));
+      }, { oldText, oldName });
+      assert(!uiHasOld, `${name} cleared stored history resurfaced in the UI after the suspended clear`);
+      // Leave + re-enter (no peers: durable reload only).
+      await page.click('#leaveRoomBtn');
+      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await page.goto(clearUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.waitForSelector('#chatInput', { state: 'visible', timeout: 30000 });
+      await poll(() => page.evaluate((txt) =>
+        (document.getElementById('chatList')?.textContent || '').includes(txt), postText),
+      `${name} post-clear send survives leave/re-entry`, 20000);
+      await sleep(1000);
+      const reentry = await page.evaluate(({ oldText, oldName }) => {
+        const list = document.getElementById('chatList');
+        return {
+          oldText: !!list && (list.textContent || '').includes(oldText),
+          oldFile: Array.from(list?.querySelectorAll('.chat-file-meta') || []).some((m) => (m.textContent || '').includes(oldName)),
+        };
+      }, { oldText, oldName });
+      assert(!reentry.oldText && !reentry.oldFile,
+        `${name} cleared history resurrected after leave/re-entry: ${JSON.stringify(reentry)}`);
+      // Real reload, then the same room again: tombstones remain durable.
+      await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await page.goto(clearUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.waitForSelector('#chatInput', { state: 'visible', timeout: 30000 });
+      await poll(() => page.evaluate((txt) =>
+        (document.getElementById('chatList')?.textContent || '').includes(txt), postText),
+      `${name} post-clear send survives reload`, 20000);
+      const afterReload = await poll(async () => {
+        const e = await callHelpers(page, async (h, t) => h.readEntry(t.tok), { tok: clearTok });
+        if (!e) return null;
+        const exclusions = Array.isArray(e.exclusions) ? e.exclusions : [];
+        return exclusions.some((x) => x && x.id === oldId)
+          && exclusions.some((x) => x && x.id === oldFileId && x.aid === oldAid) ? e : null;
+      }, `${name} clear tombstones remain after reload`, 20000);
+      assert(!afterReload.records.some((r) => r.id === oldId || r.id === oldFileId),
+        `${name} cleared stored records were persisted after reload: ${JSON.stringify(afterReload.records)}`);
+      assert(cleared.keys.every((k) => !k.startsWith(cleared.e.fp + '|')),
+        `${name} cleared attachment byte rows survived the suspended clear: ${JSON.stringify(cleared.keys)}`);
+      await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      log(name, 'clear during suspended decrypt kept only post-clear send; tombstones survive leave/reload');
+    }
+
+    // ---- IDB onversionchange: a newer same-origin tab invalidates the cached
+    // connection. Later chat writes (including CONCURRENT opens) must reopen at
+    // the current version instead of failing or adopting two handles.
+    {
+      const reopenTok = `st-reopen-${TOK}`;
+      const reopenUrl = `${baseUrl}#push=${encodeURIComponent(reopenTok)}&signal=nostr`;
+      await page.goto(reopenUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.waitForSelector('#chatInput', { state: 'visible', timeout: 30000 });
+      const first = `reopen-first-${TOK}`;
+      await page.fill('#chatInput', first);
+      await page.click('#chatSendBtn');
+      await poll(async () => {
+        const e = await callHelpers(page, async (h, t) => h.readEntry(t.tok), { tok: reopenTok });
+        return e && e.records.some((r) => r.text === first) ? e : null;
+      }, `${name} reopen baseline record persisted`, 25000);
+      const bumped = await page.evaluate(async () => {
+        const db = await new Promise((resolve, reject) => {
+          const req = indexedDB.open('v_donz_si_chat_v3', 3);
+          req.onupgradeneeded = () => {
+            const d = req.result;
+            if (!d.objectStoreNames.contains('msgs')) d.createObjectStore('msgs');
+            let files;
+            if (!d.objectStoreNames.contains('files')) files = d.createObjectStore('files');
+            else files = req.transaction.objectStore('files');
+            if (!files.indexNames.contains('atTotal')) files.createIndex('atTotal', ['at', 'total']);
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+          req.onblocked = () => reject(new Error('version upgrade blocked by the app connection'));
+        });
+        const version = db.version;
+        db.close();
+        return version;
+      });
+      assert(bumped >= 3, `${name} versionchange fixture did not upgrade the DB (version=${bumped})`);
+      const second = `reopen-second-${TOK}`;
+      const third = `reopen-third-${TOK}`;
+      const errors = [];
+      const onPageError = (e) => errors.push(String((e && e.message) || e));
+      page.on('pageerror', onPageError);
+      await page.evaluate(({ second, third }) => {
+        const input = document.getElementById('chatInput');
+        const send = (text) => {
+          input.value = text;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          document.getElementById('chatSendBtn').click();
+        };
+        // Two persist calls enter openChatDb concurrently after the cached
+        // handle was nulled by onversionchange.
+        send(second);
+        send(third);
+      }, { second, third });
+      const reopened = await poll(async () => {
+        const e = await callHelpers(page, async (h, t) => h.readEntry(t.tok), { tok: reopenTok });
+        if (!e) return null;
+        const txt = e.records.filter((r) => r.kind === 'text').map((r) => r.text);
+        return txt.includes(first) && txt.includes(second) && txt.includes(third) ? e : null;
+      }, `${name} concurrent writes after versionchange reopened and persisted`, 30000);
+      page.off('pageerror', onPageError);
+      assert(errors.length === 0, `${name} versionchange reopen raised page errors: ${JSON.stringify(errors)}`);
+      assert(reopened.records.length >= 3, `${name} reopened write lost records: ${JSON.stringify(reopened.records)}`);
+      await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      log(name, `versionchange reopen: v${bumped} concurrent writes persisted without errors`);
     }
 
     // ---- Attachment v4: separate key + AAD bound to fp/aid/geometry/trust,

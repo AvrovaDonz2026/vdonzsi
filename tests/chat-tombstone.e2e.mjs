@@ -563,6 +563,58 @@ try {
     log('active-clear', 'PASS pre-clear receive dropped after tail; ordinary file, exclusions and new sends survived');
   }
 
+  // Retention eviction vs the attachment lifecycle: trimming the oldest
+  // records beyond the 200 cap must never release a LIVE receive transfer
+  // (hist !== true, even though its bytes are durable). Its page download and
+  // its IndexedDB row must both remain available; only a matching durable
+  // HISTORICAL transfer whose record is already gone may be released.
+  {
+    const evictName = `evict-${TOK}.bin`;
+    const evictBytes = Buffer.alloc(48 * 1024 + 11, 9);
+    const evictHash = sha256(evictBytes);
+    const evictCard = (page) => page.locator('#chatList .chat-msg').filter({ hasText: evictName }).first();
+    await s.page.setInputFiles('#chatFileInput', { name: evictName, mimeType: 'application/octet-stream', buffer: evictBytes });
+    await evictCard(r.page).locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 40000 });
+    await sleep(1500); // receiver-side persistChatAttachmentBytes settles
+    const seeded = await readRoomEntry(r.page, roomB);
+    const seededRec = seeded.records.find((rec) => rec.file && rec.file.name === evictName);
+    assert(seededRec && seededRec.file.aid, 'eviction fixture attachment record missing from the durable entry');
+    const seededKeys = await readFileKeys(r.page);
+    assert(seededKeys.includes(`${seeded.fp}|${seededRec.file.aid}`),
+      `eviction fixture attachment bytes missing before eviction (keys=${JSON.stringify(seededKeys)})`);
+    const beforeCount = await r.page.locator('#chatList .chat-msg').count();
+    // Local sends fan out to S and append on R; >200 records force the oldest
+    // (the attachment card) out while its live receive transfer survives.
+    await r.page.evaluate(({ n, prefix }) => {
+      const input = document.getElementById('chatInput');
+      const btn = document.getElementById('chatSendBtn');
+      for (let i = 0; i < n; i++) {
+        input.value = prefix + i;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        btn.click();
+      }
+    }, { n: 205, prefix: `evict-fill-${TOK}-` });
+    await until(async () => (await r.page.locator('#chatList .chat-msg').count()) === 200
+      || null, 'R retention cap reached after eviction burst', 45000);
+    assert(await evictCard(r.page).count() === 0, 'evicted attachment card survived the >200-record trim');
+    assert(await r.page.locator('#chatList .chat-msg').count() === 200,
+      `retention cap exceeded after eviction burst (was ${beforeCount})`);
+    const liveDl = r.page.locator('#transferList .transfer-item', { hasText: evictName }).locator('[data-dl]');
+    await liveDl.waitFor({ state: 'visible', timeout: 15000 });
+    const [dl] = await Promise.all([
+      r.page.waitForEvent('download', { predicate: (d) => d.suggestedFilename() === evictName, timeout: 20000 }),
+      liveDl.click(),
+    ]);
+    const gotHash = createHash('sha256');
+    for await (const chunk of await dl.createReadStream()) gotHash.update(chunk);
+    assert(gotHash.digest('hex') === evictHash, 'record eviction destroyed the live attachment download bytes');
+    const afterKeys = await readFileKeys(r.page);
+    assert(afterKeys.includes(`${seeded.fp}|${seededRec.file.aid}`),
+      'record eviction deleted the durable attachment byte row (IDB must remain the source)');
+    await waitText(s.page, `evict-fill-${TOK}-204`, 1, 'eviction burst reached the donor');
+    log('eviction', 'PASS live attachment transfer + IDB bytes survive >200-record eviction; download still works');
+  }
+
   // Legacy IndexedDB migration races a load-boundary clear and live messages.
   // Seed the durable entry through browser WebCrypto/IDB, then exercise the
   // real hashchange and send/clear controls before the room context exists.
@@ -598,6 +650,21 @@ try {
       ],
     });
     assert(seed && seed.expiresAt === 0 && !seed.sidecar, 'legacy seed must have a zero deadline and no expiry sidecar');
+    // Retained attachment bytes for THIS room: the clear must remove them.
+    await legacy.page.evaluate(async (key) => {
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open('v_donz_si_chat_v3');
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('files', 'readwrite');
+        tx.objectStore('files').put({ at: Date.now(), total: 12, senderAttested: false, chunks: [] }, key);
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+    }, `${seed.fp}|${excludedAid}`);
     await legacy.page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await legacy.page.locator('#chatInput').waitFor({ state: 'attached', timeout: 30000 });
     legacy.page.once('dialog', async (dialog) => { await dialog.accept(); });
@@ -621,43 +688,338 @@ try {
       return { temporaryId, postClearId };
     }, { roomUrl: `${baseUrl}#push=${encodeURIComponent(legacyRoom)}&signal=manual`, temporaryText, postClearText });
     assert(temporaryId && postClearId && temporaryId !== postClearId, 'load-boundary messages must have distinct DOM record ids');
-    await legacy.page.waitForFunction(({ kept, post }) => {
-      const visible = Array.from(document.querySelectorAll('#chatList .chat-text'), (el) => el.textContent || '');
-      return visible.includes(kept) && visible.includes(post);
-    }, { kept: legacyText, post: postClearText }, { timeout: 30000 });
+    // Clear contract (all entry formats, zero-deadline legacy included): a
+    // clear that lands before the room context exists wipes the room's PRIOR
+    // durable history and attachment bytes and tombstones the records; only
+    // messages sent AFTER the clear survive. The zero-deadline seeded entry
+    // must therefore NOT be migrated back into the cleared room.
+    await until(() => legacy.page.evaluate((txt) =>
+      Array.from(document.querySelectorAll('#chatList .chat-text'), (el) => el.textContent || '').includes(txt), postClearText),
+      'post-clear text renders after the pre-context clear', 30000);
+    const migrated = await until(async () => {
+      const entry = await readRoomEntry(legacy.page, legacyRoom);
+      if (!entry || !(entry.expiresAt > 0) || !Array.isArray(entry.records)) return null;
+      const texts = entry.records.filter((rec) => rec.kind === 'text').map((rec) => rec.text);
+      const exclusions = Array.isArray(entry.exclusions) ? entry.exclusions : [];
+      return texts.length === 1 && texts[0] === postClearText
+        && exclusions.some((x) => x && x.id === validId) ? entry : null;
+    }, 'pre-context clear wipes the zero-deadline entry and keeps only post-clear text', 30000);
     const visibleRows = await legacy.page.evaluate(() => Array.from(document.querySelectorAll('#chatList .chat-msg'), (row) => ({
       id: row.dataset.chatId,
       text: row.querySelector('.chat-text')?.textContent || '',
       file: row.querySelector('.chat-file-meta')?.textContent || '',
     })));
-    assert(!visibleRows.some((row) => row.id === excludedTextId || row.id === excludedFileId), `excluded legacy rows rendered: ${JSON.stringify(visibleRows)}`);
-    assert(!visibleRows.some((row) => [temporaryText, excludedText, excludedFileCaption].includes(row.text)), `cleared/excluded legacy text rendered: ${JSON.stringify(visibleRows)}`);
+    assert(!visibleRows.some((row) => row.id === validId || row.id === excludedTextId || row.id === excludedFileId),
+      `cleared/excluded legacy rows rendered: ${JSON.stringify(visibleRows)}`);
+    assert(!visibleRows.some((row) => [legacyText, temporaryText, excludedText, excludedFileCaption].includes(row.text)),
+      `cleared legacy text rendered: ${JSON.stringify(visibleRows)}`);
     assert(!visibleRows.some((row) => row.file.includes(excludedFileName)), `excluded legacy file card rendered: ${JSON.stringify(visibleRows)}`);
-    const migrated = await readRoomEntry(legacy.page, legacyRoom);
-    assert(migrated && migrated.expiresAt > 0, 'legacy entry must migrate to a positive retention deadline');
+    assert(visibleRows.some((row) => row.text === postClearText), `post-clear text missing from the UI (${JSON.stringify(visibleRows)})`);
     const now = Date.now();
     const retentionMs = 48 * 60 * 60 * 1000;
     assert(migrated.expiresAt >= now + retentionMs - 60000 && migrated.expiresAt <= now + retentionMs,
-      `legacy deadline must refresh to about 48 hours (expiresAt=${migrated.expiresAt}, now=${now})`);
+      `cleared room entry must carry a fresh 48h deadline (expiresAt=${migrated.expiresAt}, now=${now})`);
     assert(migrated.sidecar && migrated.sidecar.expiresAt === migrated.expiresAt,
-      `legacy migration must write the matching expiry sidecar (entry=${migrated.expiresAt}, sidecar=${JSON.stringify(migrated.sidecar)})`);
+      `cleared room entry must write the matching expiry sidecar (entry=${migrated.expiresAt}, sidecar=${JSON.stringify(migrated.sidecar)})`);
     const migratedTexts = migrated.records.filter((rec) => rec.kind === 'text').map((rec) => rec.text);
-    assert(migrated.records.some((rec) => rec.id === validId) && migrated.records.some((rec) => rec.id === postClearId)
-      && migratedTexts.includes(legacyText) && migratedTexts.includes(postClearText),
-      `migration must preserve eligible legacy history and post-clear live text (records=${JSON.stringify(migrated.records)})`);
-    assert(!migrated.records.some((rec) => rec.id === temporaryId || rec.id === excludedTextId || rec.id === excludedFileId)
+    assert(migrated.records.some((rec) => rec.id === postClearId),
+      `post-clear live text must persist (records=${JSON.stringify(migrated.records)})`);
+    assert(!migrated.records.some((rec) => rec.id === validId || rec.id === temporaryId || rec.id === excludedTextId || rec.id === excludedFileId)
       && !migrated.records.some((rec) => rec.file && rec.file.aid === excludedAid)
-      && !migratedTexts.includes(temporaryText) && !migratedTexts.includes(excludedText) && !migratedTexts.includes(excludedFileCaption),
-      `migration must not persist cleared or excluded records (records=${JSON.stringify(migrated.records)})`);
+      && !migratedTexts.includes(legacyText) && !migratedTexts.includes(temporaryText)
+      && !migratedTexts.includes(excludedText) && !migratedTexts.includes(excludedFileCaption),
+      `clear must not persist prior durable or excluded records (records=${JSON.stringify(migrated.records)})`);
     assert(Array.isArray(migrated.exclusions)
+      && migrated.exclusions.some((entry) => entry.id === validId)
       && migrated.exclusions.some((entry) => entry.id === excludedTextId)
       && migrated.exclusions.some((entry) => entry.id === fileTombstoneId && entry.aid === excludedAid)
+      && migrated.exclusions.some((entry) => entry.id === excludedFileId && entry.aid === excludedAid)
       && migrated.exclusions.some((entry) => entry.id === temporaryId)
       && !migrated.exclusions.some((entry) => entry.id === postClearId),
-      `migration must retain seeded and newly cleared exclusions (exclusions=${JSON.stringify(migrated.exclusions)})`);
+      `clear must tombstone prior/seeded records and keep post-clear ids live (exclusions=${JSON.stringify(migrated.exclusions)})`);
+    const legacyKeys = await readFileKeys(legacy.page);
+    assert(!legacyKeys.some((k) => k.startsWith(seed.fp + '|')),
+      `clear must remove the room's retained attachment byte rows (keys=${JSON.stringify(legacyKeys)})`);
+    // Post-clear message survives leave + re-entry; cleared legacy history must not revive.
+    await legacy.page.click('#leaveRoomBtn');
+    await legacy.page.goto(`${baseUrl}#push=${encodeURIComponent(legacyRoom)}&signal=manual`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await legacy.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+    await until(() => legacy.page.evaluate((txt) =>
+      Array.from(document.querySelectorAll('#chatList .chat-text'), (el) => el.textContent || '').includes(txt), postClearText),
+      'post-clear text survives leave/re-entry', 30000);
+    const legacyReloadVisible = await legacy.page.evaluate(() => Array.from(document.querySelectorAll('#chatList .chat-text'), (el) => el.textContent || ''));
+    assert(!legacyReloadVisible.includes(legacyText),
+      `cleared legacy text revived after leave/re-entry (visible=${JSON.stringify(legacyReloadVisible)})`);
     await legacy.close();
-    log('legacy-migration', 'PASS zero-deadline migration preserves eligible history/live text and tombstones');
+    log('legacy-migration', 'PASS pre-context clear wipes the zero-deadline entry and tombstones prior ids');
   }
+
+  // Pure zero-deadline migration WITHOUT a clear: entering an unmigrated room
+  // still preserves eligible history, drops seeded exclusions, and refreshes
+  // the room deadline + sidecar. (Migration is an ACCESS-path contract and
+  // must not be confused with clear-survival.)
+  {
+    const mig = await createPage();
+    const migRoom = `legacy-noclear-${TOK}`;
+    const migKeepId = `mig-keep-${TOK}`;
+    const migKeepText = `mig-kept-${TOK}`;
+    const migExcludedId = `mig-excluded-${TOK}`;
+    const migExcludedText = `mig-excluded-text-${TOK}`;
+    const seedUrl = `${baseUrl}?mig-seed`;
+    await mig.page.route(seedUrl, (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html>' }), { times: 1 });
+    await mig.page.goto(seedUrl);
+    await readRoomEntry(mig.page, migRoom, {
+      expiresAt: 0,
+      records: [
+        { id: migKeepId, from: 'legacy-peer', fromShort: 'legacy', name: 'Legacy', text: migKeepText, ts: Date.now() - 2000, kind: 'text', file: null, mine: false, read: false },
+        { id: migExcludedId, from: 'legacy-peer', fromShort: 'legacy', name: 'Legacy', text: migExcludedText, ts: Date.now() - 1000, kind: 'text', file: null, mine: false, read: false },
+      ],
+      exclusions: [{ id: migExcludedId, ts: Date.now() - 500 }],
+    });
+    await mig.page.goto(`${baseUrl}#push=${encodeURIComponent(migRoom)}&signal=manual`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await mig.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+    await until(() => mig.page.evaluate((txt) =>
+      Array.from(document.querySelectorAll('#chatList .chat-text'), (el) => el.textContent || '').includes(txt), migKeepText),
+      'unmigrated room renders eligible history on access', 30000);
+    const migrated = await until(async () => {
+      const entry = await readRoomEntry(mig.page, migRoom);
+      if (!entry || !(entry.expiresAt > 0) || !Array.isArray(entry.records)) return null;
+      const ids = entry.records.map((rec) => rec.id);
+      const exclusions = Array.isArray(entry.exclusions) ? entry.exclusions : [];
+      return ids.includes(migKeepId) && !ids.includes(migExcludedId)
+        && exclusions.some((x) => x && x.id === migExcludedId) ? entry : null;
+    }, 'zero-deadline entry migrates on access without a clear', 30000);
+    const migVisible = await mig.page.evaluate(() => Array.from(document.querySelectorAll('#chatList .chat-text'), (el) => el.textContent || ''));
+    assert(migVisible.includes(migKeepText) && !migVisible.includes(migExcludedText),
+      `migration without a clear must keep eligible history only (visible=${JSON.stringify(migVisible)})`);
+    assert(migrated.sidecar && migrated.sidecar.expiresAt === migrated.expiresAt,
+      'migration without a clear must write the matching expiry sidecar');
+    await mig.close();
+    log('legacy-migration-no-clear', 'PASS zero-deadline entry migrates on access without a clear');
+  }
+
+  // Clear during the initial room load, while state.chatRoomCtx is still null.
+  // Gate: wrap WebCrypto deriveKey and hold only the room-material derivation
+  // ('v-donz-si/chat-idb-entry/v3' is its sole call site), so the load is
+  // provably suspended between openChatDb and adopting its context. Existing
+  // encrypted attachment bytes for the room must be removed by that clear and
+  // stay removed after the load settles and after a full reload.
+  {
+    const slow = await createPage();
+    const slowRoom = `load-clear-${TOK}`;
+    const otherRoom = `load-clear-other-${TOK}`;
+    const seedId = `slow-file-${TOK}`;
+    const seedAid = `slow_aid_${TOK}`;
+    const otherAid = `other_aid_${TOK}`;
+    const seedUrl = `${baseUrl}?slow-seed`;
+    await slow.page.route(seedUrl, (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html>' }), { times: 1 });
+    await slow.page.goto(seedUrl);
+    const seeded = await readRoomEntry(slow.page, slowRoom, {
+      expiresAt: Date.now() + 48 * 60 * 60 * 1000,
+      records: [
+        { id: seedId, from: 'slow-peer', fromShort: 'slow', name: 'Slow', text: `slow-caption-${TOK}`, ts: Date.now() - 1000, kind: 'file', file: { aid: seedAid, name: `slow-${TOK}.bin`, size: 32, mime: 'application/octet-stream' }, mine: false, read: false },
+      ],
+      exclusions: [],
+    });
+    const other = await readRoomEntry(slow.page, otherRoom, { expiresAt: Date.now() + 48 * 60 * 60 * 1000, records: [], exclusions: [] });
+    assert(seeded && seeded.fp && other && other.fp, 'slow-load room entries must seed');
+    await slow.page.evaluate(async ({ rows }) => {
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open('v_donz_si_chat_v3');
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      try {
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction('files', 'readwrite');
+          const store = tx.objectStore('files');
+          for (const [key, total] of rows) store.put({ at: Date.now(), total, senderAttested: false, chunks: [] }, key);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+      } finally { db.close(); }
+    }, { rows: [[`${seeded.fp}|${seedAid}`, 32], [`${other.fp}|${otherAid}`, 4]] });
+    let keys = await readFileKeys(slow.page);
+    assert(keys.includes(`${seeded.fp}|${seedAid}`) && keys.includes(`${other.fp}|${otherAid}`),
+      `slow-load fixture attachment rows must exist (keys=${JSON.stringify(keys)})`);
+    // Gate the room-material derivation of the next page load. The app's
+    // deriveChatRoomMaterial is the only caller using this info string, so a
+    // hit proves the load is past openChatDb and before ctx adoption.
+    await slow.page.addInitScript(() => {
+      if (localStorage.getItem('__chatGateDisabled')) return;
+      const orig = SubtleCrypto.prototype.deriveKey;
+      const dec = new TextDecoder();
+      const gate = { hits: 0, released: false };
+      let resolveGate;
+      gate.promise = new Promise((resolve) => { resolveGate = resolve; });
+      window.__chatGate = gate;
+      window.__chatGateRelease = () => { gate.released = true; resolveGate(); };
+      SubtleCrypto.prototype.deriveKey = function (algorithm, ...rest) {
+        const info = algorithm && algorithm.info;
+        if (!gate.released && info && info.byteLength
+          && dec.decode(new Uint8Array(info)) === 'v-donz-si/chat-idb-entry/v3') {
+          gate.hits++;
+          return gate.promise.then(() => orig.call(this, algorithm, ...rest));
+        }
+        return orig.call(this, algorithm, ...rest);
+      };
+    });
+    const roomUrl = `${baseUrl}#push=${encodeURIComponent(slowRoom)}&signal=manual`;
+    await slow.page.goto(roomUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await slow.page.waitForFunction(() => window.__chatGate && window.__chatGate.hits >= 1, null, { timeout: 15000 });
+    // The load is now suspended before it adopts its context (chatRoomCtx is
+    // still null). Clear has no records to confirm and must do the durable
+    // work itself; its own derivation also queues on the gate, so release
+    // right after the click.
+    await slow.page.evaluate(() => { document.querySelector('#chatClearBtn').click(); });
+    await slow.page.evaluate(() => {
+      localStorage.setItem('__chatGateDisabled', '1');
+      window.__chatGateRelease();
+    });
+    await until(async () => {
+      const toasts = await slow.page.evaluate(() => Array.from(document.querySelectorAll('.toast')).map((el) => el.textContent || ''));
+      const status = (await slow.page.textContent('#chatStatus')) || '';
+      return toasts.some((t) => t.includes('已清空') || t.toLowerCase().includes('cleared')) || status.includes('已清空') || null;
+    }, 'load-boundary clear success', 15000);
+    await until(async () => {
+      const status = (await slow.page.textContent('#chatStatus')) || '';
+      return !status.includes('正在读取本机历史') || null;
+    }, 'slow-load settles after release', 20000);
+    await sleep(1500);
+    keys = await readFileKeys(slow.page);
+    assert(!keys.some((k) => k.startsWith(seeded.fp + '|')),
+      `load-boundary clear must remove the room's attachment bytes (keys=${JSON.stringify(keys)})`);
+    assert(keys.includes(`${other.fp}|${otherAid}`),
+      `load-boundary clear must not touch another room's attachment bytes (keys=${JSON.stringify(keys)})`);
+    const cleared = await readRoomEntry(slow.page, slowRoom);
+    assert(cleared && Array.isArray(cleared.records) && cleared.records.length === 0,
+      `load-boundary clear must persist an empty record set (records=${JSON.stringify(cleared && cleared.records)})`);
+    assert(Array.isArray(cleared.exclusions) && cleared.exclusions.some((e) => e.id === seedId && e.aid === seedAid),
+      `load-boundary clear must tombstone the seeded record id and aid (exclusions=${JSON.stringify(cleared.exclusions)})`);
+    assert((await slow.page.locator('#chatList .chat-msg').count()) === 0, 'cleared history must not render after the load settles');
+    // Full reload without the gate: nothing may recreate the row or the card.
+    await slow.page.goto(roomUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await slow.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+    await sleep(2000);
+    keys = await readFileKeys(slow.page);
+    assert(!keys.some((k) => k.startsWith(seeded.fp + '|')),
+      `attachment bytes must stay removed after reload (keys=${JSON.stringify(keys)})`);
+    assert((await slow.page.locator('#chatList .chat-msg').count()) === 0, 'cleared history revived after reload');
+    await slow.close();
+    log('load-boundary-clear', 'PASS clear during the initial room-material load removes and keeps removed the room attachment bytes');
+  }
+  // Authorized pre-context clear completed ACROSS a room switch: clear while
+  // the room-material derivation is held, send one post-clear message, switch
+  // to room B BEFORE releasing the derivation, then release. The clear must
+  // still durably remove A's pre-clear ids/bytes, keep the post-clear message,
+  // and leave B untouched (same page: hashchange switch, no navigation).
+  {
+    const sw = await createPage();
+    const swRoomA = `switch-clear-a-${TOK}`;
+    const swRoomB = `switch-clear-b-${TOK}`;
+    const swOldId = `switch-old-${TOK}`;
+    const swOldAid = `switch_old_${TOK}`;
+    const swOldText = `switch-old-text-${TOK}`;
+    const swPostText = `switch-post-${TOK}`;
+    const swBId = `switch-b-${TOK}`;
+    const swBText = `switch-b-text-${TOK}`;
+    const swBAid = `switch_b_${TOK}`;
+    const swSeedUrl = `${baseUrl}?switch-seed`;
+    await sw.page.route(swSeedUrl, (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html>' }), { times: 1 });
+    await sw.page.goto(swSeedUrl);
+    const swA = await readRoomEntry(sw.page, swRoomA, {
+      expiresAt: Date.now() + 3600000,
+      records: [{ id: swOldId, from: 'p', fromShort: 'p', name: 'P', text: swOldText, ts: Date.now() - 1000, kind: 'file', file: { aid: swOldAid, name: `switch-old-${TOK}.bin`, size: 4, mime: 'application/octet-stream' }, mine: false, read: false }],
+      exclusions: [],
+    });
+    const swB = await readRoomEntry(sw.page, swRoomB, {
+      expiresAt: Date.now() + 3600000,
+      records: [{ id: swBId, from: 'p', fromShort: 'p', name: 'P', text: swBText, ts: Date.now() - 900, kind: 'text', file: null, mine: false, read: false }],
+      exclusions: [],
+    });
+    assert(swA && swA.fp && swB && swB.fp, 'switch-clear fixtures must seed');
+    await sw.page.evaluate(async ({ rows }) => {
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open('v_donz_si_chat_v3');
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('files', 'readwrite');
+        for (const [key] of rows) tx.objectStore('files').put({ at: Date.now(), total: 4, senderAttested: false, chunks: [] }, key);
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+    }, { rows: [[`${swA.fp}|${swOldAid}`], [`${swB.fp}|${swBAid}`]] });
+    await sw.page.addInitScript(() => {
+      if (localStorage.getItem('__switchGateDisabled')) return;
+      const orig = SubtleCrypto.prototype.deriveKey;
+      const dec = new TextDecoder();
+      const gate = { hits: 0, released: false };
+      let resolveGate;
+      gate.promise = new Promise((resolve) => { resolveGate = resolve; });
+      window.__switchGate = gate;
+      window.__switchGateRelease = () => { gate.released = true; resolveGate(); };
+      SubtleCrypto.prototype.deriveKey = function (algorithm, ...rest) {
+        const info = algorithm && algorithm.info;
+        if (!gate.released && info && info.byteLength
+          && dec.decode(new Uint8Array(info)) === 'v-donz-si/chat-idb-entry/v3') {
+          gate.hits++;
+          return gate.promise.then(() => orig.call(this, algorithm, ...rest));
+        }
+        return orig.call(this, algorithm, ...rest);
+      };
+    });
+    const swUrlA = `${baseUrl}#push=${encodeURIComponent(swRoomA)}&signal=manual`;
+    const swUrlB = `${baseUrl}#push=${encodeURIComponent(swRoomB)}&signal=manual`;
+    await sw.page.goto(swUrlA, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await sw.page.waitForFunction(() => window.__switchGate && window.__switchGate.hits >= 1, null, { timeout: 15000 });
+    await sw.page.evaluate(({ urlB, text }) => {
+      document.querySelector('#chatClearBtn').click();
+      const input = document.querySelector('#chatInput');
+      input.value = text;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('#chatSendBtn').click();
+      history.replaceState(null, '', urlB);
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+      localStorage.setItem('__switchGateDisabled', '1');
+      window.__switchGateRelease();
+    }, { urlB: swUrlB, text: swPostText });
+    // Room B must load normally and stay untouched.
+    await sw.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+    await until(() => sw.page.evaluate((txt) => (document.getElementById('chatList')?.textContent || '').includes(txt), swBText),
+      'room B history renders after the switch', 30000);
+    const swBVisible = await sw.page.evaluate(() => document.getElementById('chatList')?.textContent || '');
+    assert(!swBVisible.includes(swPostText), 'room A post-clear text leaked into room B');
+    // The authorized clear must have committed for room A despite the switch.
+    await until(async () => {
+      const e = await readRoomEntry(sw.page, swRoomA);
+      if (!e || !Array.isArray(e.records)) return null;
+      const ex = Array.isArray(e.exclusions) ? e.exclusions : [];
+      return e.records.some((r) => r.text === swPostText) && !e.records.some((r) => r.id === swOldId)
+        && ex.some((x) => x && x.id === swOldId) ? e : null;
+    }, 'switched-room clear committed for the captured room', 30000);
+    const swKeys = await readFileKeys(sw.page);
+    assert(!swKeys.some((k) => k.startsWith(swA.fp + '|')),
+      `captured room attachment bytes survived the switched clear (keys=${JSON.stringify(swKeys)})`);
+    assert(swKeys.includes(`${swB.fp}|${swBAid}`), 'other room attachment bytes were touched by the switched clear');
+    const swBEntry = await readRoomEntry(sw.page, swRoomB);
+    assert(swBEntry && swBEntry.records.some((r) => r.id === swBId) && !swBEntry.records.some((r) => r.text === swPostText),
+      `room B durable history was altered (${JSON.stringify(swBEntry && swBEntry.records)})`);
+    // Re-enter A: only the post-clear message remains.
+    await sw.page.evaluate((urlA) => {
+      history.replaceState(null, '', urlA);
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    }, swUrlA);
+    await until(() => sw.page.evaluate((txt) => (document.getElementById('chatList')?.textContent || '').includes(txt), swPostText),
+      'post-clear text survives switching back to the cleared room', 30000);
+    const swAVisible = await sw.page.evaluate(() => document.getElementById('chatList')?.textContent || '');
+    assert(!swAVisible.includes(swOldText), `cleared room revived its old text after re-entry (${JSON.stringify(swAVisible)})`);
+    await sw.close();
+    log('clear-then-switch', 'PASS authorized pre-context clear committed for the captured room across an immediate switch; other room untouched');
+  }
+
   log('result', 'PASS tombstone/byte-cleanup regression');
   ok = true;
 } catch (e) {

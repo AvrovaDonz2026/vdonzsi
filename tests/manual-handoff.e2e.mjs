@@ -14,7 +14,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { decodeManualCode, encodeManualCode } from '../manual-code.js';
+import { crc32, decodeManualCode, encodeManualCode } from '../manual-code.js';
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TESTS_DIR, '..');
@@ -32,6 +32,23 @@ const damageCrc = (code) => {
   assert(code.startsWith(prefix) && code.length > i, 'manual code too short to damage');
   const ch = code[i];
   return code.slice(0, i) + (ch === 'A' ? 'B' : 'A') + code.slice(i + 1);
+};
+// Build a VD1 envelope around arbitrary payload bytes with a VALID CRC so
+// decode must judge the deflate stream itself, not the checksum.
+const rawManualCode = (payload) => {
+  const bytes = Buffer.from(payload);
+  const crc = crc32(new Uint8Array(bytes));
+  const full = Buffer.alloc(8 + bytes.length);
+  full.set([0x56, 0x44, 0x01, 0x00], 0);
+  full[4] = (crc >>> 24) & 0xff;
+  full[5] = (crc >>> 16) & 0xff;
+  full[6] = (crc >>> 8) & 0xff;
+  full[7] = crc & 0xff;
+  bytes.copy(full, 8);
+  return 'VD1:' + full.toString('base64').replace(/=+$/, '');
+};
+const codecErrorMessage = async (code) => {
+  try { await decodeManualCode(code); return ''; } catch (err) { return err && err.message || String(err); }
 };
 const MIME = {
   '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript',
@@ -439,6 +456,52 @@ try {
     const roomB = `manual-reject-b-${TOKEN}`;
     const a = await createPeer(baseUrl, localOrigin, 'push', roomA);
     const foreign = await waitForOffer(a);
+    // The code carries the REAL munged browser SDP. Bitrate fmtp hints must
+    // exist for supported primary video codecs and never for RTX/RED/ULPFEC.
+    const offerEnvelope = await decodeManualCode(foreign);
+    const offerSdpLines = offerEnvelope.offer.sdp.split(/\r?\n/);
+    const videoAt = offerSdpLines.findIndex((line) => line.startsWith('m=video'));
+    assert(videoAt >= 0, 'manual offer SDP has no video section');
+    assert(offerSdpLines.some((line) => line.startsWith('b=AS:50000')),
+      'manual offer SDP missing the negotiated video b=AS ceiling');
+    assert(offerSdpLines.some((line) => line.startsWith('b=TIAS:50000000')),
+      'manual offer SDP missing the negotiated video b=TIAS ceiling');
+    let offerInVideo = false;
+    const offerCodecs = new Map();
+    for (const line of offerSdpLines) {
+      if (line.startsWith('m=')) offerInVideo = line.startsWith('m=video');
+      if (!offerInVideo) continue;
+      const rtpmap = /^a=rtpmap:(\d+)\s+([^/\s]+)\//i.exec(line);
+      if (rtpmap) offerCodecs.set(rtpmap[1], rtpmap[2].toLowerCase());
+      const fmtp = /^a=fmtp:(\d+)/.exec(line);
+      if (!fmtp) continue;
+      const codec = offerCodecs.get(fmtp[1]) || '';
+      if (codec === 'rtx' || codec === 'red' || codec === 'ulpfec') {
+        assert(!line.includes('x-google-max-bitrate'),
+          `bitrate hint leaked into ${codec} fmtp: ${line}`);
+      }
+      if (codec === 'vp8' || codec === 'vp9' || codec === 'h264' || codec === 'av1') {
+        assert(line.includes('x-google-max-bitrate'),
+          `primary ${codec} fmtp missing the bitrate ceiling: ${line}`);
+      }
+    }
+    // Codec error classes: CRC-valid malformed deflate is CORRUPTED, not
+    // oversized; base64 remainders/alphabet failures are corrupted too.
+    assert(await codecErrorMessage(rawManualCode([0x07, 0x00, 0x00, 0x00])) === 'corrupted',
+      'CRC-valid malformed deflate was not classified as corrupted');
+    assert(await codecErrorMessage('VD1:' + 'A'.repeat(5)) === 'corrupted',
+      'base64 length mod 4 === 1 did not classify as corrupted');
+    assert(await codecErrorMessage('VD1:!!!!') === 'corrupted',
+      'invalid base64 alphabet did not classify as corrupted');
+    let overflowError = '';
+    try {
+      await Promise.race([
+        encodeManualCode({ v: 1, pad: randomBytes(200 * 1024).toString('hex') }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('encode-timeout')), 15000)),
+      ]);
+    } catch (err) { overflowError = err && err.message || String(err); }
+    assert(overflowError === 'manual-code-too-large',
+      `encoder overflow pump did not settle as manual-code-too-large: ${overflowError || 'resolved'}`);
     const b = await createPeer(baseUrl, localOrigin, 'view', roomB);
     const before = await b.page.evaluate(() => window.__manualHarness?.peerConnections.length ?? 0);
     await b.page.locator('#manualOfferCode').fill(foreign);

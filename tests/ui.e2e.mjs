@@ -16,6 +16,17 @@
 //   7. Tile actions appear on keyboard focus and on touch (hover:none); the
 //      OBS clean HUD reveals its exit on focus/touch.
 //   8. warn/await/retry badges and chat delete meet WCAG AA as rendered.
+//   9. Theme button names the ACTION after a night reload and a language
+//      switch; html and body data-mode agree; night declares a dark
+//      color-scheme.
+//  10. Clean exit drops only clean=1 (route args survive) and a reload stays
+//      out of clean mode.
+//  11. Touch geometry at 375x812 and tablet: .btn/.select >= 36px, 36x36
+//      chat delete, the 230px signal select never clips, and the 768x1024
+//      mode grid has no 2+1 orphan.
+//  12. Heading structure: one h1 per view and no skipped levels; the static
+//      <title> is not empty and is localized by i18n.
+//  13. .pill .dot keeps its 6px size when the label is long.
 //
 // Local only: 127.0.0.1 static server, offsite requests blocked, no signaling
 // endpoint is contacted (manual rooms are used where a room is needed).
@@ -364,6 +375,216 @@ async function testHoverReveals() {
   await context.close();
 }
 
+async function testThemeActionAndMode() {
+  // Night persisted, then reload: the button must name the ACTION ("Day"),
+  // and both roots must carry the same mode.
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  await ctx.addInitScript(() => {
+    try { localStorage.setItem('v_donz_si_theme_v1', 'night'); } catch {}
+    try { localStorage.setItem('v_donz_si_lang_v1', 'en'); } catch {}
+  });
+  await ctx.route('**/*', (route) => {
+    const u = route.request().url();
+    return u.startsWith(`http://127.0.0.1:${server.port}`) ? route.continue() : route.abort();
+  });
+  const page = await ctx.newPage();
+  const url = `http://127.0.0.1:${server.port}/index.html`;
+  await page.goto(url, { waitUntil: 'load' });
+  await page.waitForFunction(() => window.VDonzI18n);
+  const read = () => page.evaluate(() => ({
+    html: document.documentElement.getAttribute('data-mode'),
+    body: document.body.getAttribute('data-mode'),
+    label: document.getElementById('themeToggleBtn').textContent,
+    key: document.getElementById('themeToggleBtn').getAttribute('data-i18n'),
+    scheme: getComputedStyle(document.documentElement).colorScheme,
+    stored: localStorage.getItem('v_donz_si_theme_v1'),
+  }));
+  const night = await read();
+  assert(night.html === 'night' && night.body === 'night', `mode roots disagree after reload: ${night.html}/${night.body}`);
+  assert(night.label === 'Day' && night.key === 'theme.day', `night reload label is ${night.label} (${night.key}), expected the Day action`);
+  assert(/dark/.test(night.scheme), `night color-scheme is ${night.scheme}`);
+
+  await setLanguage(page, 'zh-CN');
+  const zh = await read();
+  assert(zh.html === 'night' && zh.body === 'night', 'language switch changed the mode');
+  assert(zh.label === '昼' && zh.key === 'theme.day', `localized night label is ${zh.label} (${zh.key}), expected 昼`);
+
+  // Toggle to day: label names the Night action and persists.
+  await page.click('#themeToggleBtn');
+  const day = await read();
+  assert(day.html === 'day' && day.body === 'day', `toggle left roots at ${day.html}/${day.body}`);
+  assert(day.label === '夜' && day.key === 'theme.night', `day label is ${day.label} (${day.key}), expected 夜`);
+  assert(day.stored === 'day', `theme not persisted (${day.stored})`);
+  assert(/light/.test(day.scheme), `day color-scheme is ${day.scheme}`);
+  await ctx.close();
+}
+
+async function testCleanExitHash() {
+  const { context, page } = await openPage({ hash: '#view=ui-clean-room&signal=manual&clean=1' });
+  assert(await page.evaluate(() => document.body.classList.contains('obs-clean')), 'clean=1 did not enter clean mode');
+  await page.click('#exitCleanBtn');
+  await page.waitForFunction(() => !document.body.classList.contains('obs-clean'));
+  const after = await page.evaluate(() => ({
+    hash: location.hash,
+    params: Object.fromEntries(new URLSearchParams(location.hash.replace(/^#/, ''))),
+    hidden: document.getElementById('exitCleanBtn').classList.contains('hidden'),
+  }));
+  assert(after.params.view === 'ui-clean-room', `clean exit lost the room token: ${after.hash}`);
+  assert(after.params.signal === 'manual', `clean exit lost signal: ${after.hash}`);
+  assert(!('clean' in after.params), `clean exit kept clean=1: ${after.hash}`);
+  assert(after.hidden, 'clean exit button still visible');
+
+  // Reload stays out of clean mode.
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForFunction(() => window.VDonzI18n);
+  const reloaded = await page.evaluate(() => ({
+    clean: document.body.classList.contains('obs-clean'),
+    hash: location.hash,
+  }));
+  assert(!reloaded.clean, `reload re-entered clean mode (${reloaded.hash})`);
+  await context.close();
+}
+
+async function testTouchGeometry() {
+  for (const viewport of [{ width: 375, height: 812 }, { width: 768, height: 1024 }]) {
+    const ctx = await browser.newContext({ viewport, hasTouch: true, isMobile: true });
+    await ctx.addInitScript(() => { try { localStorage.setItem('v_donz_si_lang_v1', 'en'); } catch {} });
+    await ctx.route('**/*', (route) => {
+      const u = route.request().url();
+      return u.startsWith(`http://127.0.0.1:${server.port}`) ? route.continue() : route.abort();
+    });
+    const page = await ctx.newPage();
+    await page.goto(`http://127.0.0.1:${server.port}/index.html${ROOM_HASH}`, { waitUntil: 'load' });
+    await page.waitForFunction(() => window.VDonzI18n);
+    const info = await page.evaluate(() => {
+      const coarse = matchMedia('(pointer: coarse)').matches;
+      const rect = (el) => { const r = el.getBoundingClientRect(); return { w: Math.round(r.width), h: Math.round(r.height) }; };
+      const small = {};
+      for (const el of document.querySelectorAll('.btn, .select')) {
+        // Hidden controls (other views, closed dialog) have no geometry.
+        if (el.getClientRects().length === 0) continue;
+        const r = rect(el);
+        if (r.w < 36 || r.h < 36) small[el.id || el.className] = r;
+      }
+      const head = document.getElementById('chatList')?.querySelector('.chat-head');
+      const msg = document.createElement('div');
+      msg.className = 'chat-msg';
+      msg.innerHTML = '<div class="chat-head"><span class="chat-name">name</span><span>12:00</span><button class="chat-del" type="button">×</button></div>';
+      document.getElementById('chatList').appendChild(msg);
+      const del = msg.querySelector('.chat-del');
+      const delRect = del.getBoundingClientRect();
+      const headAlign = getComputedStyle(msg.querySelector('.chat-head')).alignItems;
+      msg.remove();
+      const sig = document.getElementById('signalSelect');
+      const sigRect = sig.getBoundingClientRect();
+      return {
+        coarse,
+        small,
+        del: { w: Math.round(delRect.width), h: Math.round(delRect.height) },
+        headAlign,
+        sig: { w: Math.round(sigRect.width), clipped: sig.scrollWidth > sig.clientWidth + 1 },
+        rowWidth: sig.parentElement.getBoundingClientRect().width,
+        mono: getComputedStyle(document.getElementById('peerCountLabel')).fontFamily,
+        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    });
+    assert(info.overflow <= 0, `${viewport.width}x${viewport.height} page overflows by ${info.overflow}px`);
+    assert(info.headAlign === 'center', `chat-head align-items is ${info.headAlign}`);
+    if (info.coarse) {
+      assert(Object.keys(info.small).length === 0, `controls below 36px at ${viewport.width}x${viewport.height}: ${JSON.stringify(info.small)}`);
+      assert(info.del.w >= 36 && info.del.h >= 36, `chat delete is ${info.del.w}x${info.del.h} at ${viewport.width}x${viewport.height}`);
+    }
+    assert(info.sig.w <= info.rowWidth + 0.5, `signal select ${info.sig.w}px exceeds its row ${info.rowWidth}px`);
+    assert(/mono/i.test(info.mono), `monospace readout font is ${info.mono}`);
+    await ctx.close();
+  }
+}
+
+async function testModeGridNoOrphan() {
+  const { context, page } = await openPage({ viewport: { width: 768, height: 1024 } });
+  const grid = await page.evaluate(() => {
+    const cards = Array.from(document.querySelectorAll('.mode-grid .mode-card'));
+    const rows = new Map();
+    for (const card of cards) {
+      const top = Math.round(card.getBoundingClientRect().top);
+      rows.set(top, (rows.get(top) || 0) + 1);
+    }
+    return { counts: Array.from(rows.values()), cols: getComputedStyle(document.querySelector('.mode-grid')).gridTemplateColumns };
+  });
+  assert(!(grid.counts.length > 1 && grid.counts[grid.counts.length - 1] === 1),
+    `mode grid orphans one card at 768x1024 (${grid.cols}; rows ${grid.counts.join('+')})`);
+  await context.close();
+}
+
+async function testHeadingStructureAndTitle() {
+  for (const hash of ['', ROOM_HASH]) {
+    const { context, page } = await openPage({ hash });
+    const out = await page.evaluate(() => {
+      const visible = (el) => {
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+      };
+      const heads = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6'))
+        .filter((h) => visible(h) && !h.closest('.hidden'))
+        .map((h) => ({ level: Number(h.tagName[1]), text: (h.textContent || '').trim() }));
+      return {
+        heads,
+        title: document.title,
+        expectedTitle: window.VDonzI18n.t('title.default'),
+        h1Count: document.querySelectorAll('h1').length,
+      };
+    });
+    assert(out.title && out.title.trim(), 'static <title> is empty');
+    assert(out.title === out.expectedTitle, `document title "${out.title}" is not the localized title "${out.expectedTitle}"`);
+    assert(out.h1Count >= 1, `no h1 in document for ${hash || 'home'}`);
+    for (let i = 1; i < out.heads.length; i++) {
+      assert(out.heads[i].level <= out.heads[i - 1].level + 1,
+        `heading level skips ${out.heads[i - 1].level}->${out.heads[i].level} at "${out.heads[i].text}" (${hash || 'home'})`);
+    }
+    await context.close();
+  }
+}
+
+async function testI18nOwnPropertyGuard() {
+  const { context, page } = await openPage();
+  const out = await page.evaluate(() => {
+    const api = window.VDonzI18n;
+    const before = api.getLanguage();
+    const attempted = api.setLanguage('constructor');
+    return {
+      before,
+      attempted,
+      after: api.getLanguage(),
+      ctor: api.t('constructor'),
+      proto: api.t('__proto__'),
+      toStr: api.t('toString'),
+      hasCtor: api.has('constructor'),
+    };
+  });
+  assert(out.attempted === out.before && out.after === out.before,
+    `prototype-like locale changed language ${out.before}->${out.after}`);
+  assert(out.ctor === 'constructor', `t('constructor') resolved to ${out.ctor}`);
+  assert(out.proto === '__proto__', `t('__proto__') resolved to ${out.proto}`);
+  assert(out.toStr === 'toString', `t('toString') resolved to ${out.toStr}`);
+  assert(out.hasCtor === false, 'has() reports an inherited Object member');
+  await context.close();
+}
+
+async function testPillDotShrink() {
+  const { context, page } = await openPage({ viewport: { width: 375, height: 812 } });
+  const dot = await page.evaluate(() => {
+    const pill = document.getElementById('globalStatusPill');
+    // Constrain the pill so the flex row must squeeze its children.
+    pill.style.maxWidth = '140px';
+    document.getElementById('globalStatusText').textContent = 'x'.repeat(120);
+    const r = pill.querySelector('.dot').getBoundingClientRect();
+    return { w: r.width, h: r.height };
+  });
+  assert(Math.round(dot.w) === 6 && Math.round(dot.h) === 6, `.pill .dot shrank to ${dot.w}x${dot.h}`);
+  await context.close();
+}
+
 async function testContrastAA(contrast) {
   for (const theme of ['day', 'night']) {
     const { context, page } = await openPage({ hash: ROOM_HASH, theme });
@@ -423,6 +644,13 @@ async function main() {
     ['touch targets', () => testTouchTargets()],
     ['hover reveals', () => testHoverReveals()],
     ['contrast AA', () => testContrastAA(contrast)],
+    ['theme action + mode roots', () => testThemeActionAndMode()],
+    ['clean exit hash', () => testCleanExitHash()],
+    ['touch geometry', () => testTouchGeometry()],
+    ['mode grid orphan', () => testModeGridNoOrphan()],
+    ['heading structure + title', () => testHeadingStructureAndTitle()],
+    ['i18n own-property guard', () => testI18nOwnPropertyGuard()],
+    ['pill dot shrink', () => testPillDotShrink()],
   ];
   let failed = 0;
   for (const [name, fn] of tests) {

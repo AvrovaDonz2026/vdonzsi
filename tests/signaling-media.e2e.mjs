@@ -159,6 +159,17 @@ function vdsInstrument() {
   window.__vds = V;
   const Orig = window.RTCPeerConnection;
   if (!Orig) return;
+  // Record ctrl channels for targeted reconnect regressions. This is
+  // read-only for the app: the native object and send path are untouched.
+  const origCreateDataChannel = Orig.prototype.createDataChannel;
+  if (typeof origCreateDataChannel === 'function' && !Orig.prototype.__vdsDcRecorded) {
+    Orig.prototype.__vdsDcRecorded = true;
+    Orig.prototype.createDataChannel = function (label, opts) {
+      const dc = origCreateDataChannel.call(this, label, opts);
+      try { (this.__vdsDcs || (this.__vdsDcs = [])).push({ label, dc }); } catch (_) {}
+      return dc;
+    };
+  }
   window.RTCPeerConnection = function (cfg, ...rest) {
     const cleaned = cfg && Array.isArray(cfg.iceServers)
       ? { ...cfg, iceServers: cfg.iceServers.filter((s) => !s || !String((s && s.urls) || '').includes('stun')) }
@@ -554,6 +565,7 @@ async function main() {
       let receivedBeforeApply = null;
       let parkedReadsBeforeApply = 0;
       let fileSha256 = '';
+      let namedFileResults = null;
       const releaseKeepFileGate = async () => {
         try {
           await a.page.evaluate(() => {
@@ -664,6 +676,67 @@ async function main() {
         const wantSha256 = createHash('sha256').update(fileBytes).digest('hex');
         ok(received.length === fileBytes.length && received.equals(fileBytes) && fileSha256 === wantSha256,
           `receiver download mismatch: ${received.length} bytes sha256=${fileSha256}, want ${fileBytes.length} sha256=${wantSha256}`);
+        // Named-file boundaries on the SAME live lanes. Pure dot names are
+        // refused by the sender before any row/meta exists, so no peer has to
+        // reject an already-accepted file. '.env' keeps the existing path
+        // normalization (leading dot dropped) and stays byte-identical.
+        const senderRowCount = () => a.page.locator('.transfer-item').count();
+        const receiverRowCount = () => b.page.locator('.transfer-item').count();
+        const rowsBeforeInvalid = [await senderRowCount(), await receiverRowCount()];
+        for (const name of ['.', '..']) {
+          await a.page.evaluate((dotName) => {
+            const dt = new DataTransfer();
+            dt.items.add(new File(['dot'], dotName, { type: 'text/plain' }));
+            const input = document.getElementById('fileInput');
+            input.files = dt.files;
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+          }, name);
+          await waitFor(() => a.page.evaluate(() =>
+            Array.from(document.querySelectorAll('#toastWrap .toast'))
+              .some((el) => /文件名无效|Invalid file name/i.test(el.textContent || ''))),
+          { label: `pure-dot file name ${JSON.stringify(name)} rejected locally`, timeout: 8000 });
+        }
+        ok(await senderRowCount() === rowsBeforeInvalid[0], 'pure-dot file created a sender transfer row');
+        await b.page.waitForTimeout(150);
+        ok(await receiverRowCount() === rowsBeforeInvalid[1], 'pure-dot file reached a receiver');
+        const dotenvBytes = Buffer.from(`TOKEN_${TOK}=1\n`);
+        await a.page.setInputFiles('#fileInput', { name: '.env', mimeType: 'text/plain', buffer: dotenvBytes });
+        const envRow = b.page.locator('.transfer-item').filter({ hasText: 'env' }).first();
+        await waitFor(() => envRow.evaluate((row) =>
+          /完成|Done/.test(row.textContent || '') && !!row.querySelector('[data-dl]')),
+        { label: '.env transfer completed on B under the existing env name', timeout: 30000 });
+        const [envDownload] = await Promise.all([
+          b.page.waitForEvent('download', {
+            timeout: 25000,
+            // Chromium appends the preferred extension for text/plain when the
+            // sanitized name ("env") has no extension; accept both suggestions.
+            predicate: (d) => d.suggestedFilename() === 'env' || d.suggestedFilename() === 'env.txt',
+          }),
+          envRow.locator('button[data-dl]').click(),
+        ]);
+        const envChunks = [];
+        for await (const chunk of await envDownload.createReadStream()) envChunks.push(Buffer.from(chunk));
+        ok(Buffer.concat(envChunks).equals(dotenvBytes), '.env download bytes changed');
+        const zeroName = `zero-${TOK}.bin`;
+        await a.page.setInputFiles('#fileInput', { name: zeroName, mimeType: 'application/octet-stream', buffer: Buffer.alloc(0) });
+        const zeroRow = b.page.locator('.transfer-item').filter({ hasText: zeroName }).first();
+        await waitFor(() => zeroRow.evaluate((row) =>
+          /完成|Done/.test(row.textContent || '') && !!row.querySelector('[data-dl]')),
+        { label: 'zero-byte file completed on B', timeout: 30000 });
+        const [zeroDownload] = await Promise.all([
+          b.page.waitForEvent('download', { timeout: 25000, predicate: (d) => d.suggestedFilename() === zeroName }),
+          zeroRow.locator('button[data-dl]').click(),
+        ]);
+        const zeroChunks = [];
+        for await (const chunk of await zeroDownload.createReadStream()) zeroChunks.push(Buffer.from(chunk));
+        ok(Buffer.concat(zeroChunks).length === 0, 'zero-byte download was not empty');
+        namedFileResults = {
+          pureDotsRejected: 2,
+          dotenvName: 'env',
+          dotenvDownloadName: envDownload.suggestedFilename(),
+          dotenvBytes: dotenvBytes.length,
+          zeroBytes: 0
+        };
       } finally {
         await releaseKeepFileGate();
       }
@@ -675,7 +748,8 @@ async function main() {
       results.keepEstablished = {
         chat: true, file: true, voiceKept: true, peerCleaned: true,
         filePendingBeforeApply: { parkedReads: parkedReadsBeforeApply, receivedBytes: receivedBeforeApply?.bytes ?? null },
-        fileSha256
+        fileSha256,
+        namedFiles: namedFileResults
       };
       log('keep-established', 'PASS chat/file/voice survived apply; parked mid-flight file completed byte-identically; abrupt peer death cleaned up');
       await a.browser.close();
@@ -757,8 +831,112 @@ async function main() {
       }), { label: 'B shows applied status', timeout: 15000 });
       await b.page.selectOption('#viewQualityBitrate', 'auto');
       await waitFor(() => readMaxBitrate().then((v) => v === baseline), { label: 'restored to push cap', timeout: 15000 });
-      results.viewer = { baseline, requested: 4000000, statusApplied, restored: baseline };
-      log('viewer', `PASS ceiling applied (${statusApplied}) and restored to ${baseline}`);
+      // Capture cancel and concurrency through the real media buttons. A
+      // rejected prompt must leave the active stream's ended handler intact;
+      // superseded concurrent results must be stopped, never adopted.
+      const activeTrackId = await a.page.evaluate(() =>
+        document.querySelector('#tile_local video')?.srcObject?.getVideoTracks()[0]?.id || '');
+      ok(activeTrackId, 'viewer push had no active video track before capture cancel test');
+      await a.page.evaluate(() => {
+        const md = navigator.mediaDevices;
+        const nativeGum = md.getUserMedia.bind(md);
+        const nativeGdm = md.getDisplayMedia?.bind(md);
+        window.__capRestore = () => {
+          Object.defineProperty(md, 'getUserMedia', { configurable: true, value: nativeGum });
+          if (nativeGdm) Object.defineProperty(md, 'getDisplayMedia', { configurable: true, value: nativeGdm });
+        };
+        Object.defineProperty(md, 'getUserMedia', {
+          configurable: true,
+          value: () => Promise.reject(new DOMException('denied', 'NotAllowedError')),
+        });
+        if (nativeGdm) {
+          Object.defineProperty(md, 'getDisplayMedia', {
+            configurable: true,
+            value: () => Promise.reject(new DOMException('denied', 'NotAllowedError')),
+          });
+        }
+      });
+      await a.page.click('#btnStartCam');
+      await waitFor(() => a.page.evaluate((id) => {
+        const video = document.querySelector('#tile_local video');
+        return video?.srcObject?.getVideoTracks()[0]?.id === id && !document.querySelector('#btnStopMedia').disabled;
+      }, activeTrackId), { label: 'canceled camera prompt kept the active stream', timeout: 10000 });
+      await a.page.click('#btnStartScreen');
+      await waitFor(() => a.page.evaluate((id) => {
+        const video = document.querySelector('#tile_local video');
+        return video?.srcObject?.getVideoTracks()[0]?.id === id;
+      }, activeTrackId), { label: 'canceled screen prompt kept the active stream', timeout: 10000 });
+      await a.page.evaluate((id) => {
+        const track = document.querySelector('#tile_local video')?.srcObject?.getVideoTracks()[0];
+        if (track && track.id === id) track.dispatchEvent(new Event('ended'));
+      }, activeTrackId);
+      await waitFor(() => a.page.evaluate(() =>
+        !document.querySelector('#tile_local') && document.querySelector('#btnStopMedia')?.disabled === true),
+      { label: 'active stream ended handler survived canceled prompts', timeout: 10000 });
+      // Concurrent starts: resolve the NEWER request first, then the older.
+      // The older stream must be stopped and never become active.
+      await a.page.evaluate(() => {
+        window.__capRestore();
+        const md = navigator.mediaDevices;
+        const nativeGum = md.getUserMedia.bind(md);
+        const pending = [];
+        window.__capStreams = {};
+        Object.defineProperty(md, 'getUserMedia', {
+          configurable: true,
+          value: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
+        });
+        window.__capPending = pending;
+        window.__capResolve = (index, label) => {
+          const request = pending.splice(index, 1)[0];
+          if (!request) return false;
+          const canvas = document.createElement('canvas');
+          canvas.width = 160;
+          canvas.height = 90;
+          const ctx = canvas.getContext('2d');
+          let frame = 0;
+          const timer = setInterval(() => {
+            ctx.fillStyle = `hsl(${(frame++ * 17) % 360},70%,50%)`;
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+          }, 50);
+          const stream = canvas.captureStream(10);
+          stream.__label = label;
+          stream.__stopTest = () => clearInterval(timer);
+          window.__capStreams[label] = stream;
+          request.resolve(stream);
+          return true;
+        };
+      });
+      await a.page.click('#btnStartCam');
+      await a.page.click('#btnStartCam');
+      await waitFor(() => a.page.evaluate(() => window.__capPending.length >= 2),
+        { label: 'two concurrent camera requests pending', timeout: 10000 });
+      await a.page.evaluate(() => window.__capResolve(1, 'second'));
+      await waitFor(() => a.page.evaluate(() => {
+        const video = document.querySelector('#tile_local video');
+        return video?.srcObject?.__label === 'second';
+      }), { label: 'newest concurrent capture became active', timeout: 10000 });
+      await a.page.evaluate(() => window.__capResolve(0, 'first'));
+      await waitFor(() => a.page.evaluate(() =>
+        window.__capStreams.first.getTracks().every((track) => track.readyState === 'ended')),
+      { label: 'superseded concurrent stream stopped', timeout: 10000 });
+      const concurrent = await a.page.evaluate(() => ({
+        label: document.querySelector('#tile_local video')?.srcObject?.__label || '',
+        tiles: document.querySelectorAll('#tile_local').length,
+      }));
+      ok(concurrent.label === 'second' && concurrent.tiles === 1,
+        `concurrent capture adopted the wrong stream: ${JSON.stringify(concurrent)}`);
+      await a.page.evaluate(() => {
+        const track = document.querySelector('#tile_local video')?.srcObject?.getVideoTracks()[0];
+        if (track) track.dispatchEvent(new Event('ended'));
+      });
+      await waitFor(() => a.page.evaluate(() => !document.querySelector('#tile_local')),
+        { label: 'concurrent active stream ended cleanly', timeout: 10000 });
+      await a.page.evaluate(() => {
+        window.__capRestore();
+        Object.values(window.__capStreams || {}).forEach((stream) => stream.__stopTest?.());
+      });
+      results.viewer = { baseline, requested: 4000000, statusApplied, restored: baseline, captureGuards: { canceled: 2, concurrentAdopted: concurrent.label } };
+      log('viewer', `PASS ceiling applied (${statusApplied}) and restored to ${baseline}; capture cancel/concurrency guarded`);
       await a.browser.close();
       await b.browser.close();
     }
@@ -837,6 +1015,50 @@ async function main() {
       await waitFor(() => micEnabled().then((list) => list.length >= 1 && list.every((e) => e === true)), { label: 'voice mic stays enabled after meeting mute' });
       await a.page.click('#btnToggleMute');
       await waitFor(() => mainAudioState().then((list) => list.length >= 1 && list.every((e) => e === true)), { label: 'meeting unmute re-enables the meeting track' });
+      // Reconnect attempt with a NEW attemptId over the real ctrl channel must
+      // close the stale audio-only PC and answer on a fresh one instead of
+      // reusing the old connection.
+      const voiceOffer = await (async () => {
+        for (const [fromPage, toPage] of [[a.page, b.page], [b.page, a.page]]) {
+          const sdp = await fromPage.evaluate(() => {
+            for (const { pc } of (window.__vds?.pcs || [])) {
+              if (!pc || pc.signalingState === 'closed' || pc.localDescription?.type !== 'offer') continue;
+              const trs = pc.getTransceivers();
+              const audioOnly = trs.length > 0 && trs.every((tr) =>
+                (((tr.receiver && tr.receiver.track) || (tr.sender && tr.sender.track) || {}).kind === 'audio'));
+              if (audioOnly) return pc.localDescription.sdp;
+            }
+            return null;
+          });
+          if (sdp) return { fromPage, toPage, sdp };
+        }
+        return null;
+      })();
+      ok(voiceOffer, 'no voice initiator offer found for stale-attempt replacement');
+      const staleAttempt = 'v_stale_' + randomBytes(4).toString('hex');
+      ok(await voiceOffer.fromPage.evaluate(({ sdp, attemptId }) => {
+        for (const { pc } of (window.__vds?.pcs || [])) {
+          for (const rec of (pc?.__vdsDcs || [])) {
+            if (rec.label === 'ctrl' && rec.dc.readyState === 'open') {
+              rec.dc.send(JSON.stringify({ type: 'voice-offer', attemptId, sdp }));
+              return true;
+            }
+          }
+        }
+        return false;
+      }, { sdp: voiceOffer.sdp, attemptId: staleAttempt }), 'failed to send stale voice offer over ctrl');
+      const replaced = await waitFor(() => voiceOffer.toPage.evaluate(() => {
+        const audioPcs = (window.__vds?.pcs || []).map(({ pc }) => pc).filter((pc) => {
+          if (!pc) return false;
+          const trs = pc.getTransceivers();
+          return trs.length > 0 && trs.every((tr) =>
+            (((tr.receiver && tr.receiver.track) || (tr.sender && tr.sender.track) || {}).kind === 'audio'));
+        });
+        const fresh = audioPcs.some((pc) => pc.signalingState === 'stable'
+          && pc.remoteDescription?.type === 'offer' && pc.localDescription?.type === 'answer');
+        const closed = audioPcs.filter((pc) => pc.signalingState === 'closed').length;
+        return fresh && closed >= 1 ? { fresh, closed } : null;
+      }), { label: 'stale voicePc replaced by a fresh answered connection', timeout: 20000 });
       // Leave voice: the audio-only voice PC goes, the media peer stays, chat works.
       const audioOnlyWhileJoined = await countAudioOnlyPcs();
       await a.page.click('#btnVoiceLeave');
@@ -861,11 +1083,14 @@ async function main() {
       const text = `voice-independent-${TOK}`;
       await sendChat(a.page, text);
       await waitFor(() => chatTexts(b.page).then((list) => list.includes(text)), { label: 'chat still delivered after voice leave', timeout: 20000 });
-      results.voice = { mediaPcsBefore, audioOnlyWhileJoined, audioOnlyAfterLeave: 0, chatAfterLeave: true, separateMicTracks: true, mediaSurvived: mediaAfter[0] };
+      results.voice = { mediaPcsBefore, audioOnlyWhileJoined, audioOnlyAfterLeave: 0, chatAfterLeave: true, separateMicTracks: true, staleReplacement: replaced, mediaSurvived: mediaAfter[0] };
       log('voice', `PASS voice independent of media (audio-only PCs ${audioOnlyWhileJoined} -> 0, media peer kept; separate mic tracks)`);
       await a.browser.close();
       await b.browser.close();
     }
+    // Focused run: `VDS_SIGNALING_CASE=legacy-glare` skips the auto/Tracker
+    // discovery cases below but still executes the legacy-glare regression.
+    const onlyGlare = process.env.VDS_SIGNALING_CASE === 'legacy-glare';
     // ================= auto preference: encrypted before Tracker =================
     // Real local Tracker endpoint patterned on meeting.e2e.mjs's relay: every
     // socket and its parsed messages are recorded, a new peer's real
@@ -923,7 +1148,7 @@ async function main() {
       // evidence expiry are driven deterministically (real sockets/WebRTC are
       // unaffected); the clock advances in small slices only while waiting
       // for a real event so timer-driven app work still runs.
-      {
+      if (!onlyGlare) {
         log('auto', 'encrypted-first: B explicit MQTT, A auto with paused clock');
         trackerSockets.length = 0;
         const room = `auto-${randomBytes(3).toString('hex')}`;
@@ -974,7 +1199,7 @@ async function main() {
       // (b) Solo auto peer, then a Tracker-only peer: the REAL offer/answer
       // handshake on A's own socket, bidirectional chat, and A's own 25s
       // re-announce cycle with refreshed offers while MQTT stays subscribed.
-      {
+      if (!onlyGlare) {
         log('auto', 'solo auto peer: real Tracker handshake + 25s re-announce');
         trackerSockets.length = 0;
         const room = `auto-solo-${randomBytes(3).toString('hex')}`;
@@ -1027,6 +1252,191 @@ async function main() {
           answerOfferId: answer.offer_id, offersBefore, offersAfter: refreshed, mqttSubs: subsAfter
         };
         log('auto', `PASS real Tracker handshake (answer to ${answer.to_peer_id} for ${answer.offer_id}); own offers ${offersBefore} -> ${refreshed}; MQTT subs ${subsAfter}`);
+        await a.browser.close();
+        await b.browser.close();
+      }
+
+      // (c) Legacy tracker glare through normal camera starts. Both local
+      // offers are held until each side has one, then delivered together; the
+      // polite peer must roll back, answer and retry its own track change.
+      {
+        log('legacy-glare', 'held simultaneous camera renegotiations; polite rollback retains tracks');
+        trackerSockets.length = 0;
+        const room = `glare-${randomBytes(3).toString('hex')}`;
+        const a = await createParticipant({ trackerUrl: trackerWs });
+        const b = await createParticipant({ trackerUrl: trackerWs });
+        await enterRoom(a.page, `${baseUrl}#push=${encodeURIComponent(room)}&signal=tracker`);
+        await enterRoom(b.page, `${baseUrl}#push=${encodeURIComponent(room)}&signal=tracker`);
+        await waitFor(() => Promise.all([peerCount(a.page), peerCount(b.page)])
+          .then(([na, nb]) => (na >= 1 && nb >= 1 ? true : null)),
+        { label: 'tracker glare peers connected', timeout: 40000 });
+        const armHold = (page) => page.evaluate(() => {
+          if (!window.__glareGate) {
+            const proto = RTCDataChannel.prototype;
+            const nativeSend = proto.send;
+            const held = [];
+            proto.send = function (data) {
+              if (window.__glareHold && typeof data === 'string' && data.includes('"type":"renegotiate-offer"')) {
+                held.push({ dc: this, data, send: nativeSend });
+                return;
+              }
+              return nativeSend.call(this, data);
+            };
+            window.__glareGate = {
+              count: () => held.length,
+              release() {
+                window.__glareHold = false;
+                const batch = held.splice(0);
+                window.__glareReleased = batch.map(({ data }) => {
+                  try { return JSON.parse(data); } catch { return { raw: data }; }
+                });
+                batch.forEach(({ dc, data, send }) => { try { send.call(dc, data); } catch {} });
+                return batch.length;
+              },
+            };
+          }
+          window.__glareHold = true;
+        });
+        await Promise.all([armHold(a.page), armHold(b.page)]);
+        await Promise.all([a.page.click('#btnStartCam'), b.page.click('#btnStartCam')]);
+        await waitFor(() => Promise.all([a.page, b.page].map((page) => page.evaluate(() => ({
+          held: window.__glareGate?.count() || 0,
+          localOffer: (window.__vds?.pcs || []).some(({ pc }) => pc.signalingState === 'have-local-offer'
+            && pc.getTransceivers().some((tr) => (((tr.receiver && tr.receiver.track) || (tr.sender && tr.sender.track) || {}).kind === 'video'))),
+        })))).then(([sa, sb]) => (sa.held >= 1 && sb.held >= 1 && sa.localOffer && sb.localOffer ? { sa, sb } : null)),
+        { label: 'both legacy local offers held before delivery', timeout: 30000 });
+        await Promise.all([a.page, b.page].map((page) => page.evaluate(() => {
+          window.__glareFrames = [];
+          const proto = RTCDataChannel.prototype;
+          const prev = proto.send;
+          proto.send = function (data) {
+            try {
+              if (this.label === 'ctrl' && typeof data === 'string') {
+                const m = JSON.parse(data);
+                if (m && /^renegotiate-(offer|answer)$/.test(m.type)) {
+                  window.__glareFrames.push({ dir: 'out', type: m.type, pc: this.__ffPc, at: Math.round(performance.now()) });
+                }
+              }
+            } catch {}
+            return prev.call(this, data);
+          };
+        })));
+        const released = await Promise.all([a.page, b.page].map((page) =>
+          page.evaluate(() => window.__glareGate.release())));
+        ok(released.every((n) => n >= 1), `held renegotiation offers not released: ${released}`);
+        const remoteVideoLive = (page) => waitFor(() => page.evaluate(() => {
+          const video = document.querySelector('#videoGrid .video-tile:not(#tile_local) video');
+          return !!(video && video.readyState >= 2 && video.videoWidth > 0);
+        }), { label: 'remote tracker video live after glare', timeout: 40000 });
+        const glareDiag = (page) => page.evaluate(async () => {
+          const video = document.querySelector('#videoGrid .video-tile:not(#tile_local) video');
+          const localVideo = document.querySelector('#tile_local video');
+          return {
+            frames: window.__glareFrames || [],
+            events: (window.__glareReleased || []).map(({ type, sdp } = {}) => ({
+              type,
+              media: sdp ? String(sdp).split(/\r?\n/).filter((line) => /^(m=|a=mid|a=ssrc|a=sendrecv|a=sendonly|a=recvonly|a=inactive|b=)/.test(line)) : [],
+            })),
+            pcs: (window.__vds?.pcs || []).map((entry, idx) => {
+              const pc = entry.pc;
+              return {
+                idx, file: !!entry.__vdsTrace?.hasFileChannel, state: pc.signalingState, connection: pc.connectionState,
+                local: entry.__vdsTrace?.localUfragHash || null,
+                remote: entry.__vdsTrace?.remoteUfragHash || null,
+                channels: (window.__vds?.dataChannels || []).filter((dc) => dc.__ffPc === idx)
+                  .map((dc) => ({ label: dc.label, state: dc.readyState })),
+                transceivers: pc.getTransceivers().map((tr) => ({
+                  mid: tr.mid, direction: tr.direction, current: tr.currentDirection,
+                  senderKind: tr.sender?.track?.kind || null,
+                  senderId: tr.sender?.track?.id || null,
+                  senderLive: tr.sender?.track?.readyState || null,
+                  senderEnabled: tr.sender?.track?.enabled ?? null,
+                  senderMuted: tr.sender?.track?.muted ?? null,
+                  stopped: !!tr.stopped,
+                  senderParams: (() => {
+                    try {
+                      const p = tr.sender.getParameters();
+                      return { encodings: p.encodings || [], codecs: p.codecs || [] };
+                    } catch (e) { return { error: String(e) }; }
+                  })(),
+                  receiverKind: tr.receiver?.track?.kind || null,
+                  receiverId: tr.receiver?.track?.id || null,
+                  receiverLive: tr.receiver?.track?.readyState || null,
+                })),
+              };
+            }),
+            mediaSdp: (window.__vds?.pcs || []).map((entry, idx) => {
+              const pc = entry.pc;
+              if (pc.connectionState !== 'connected' || entry.__vdsTrace?.hasFileChannel) return null;
+              if (!pc.getTransceivers().some((tr) =>
+                (((tr.receiver && tr.receiver.track) || (tr.sender && tr.sender.track) || {}).kind === 'video'))) return null;
+              return {
+                idx,
+                local: pc.localDescription ? { type: pc.localDescription.type, sdp: pc.localDescription.sdp } : null,
+                remote: pc.remoteDescription ? { type: pc.remoteDescription.type, sdp: pc.remoteDescription.sdp } : null,
+              };
+            }).filter(Boolean),
+            stats: await Promise.all((window.__vds?.pcs || []).map(async (entry, idx) => {
+              const rows = [];
+              for (const report of (await entry.pc.getStats()).values()) {
+                if ((report.type === 'inbound-rtp' || report.type === 'outbound-rtp') && report.kind === 'video') {
+                  rows.push({
+                    idx, type: report.type, mid: report.mid || null,
+                    ssrc: report.ssrc || null, codecId: report.codecId || null,
+                    bytes: report.bytesReceived ?? report.bytesSent ?? 0,
+                    packets: report.packetsReceived ?? report.packetsSent ?? 0,
+                    frames: report.framesDecoded ?? report.framesEncoded ?? 0,
+                    keyFrames: report.keyFramesDecoded ?? report.keyFramesEncoded ?? 0,
+                    width: report.frameWidth ?? null,
+                    timestamp: report.timestamp ?? null,
+                  });
+                }
+              }
+              return rows;
+            })).then((x) => x.flat()),
+            video: video ? {
+              readyState: video.readyState, width: video.videoWidth,
+              tracks: video.srcObject ? video.srcObject.getTracks().map((t) => ({ kind: t.kind, id: t.id, state: t.readyState, muted: t.muted })) : [],
+              currentTime: video.currentTime, paused: video.paused,
+            } : null,
+            localVideo: localVideo ? {
+              readyState: localVideo.readyState, width: localVideo.videoWidth,
+              currentTime: localVideo.currentTime, paused: localVideo.paused,
+              tracks: localVideo.srcObject ? localVideo.srcObject.getTracks().map((t) => ({
+                kind: t.kind, id: t.id, state: t.readyState, enabled: t.enabled,
+                muted: t.muted, settings: t.getSettings(),
+              })) : [],
+            } : null,
+          };
+        });
+        try {
+          await Promise.all([remoteVideoLive(a.page), remoteVideoLive(b.page)]);
+        } catch (e) {
+          const [da, db] = await Promise.all([glareDiag(a.page), glareDiag(b.page)]);
+          console.log('GLARE-DIAG', JSON.stringify({ a: da, b: db }));
+          throw e;
+        }
+        const frames = await Promise.all([a.page, b.page].map(async (page) => {
+          const read = () => page.evaluate(() =>
+            document.querySelector('#videoGrid .video-tile:not(#tile_local) video')?.currentTime ?? -1);
+          const t1 = await read();
+          await page.waitForTimeout(900);
+          return { t1, t2: await read() };
+        }));
+        ok(frames.every(({ t1, t2 }) => t2 > t1), `remote video did not advance after glare: ${JSON.stringify(frames)}`);
+        const liveTracks = await Promise.all([a.page, b.page].map((page) => page.evaluate(() => {
+          let live = 0;
+          for (const { pc } of (window.__vds?.pcs || [])) {
+            if (!pc || pc.signalingState === 'closed') continue;
+            for (const sender of pc.getSenders()) {
+              if (sender.track?.kind === 'video' && sender.track.readyState === 'live') live++;
+            }
+          }
+          return live;
+        })));
+        ok(liveTracks.every((n) => n >= 1), `local video sender lost after glare: ${liveTracks}`);
+        results.glare = { released, frames, liveTracks };
+        log('legacy-glare', `PASS polite rollback/retry retained local tracks (released ${released.join('/')}, live ${liveTracks.join('/')})`);
         await a.browser.close();
         await b.browser.close();
       }

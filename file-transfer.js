@@ -78,6 +78,10 @@ export function readFileFramePayload(buffer, header, size, totalChunks) {
 export function sanitizeIncomingFileName(raw) {
   if (typeof raw !== 'string') return '';
   const base = raw.split(/[\\/]/).pop() || '';
+  // Pure dot runs ('.', '..', '...') are not usable basenames; reject them
+  // before trimming below rather than relying on the later empty result.
+  // '.env' is not a pure dot run and keeps the existing normalization (env).
+  if (!base || /^\.+$/.test(base)) return '';
   // Strip control chars AND bidi overrides/isolates: a spoofed
   // RTL-override name renders misleadingly in the file list.
   // eslint-disable-next-line no-misleading-character-class

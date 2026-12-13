@@ -228,6 +228,7 @@
       'file.send.aborted': '发送中断：{name}',
       'file.not.ready': '并发文件通道尚未就绪，请等待 P2P 连接完成',
       'file.too.large': '文件过大，超过 512 MB 接收上限，已跳过',
+      'file.name.invalid': '文件名无效，已跳过',
       // Chat (encrypted IndexedDB history; live-only fan-out)
       'chat.title': '房间聊天',
       'chat.empty': '暂无消息。发送第一条消息吧。',
@@ -381,7 +382,8 @@
       'copy.failed': '复制失败，请手动选中复制',
       'copy.label': '已复制',
       // Misc
-      'title.default': 'v.donz.si — 纯静态 WebRTC 视频与文件快传'
+      'title.default': 'v.donz.si — 纯静态 WebRTC 视频与文件快传',
+      'studio.h1': '视频房与文件快传'
     },
     'en': {
       // Topbar
@@ -599,6 +601,7 @@
       'file.send.aborted': 'Send interrupted: {name}',
       'file.not.ready': 'File lanes are not ready yet; wait for the P2P connection',
       'file.too.large': 'File too large — over the 512 MB receive cap, skipped',
+      'file.name.invalid': 'Invalid file name — skipped',
       // Chat (encrypted IndexedDB history; live-only fan-out)
       'chat.title': 'Room chat',
       'chat.empty': 'No messages yet. Send the first one.',
@@ -751,16 +754,23 @@
       'copy.failed': 'Copy failed — select and copy manually',
       'copy.label': 'Copied',
       // Misc
-      'title.default': 'v.donz.si — pure-static WebRTC video & file transfer'
+      'title.default': 'v.donz.si — pure-static WebRTC video & file transfer',
+      'studio.h1': 'Video rooms and file sharing'
     }
   };
+
+  // Own-property dictionary lookup: a locale-like key such as 'constructor'
+  // or '__proto__' must never resolve to an inherited Object member.
+  function dictFor(locale) {
+    return typeof locale === 'string' && Object.prototype.hasOwnProperty.call(DICT, locale) ? DICT[locale] : null;
+  }
 
   let current = DEFAULT_LOCALE;
 
   function storedPreference() {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
-      if (LOCALES.includes(saved)) return saved;
+      if (LOCALES.includes(saved) && dictFor(saved)) return saved;
     } catch (_) {}
     return '';
   }
@@ -772,7 +782,7 @@
     for (const raw of langs) {
       const tag = String(raw || '').toLowerCase();
       if (tag === 'zh-cn' || tag === 'zh-hans' || tag.startsWith('zh-hans-')) return 'zh-CN';
-      if (LOCALES.includes(tag)) return tag;
+      if (LOCALES.includes(tag) && dictFor(tag)) return tag;
       if (tag.startsWith('zh')) return 'zh-CN';
       if (tag.startsWith('en')) return 'en';
     }
@@ -791,14 +801,17 @@
   }
 
   function t(key, args) {
-    const dict = DICT[current] || DICT[DEFAULT_LOCALE];
+    const dict = dictFor(current) || dictFor(DEFAULT_LOCALE);
     const value = Object.prototype.hasOwnProperty.call(dict, key) ? dict[key] : undefined;
-    const fallback = value !== undefined ? value : (DICT[DEFAULT_LOCALE][key] || key);
+    const defaultValue = DICT[DEFAULT_LOCALE][key];
+    const fallback = value !== undefined ? value
+      : (Object.prototype.hasOwnProperty.call(DICT[DEFAULT_LOCALE], key) ? defaultValue : key);
     return fmt(fallback, args);
   }
 
   function has(key) {
-    return Object.prototype.hasOwnProperty.call(DICT[current] || {}, key) ||
+    const dict = dictFor(current);
+    return (dict ? Object.prototype.hasOwnProperty.call(dict, key) : false) ||
       Object.prototype.hasOwnProperty.call(DICT[DEFAULT_LOCALE], key);
   }
 
