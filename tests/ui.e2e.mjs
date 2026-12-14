@@ -552,6 +552,17 @@ async function testThemeActionAndMode() {
 async function testCleanExitHash() {
   const { context, page } = await openPage({ hash: '#view=ui-clean-room&signal=manual&clean=1' });
   assert(await page.evaluate(() => document.body.classList.contains('obs-clean')), 'clean=1 did not enter clean mode');
+  // Hidden HUD takes no pointer hits (--hud-chip pointer-events:none in
+  // obs-clean); park outside, assert invisibility + fall-through, hover to reveal.
+  await page.mouse.move(-1, -1);
+  await page.waitForFunction(() => getComputedStyle(document.querySelector('.stage-hud')).opacity === '0');
+  const hiddenHit = await page.evaluate(() => {
+    const exit = document.getElementById('exitCleanBtn');
+    const r = exit.getBoundingClientRect();
+    return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) !== exit;
+  });
+  assert(hiddenHit, 'hidden exit still hit-tests');
+  await page.locator('#videoStage').hover();
   await page.click('#exitCleanBtn');
   await page.waitForFunction(() => !document.body.classList.contains('obs-clean'));
   const after = await page.evaluate(() => ({
