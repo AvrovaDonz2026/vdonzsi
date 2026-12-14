@@ -593,8 +593,12 @@ async function openRoomDetails(page) {
 }
 async function showRoomMedia(page) {
   const panel = page.locator('#roomMediaPanel');
-  // Media auto-opens for push/view and is only hidden in file mode; toggle
-  // only when genuinely hidden, never strand controls by closing it.
+  // Media auto-opens for push/view at room entry (resetConversationUi) and
+  // stays hidden for file mode; the header button toggles it. Wait for the
+  // room to actually enter first: probing visibility during the async
+  // entry (before enterMode runs) reads the pre-entry hidden panel and a
+  // blind click then toggles the just-auto-opened panel back shut.
+  await page.waitForSelector('#roomMediaBtn', { state: 'visible', timeout: 30000 });
   if (await panel.isVisible().catch(() => false)) return;
   await page.click('#roomMediaBtn');
   await panel.waitFor({ state: 'visible', timeout: 20000 });
@@ -3515,6 +3519,10 @@ try {
     await enter(d.page, url('push', room), `D19b-${TOK}`);
     await enter(l.page, url('view', room), `L19b-${TOK}`);
     await waitNumber(d.page, '#peerCountLabel', 1, 'O19b live donor paired');
+    // Same readiness gate as O19/O18: chat attachment sends silently drop
+    // until the peer's chat-hello landed and its file lanes are open, so
+    // wait for all four ready lanes before sending the fixture.
+    await waitNumber(d.page, '#fileChannelStatus', 4, 'O19b donor has four ready lanes');
     await d.page.fill('#chatInput', cap);
     await d.page.setInputFiles('#chatFileInput', { name, mimeType: 'application/octet-stream', buffer: fixture });
     await until(async () => {
