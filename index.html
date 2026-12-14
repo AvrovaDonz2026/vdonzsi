@@ -63,8 +63,19 @@
           <option value="manual" data-i18n="signal.manual">信令：手动码（离线 QR）</option>
         </select>
         <button class="btn btn-sm" id="copyRoomBtn" data-i18n="room.copy">复制密钥</button>
+        <button class="btn btn-sm" id="saveRoomBtn" data-i18n="saved.add">保存房间</button>
       </div>
     </div>
+
+    <!-- Saved rooms: room IDs only, persisted locally. One room is active at
+         a time; opening an entry switches the single room lifecycle. -->
+    <section class="room-box saved-rooms-box" id="savedRoomsSection" aria-labelledby="savedRoomsTitle">
+      <div class="room-box-label">
+        <span id="savedRoomsTitle" data-i18n="saved.title">已保存房间</span>
+        <span class="saved-rooms-hint" data-i18n="saved.hint">同一标签页一次只进入一个房间</span>
+      </div>
+      <div class="saved-room-list" id="savedRoomList"></div>
+    </section>
 
     <div class="mode-grid">
       <div class="mode-card">

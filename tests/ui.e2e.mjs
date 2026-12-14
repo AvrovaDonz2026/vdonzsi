@@ -30,8 +30,9 @@
 //      <title> is not empty and is localized by i18n.
 //  13. .pill .dot keeps its 6px size when the label is long.
 //  14. Conversation-first navigation: left session list + title on desktop,
-//      single-pane reachability on mobile, and the list is session-only
-//      (no raw room key is written to localStorage).
+//      single-pane reachability on mobile; the saved-room list persists room
+//      IDs only (validated on load), survives reload, opens with its saved
+//      signaling method, and keeps exactly one active room.
 //  15. Room details drawer: closed by default, auto-opens for manual rooms,
 //      toggles via the header button and its close button, stays a sidebar
 //      beside the visible chat on desktop, and holds invite links/members.
@@ -41,7 +42,7 @@
 //      route; meeting and viewer stay secondary.
 //  18. Same-room mode switch (file -> push -> view) keeps one session and
 //      swaps the media controls; locale switches re-label the conversation
-//      chrome. Recent rooms keep raw keys in memory only.
+//      chrome.
 //  19. Sending always jumps to the latest message; a re-render (locale
 //      switch) while scrolled away keeps the reading position, and the
 //      required #chatJumpLatestBtn exists, is labelled, and clicking it
@@ -818,20 +819,167 @@ async function testConversationNavigation() {
   }
 }
 
-async function testRecentRoomsSessionOnly() {
+async function testSavedRoomsPersistReopenSwitch() {
+  const KEY = 'v_donz_si_saved_rooms_v1';
   const { context, page } = await openPage({ hash: '#file=ui-nav-a-room&signal=manual' });
   await page.waitForFunction(() => document.querySelectorAll('#conversationList > *').length >= 1);
   const afterA = await page.locator('#conversationList > *').count();
   await page.evaluate(() => { window.location.hash = '#file=ui-nav-b-room&signal=manual'; });
   await page.waitForFunction((n) => document.querySelectorAll('#conversationList > *').length > n, afterA, { timeout: 5000 });
+  // Entering rooms saves them: only room ID + route metadata, never content.
+  const stored = await page.evaluate((k) => JSON.parse(localStorage.getItem(k) || '[]'), KEY);
+  assert(stored.length === 2, `expected 2 saved rooms, got ${stored.length}`);
+  assert(stored.every((r) => Object.keys(r).sort().join(',') === 'mode,roomId,signal,ts'),
+    `saved entries carry unexpected fields: ${JSON.stringify(stored)}`);
+  assert(stored[0].roomId === 'ui-nav-b-room' && stored[0].mode === 'file' && stored[0].signal === 'manual',
+    `newest room not first/normalized: ${JSON.stringify(stored[0])}`);
+
   // Selecting another listed session stays on the single-room lifecycle:
   // the studio remains up and exactly this one room is active.
   await page.locator('#conversationList > *').first().click();
   await page.waitForFunction(() => !document.getElementById('studioView').classList.contains('hidden'));
-  const stored = await page.evaluate(() =>
-    Object.keys(localStorage).map((k) => `${k}=${localStorage.getItem(k)}`).join('\n'));
-  assert(!stored.includes('ui-nav-a-room') && !stored.includes('ui-nav-b-room'),
-    'raw room key written to localStorage (recent list must stay session-only)');
+
+  // Reopen the page: the saved list survives and a room can be entered from
+  // the landing list, preserving the entry's signaling method.
+  await page.goto(`http://127.0.0.1:${server.port}/index.html`, { waitUntil: 'load' });
+  await page.waitForFunction(() => document.querySelectorAll('#savedRoomList .saved-room').length === 2);
+  const rows = await page.evaluate(() => Array.from(document.querySelectorAll('#savedRoomList .saved-room'))
+    .map((el) => el.getAttribute('data-room-id')));
+  assert(rows.includes('ui-nav-a-room') && rows.includes('ui-nav-b-room'),
+    `saved rooms missing after reload: ${rows.join(',')}`);
+  await page.locator('#savedRoomList .saved-room[data-room-id="ui-nav-a-room"] .saved-room-open').click();
+  await page.waitForFunction(() => !document.getElementById('studioView').classList.contains('hidden'));
+  const active = await page.evaluate(() => ({
+    hash: decodeURIComponent(window.location.hash),
+    studio: !document.getElementById('studioView').classList.contains('hidden'),
+  }));
+  assert(active.hash.includes('ui-nav-a-room') && active.hash.includes('signal=manual'),
+    `saved-room open did not preserve room/signal: ${active.hash}`);
+  assert(active.studio, 'saved-room open did not enter the studio');
+  // Still one active room: switching rooms leaves the previous one.
+  await page.evaluate(() => { window.location.hash = '#file=ui-nav-b-room&signal=manual'; });
+  await page.waitForFunction(() => decodeURIComponent(window.location.hash).includes('ui-nav-b-room'));
+  const single = await page.evaluate(() => ({
+    sessions: document.querySelectorAll('#conversationList > *').length,
+    active: document.querySelectorAll('#conversationList [aria-current="true"]').length,
+  }));
+  assert(single.sessions === 2 && single.active === 1,
+    `multiple live rooms claimed (sessions ${single.sessions}, active ${single.active})`);
+
+  // Remove is local and persists across reloads.
+  await page.goto(`http://127.0.0.1:${server.port}/index.html`, { waitUntil: 'load' });
+  await page.waitForFunction(() => document.querySelectorAll('#savedRoomList .saved-room').length === 2);
+  await page.locator('#savedRoomList .saved-room[data-room-id="ui-nav-a-room"] .saved-room-remove').click();
+  await page.waitForFunction(() => document.querySelectorAll('#savedRoomList .saved-room').length === 1);
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForFunction(() => document.querySelectorAll('#savedRoomList .saved-room').length === 1);
+  const left = await page.evaluate((k) => JSON.parse(localStorage.getItem(k) || '[]').map((r) => r.roomId), KEY);
+  assert(left.length === 1 && left[0] === 'ui-nav-b-room', `remove did not persist: ${left.join(',')}`);
+
+  // Tampered entries are normalized or dropped on load. Startup must NOT
+  // write a cleaned list back (that would race another tab's additions), so
+  // storage keeps the raw value until a real mutation re-reads and commits.
+  const TAMPERED = JSON.stringify([
+    { roomId: 'UI-Nav C_Room', mode: 'bogus', signal: 'bogus', ts: 'x', extra: 'secret' },
+    { roomId: '', mode: 'file' },
+  ]);
+  await page.evaluate(([k, v]) => localStorage.setItem(k, v), [KEY, TAMPERED]);
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForFunction(() => document.querySelectorAll('#savedRoomList .saved-room').length === 1);
+  assert(await page.evaluate((k) => localStorage.getItem(k), KEY) === TAMPERED,
+    'startup rewrote the saved-room list (must be read-only until a mutation)');
+  // The next mutation re-reads storage, sanitizes it and commits: the invalid
+  // entry is gone, the normalized one is kept and gains no extra fields.
+  await page.fill('#roomInput', 'ui-nav-d-room');
+  await page.click('#saveRoomBtn');
+  await page.waitForFunction((k) => (JSON.parse(localStorage.getItem(k) || '[]'))
+    .some((r) => r.roomId === 'ui-nav-d-room'), KEY);
+  const cleaned = await page.evaluate((k) => JSON.parse(localStorage.getItem(k) || '[]'), KEY);
+  assert(cleaned.length === 2 && cleaned[0].roomId === 'ui-nav-d-room'
+    && cleaned[1].roomId === 'ui-nav-c-room' && cleaned[1].mode === 'file'
+    && cleaned[1].signal === 'tracker' && cleaned[1].ts === 0 && !('extra' in cleaned[1]),
+    `tampered saved room not sanitized on mutation: ${JSON.stringify(cleaned)}`);
+
+  // Simultaneous rooms: each saved room opened in its OWN tab stays active
+  // there (one room per tab, several tabs at once). No signaling needed.
+  // The FIRST room is opened from the in-room conversation list (same ↗
+  // affordance as the lobby), the second from the lobby.
+  await page.evaluate((k) => localStorage.setItem(k, JSON.stringify([
+    { roomId: 'ui-tab-a-room', mode: 'file', signal: 'manual', ts: 1 },
+    { roomId: 'ui-tab-b-room', mode: 'file', signal: 'manual', ts: 2 },
+  ])), KEY);
+  await page.goto(`http://127.0.0.1:${server.port}/index.html#file=ui-tab-a-room&signal=manual`, { waitUntil: 'load' });
+  await page.waitForFunction(() => document.querySelectorAll('#conversationList .conversation-row').length === 2);
+  const inRoomTab = page.locator('#conversationList .conversation-row[data-room-id="ui-tab-b-room"] [data-newtab-room-id]');
+  assert(await inRoomTab.count() === 1, 'in-room conversation list has no new-tab action');
+  let popupPromise = context.waitForEvent('page');
+  await inRoomTab.click();
+  let popup = await popupPromise;
+  await popup.waitForLoadState('load');
+  await popup.waitForFunction(() => !document.getElementById('studioView').classList.contains('hidden'));
+  // Opening in a new tab never changes THIS tab's active room.
+  const thisTab = await page.evaluate(() => ({
+    hash: decodeURIComponent(window.location.hash),
+    studio: !document.getElementById('studioView').classList.contains('hidden'),
+  }));
+  assert(thisTab.hash.includes('ui-tab-a-room') && thisTab.studio,
+    `new-tab action disturbed the active room: ${JSON.stringify(thisTab)}`);
+  // Back to the lobby for the second room, then open it from the saved list.
+  await page.evaluate(() => { window.location.hash = ''; });
+  await page.waitForFunction(() => !document.getElementById('landingView').classList.contains('hidden'));
+  popupPromise = context.waitForEvent('page');
+  await page.locator('#savedRoomList .saved-room[data-room-id="ui-tab-a-room"] .saved-room-newtab').click();
+  popup = await popupPromise;
+  await popup.waitForLoadState('load');
+  await popup.waitForFunction(() => !document.getElementById('studioView').classList.contains('hidden'));
+  // Both popups remain live at the same time, each with its own room hash and
+  // exactly one active room in its list.
+  assert(context.pages().length === 3, `expected 3 pages (main + 2 rooms), got ${context.pages().length}`);
+  const tabs = [];
+  for (const p of context.pages().slice(1)) {
+    tabs.push(await p.evaluate(() => ({
+      hash: decodeURIComponent(window.location.hash),
+      studio: !document.getElementById('studioView').classList.contains('hidden'),
+      active: document.querySelectorAll('#conversationList [aria-current="true"]').length,
+      identity: document.getElementById('roomIdentityValue').textContent,
+    })));
+  }
+  const hashes = tabs.map((t) => t.hash).join('|');
+  assert(tabs.every((t) => t.studio && t.active === 1), `a room tab is not live: ${JSON.stringify(tabs)}`);
+  assert(hashes.includes('ui-tab-a-room') && hashes.includes('ui-tab-b-room'),
+    `both room hashes not active simultaneously: ${hashes}`);
+  assert(new Set(tabs.map((t) => t.identity)).size === 2, `room tabs share one room identity: ${tabs.map((t) => t.identity)}`);
+
+  // Cross-tab removal: removing a room in the lobby tab syncs to the other
+  // tab's lists but never ends its ACTIVE session (no leave, same hash).
+  const roomTab = context.pages()[1];
+  const before = await roomTab.evaluate(() => ({
+    hash: window.location.hash,
+    identity: document.getElementById('roomIdentityValue').textContent,
+    rows: document.querySelectorAll('#conversationList .conversation-row').length,
+  }));
+  await page.locator('#savedRoomList .saved-room[data-room-id="ui-tab-b-room"] .saved-room-remove').click();
+  await page.waitForFunction(() => document.querySelectorAll('#savedRoomList .saved-room').length === 1);
+  const removedRoom = before.identity === 'ui-tab-b-room' ? 'ui-tab-b-room' : 'ui-tab-a-room';
+  await roomTab.waitForFunction((room) => !Array.from(document.querySelectorAll('#conversationList .conversation-row'))
+    .some((el) => el.getAttribute('data-room-id') === room), removedRoom, { timeout: 5000 });
+  const after = await roomTab.evaluate(() => ({
+    hash: window.location.hash,
+    identity: document.getElementById('roomIdentityValue').textContent,
+    studio: !document.getElementById('studioView').classList.contains('hidden'),
+    rows: document.querySelectorAll('#conversationList .conversation-row').length,
+  }));
+  assert(after.hash === before.hash && after.identity === before.identity,
+    `cross-tab removal changed the active room: ${JSON.stringify({ before, after })}`);
+  assert(after.studio, 'cross-tab removal ended the active room session');
+  assert(after.rows === before.rows - 1, `cross-tab removal not synced (${before.rows} -> ${after.rows})`);
+  // A mutation after the removal must not resurrect it: the removed entry
+  // stays gone even when this tab enters another room.
+  await roomTab.evaluate(() => { window.location.hash = '#file=ui-tab-c-room&signal=manual'; });
+  await roomTab.waitForFunction(() => decodeURIComponent(window.location.hash).includes('ui-tab-c-room'));
+  const resurrect = await roomTab.evaluate((k) => JSON.parse(localStorage.getItem(k) || '[]').map((r) => r.roomId), KEY);
+  assert(!resurrect.includes('ui-tab-b-room') && resurrect.includes('ui-tab-a-room') && resurrect.includes('ui-tab-c-room'),
+    `removed room restored or new room lost: ${resurrect.join(',')}`);
   await context.close();
 }
 
@@ -1048,7 +1196,7 @@ async function main() {
     ['pill dot shrink', () => testPillDotShrink()],
     ['landing primary action', () => testLandingPrimaryAction()],
     ['conversation navigation', () => testConversationNavigation()],
-    ['recent rooms session-only', () => testRecentRoomsSessionOnly()],
+    ['saved rooms persist/reopen/switch', () => testSavedRoomsPersistReopenSwitch()],
     ['room details panel', () => testRoomDetailsPanel()],
     ['room media toggle', () => testRoomMediaToggle()],
     ['same-room mode switch + locale', () => testSameRoomModeSwitchAndLocale()],

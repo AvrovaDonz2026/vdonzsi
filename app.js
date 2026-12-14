@@ -65,6 +65,11 @@ import {
       const STORAGE_KEY_MQTT = 'v_donz_si_mqtt_v1';
       const STORAGE_KEY_NOSTR = 'v_donz_si_nostr_v1';
       const DISPLAY_NAME_STORAGE_KEY = 'v_donz_si_display_name_v1';
+      // Saved rooms: room ID + mode + signaling method + last-entry time, this
+      // browser only. The room key IS the credential, so nothing else is kept
+      // and nothing is synced; one room is active at a time in this tab.
+      const SAVED_ROOMS_STORAGE_KEY = 'v_donz_si_saved_rooms_v1';
+      const SAVED_ROOMS_MAX = 8;
       const CHAT_TEXT_MAX_CODEPOINTS = 2000;
       const CHAT_NAME_MAX_CODEPOINTS = 24;
       const CHAT_CAPABILITY = 'chat-v1';
@@ -131,8 +136,8 @@ import {
         cleanMode: false,
         roomId: '',
         // Conversation-first UI is pure presentation: media pane visibility,
-        // details drawer, mobile pane and session-only recent rooms. None of
-        // it feeds signaling/media/chat state.
+        // details drawer, mobile pane and the saved-room list (localStorage;
+        // only the ACTIVE entry feeds signaling/media/chat state).
         roomUi: {
           mediaVisible: false, mediaUserChoice: false, detailsOpen: false,
           mobilePane: 'chat', recentRooms: [], unread: 0,
@@ -221,6 +226,8 @@ import {
         landingView: $('landingView'),
         studioView: $('studioView'),
         roomInput: $('roomInput'),
+        saveRoomBtn: $('saveRoomBtn'),
+        savedRoomList: $('savedRoomList'),
         regenRoomBtn: $('regenRoomBtn'),
         copyRoomBtn: $('copyRoomBtn'),
         startPushBtn: $('startPushBtn'),
@@ -539,6 +546,7 @@ import {
         setMediaButtonStates();
         renderConversationIdentity();
         renderRoomMembers();
+        renderSavedRooms();
         updateMediaButton();
         updateChatJump();
       }
@@ -9311,11 +9319,197 @@ import {
       // or half-bound sessions are not "online". #peerCountLabel keeps its
       // existing remote-peer meaning for the technical readout.
       function onlineMemberCount() { return openCtrlSessions().length + 1; }
+      // ---------- saved rooms (localStorage; room IDs only, never synced) ----------
+      // The persisted list IS the list the conversation nav renders: one entry
+      // per room (latest mode/signal/time), newest first, capped. Only the room
+      // ID and route metadata are stored — no messages, no invite URLs. One
+      // room is active per tab; opening an entry runs the normal leave/enter
+      // lifecycle, so there are never two live sessions.
+      function sanitizeSavedRoom(entry) {
+        if (!entry || typeof entry !== 'object') return null;
+        const roomId = normalizeRoomToken(entry.roomId);
+        if (!roomId) return null;
+        const mode = entry.mode === 'push' || entry.mode === 'view' || entry.mode === 'file' ? entry.mode : 'file';
+        const signal = entry.signal === AUTO_METHOD || SIGNAL_METHODS.includes(entry.signal) ? entry.signal : 'tracker';
+        const ts = Number.isFinite(entry.ts) && entry.ts > 0 ? entry.ts : 0;
+        return { roomId, mode, signal, ts };
+      }
+      function savedRoomsFromStorage() {
+        let raw = null;
+        try { raw = localStorage.getItem(SAVED_ROOMS_STORAGE_KEY); } catch (_) { return []; }
+        if (!raw) return [];
+        let parsed = null;
+        try { parsed = JSON.parse(raw); } catch (_) { return []; }
+        if (!Array.isArray(parsed)) return [];
+        const seen = new Set();
+        const out = [];
+        for (const entry of parsed) {
+          const clean = sanitizeSavedRoom(entry);
+          if (!clean || seen.has(clean.roomId)) continue;
+          seen.add(clean.roomId);
+          out.push(clean);
+          if (out.length >= SAVED_ROOMS_MAX) break;
+        }
+        return out;
+      }
+      function savedRoomEntry(roomId) {
+        const id = normalizeRoomToken(roomId);
+        return state.roomUi.recentRooms.find((r) => r.roomId === id) || null;
+      }
+      // Persist, then adopt in memory. Returns false when the browser refuses
+      // storage; the list still updates for this session (never fake success).
+      function commitSavedRooms(list) {
+        const capped = list.slice(0, SAVED_ROOMS_MAX);
+        let stored = true;
+        try { localStorage.setItem(SAVED_ROOMS_STORAGE_KEY, JSON.stringify(capped)); } catch (_) { stored = false; }
+        state.roomUi.recentRooms = capped;
+        renderSavedRooms();
+        renderConversationList();
+        return stored;
+      }
+      // Every mutation starts from the CURRENT stored list (another tab may
+      // have added or removed entries since this tab last rendered), applies
+      // the change, and only then commits. This never resurrects a room that
+      // was removed elsewhere and never drops a room added elsewhere.
+      function mutateSavedRooms(mutator) {
+        const latest = savedRoomsFromStorage();
+        const next = mutator(latest.map((r) => ({ ...r })));
+        return commitSavedRooms(next);
+      }
+      // Cross-tab sync: another tab wrote/removed the list. Re-read and adopt
+      // it; the ACTIVE room session in this tab is untouched (its hash,
+      // signaling and peers do not depend on the saved list).
+      function adoptStoredSavedRooms() {
+        const latest = savedRoomsFromStorage();
+        const current = JSON.stringify(state.roomUi.recentRooms);
+        if (JSON.stringify(latest) === current) return;
+        state.roomUi.recentRooms = latest;
+        renderSavedRooms();
+        renderConversationList();
+      }
+      function formatSavedRoomTime(ts) {
+        if (!ts) return '';
+        try {
+          return new Intl.DateTimeFormat(window.VDonzI18n.getLanguage(), { dateStyle: 'short', timeStyle: 'short' }).format(new Date(ts));
+        } catch (_) { return new Date(ts).toLocaleString(); }
+      }
+      function signalMethodLabel(method) {
+        const opt = els.signalSelect && Array.from(els.signalSelect.options).find((o) => o.value === method);
+        return opt ? opt.textContent.trim() : method;
+      }
+      function renderSavedRooms() {
+        const list = els.savedRoomList;
+        if (!list) return;
+        list.replaceChildren();
+        if (!state.roomUi.recentRooms.length) {
+          const empty = document.createElement('div');
+          empty.className = 'saved-room-empty';
+          empty.textContent = t('saved.empty');
+          list.appendChild(empty);
+          return;
+        }
+        state.roomUi.recentRooms.forEach((entry) => {
+          const row = document.createElement('div');
+          row.className = 'saved-room';
+          row.dataset.roomId = entry.roomId;
+          const open = document.createElement('button');
+          open.type = 'button';
+          open.className = 'saved-room-open';
+          open.title = entry.roomId;
+          open.setAttribute('aria-label', t('saved.open') + ' ' + shortRoomLabel(entry.roomId));
+          const top = document.createElement('span');
+          top.className = 'saved-room-top';
+          const label = document.createElement('span');
+          label.className = 'saved-room-label';
+          label.textContent = shortRoomLabel(entry.roomId);
+          const mode = document.createElement('span');
+          mode.className = 'saved-room-mode';
+          mode.textContent = modeLabel(entry.mode);
+          top.append(label, mode);
+          const sub = document.createElement('span');
+          sub.className = 'saved-room-sub';
+          const bits = [signalMethodLabel(entry.signal)];
+          const when = formatSavedRoomTime(entry.ts);
+          if (when) bits.push(t('saved.when', { time: when }));
+          sub.textContent = bits.join(' · ');
+          open.append(top, sub);
+          const newTab = document.createElement('button');
+          newTab.type = 'button';
+          newTab.className = 'saved-room-newtab';
+          newTab.dataset.newtabRoomId = entry.roomId;
+          newTab.setAttribute('aria-label', t('saved.openTab') + ' ' + shortRoomLabel(entry.roomId));
+          newTab.title = t('saved.openTab');
+          newTab.textContent = '↗';
+          const remove = document.createElement('button');
+          remove.type = 'button';
+          remove.className = 'saved-room-remove';
+          remove.dataset.removeRoomId = entry.roomId;
+          remove.setAttribute('aria-label', t('saved.remove') + ' ' + shortRoomLabel(entry.roomId));
+          remove.title = t('saved.remove');
+          remove.textContent = '×';
+          row.append(open, newTab, remove);
+          list.appendChild(row);
+        });
+      }
+      function saveRoomFromInput() {
+        const roomId = normalizeRoomToken(els.roomInput.value);
+        if (!roomId) { showToast(t('room.need'), 'err'); return; }
+        if (savedRoomEntry(roomId)) { showToast(t('saved.duplicate'), 'warn'); return; }
+        const selected = els.signalSelect.value;
+        const signal = selected === AUTO_METHOD || SIGNAL_METHODS.includes(selected) ? selected : 'tracker';
+        const entry = { roomId, mode: 'file', signal, ts: Date.now() };
+        let added = false;
+        const stored = mutateSavedRooms((list) => {
+          if (list.some((r) => r.roomId === roomId)) return list;
+          added = true;
+          return [entry, ...list];
+        });
+        if (!stored) { showToast(t('saved.storage.failed'), 'err'); return; }
+        if (!added) { showToast(t('saved.duplicate'), 'warn'); return; }
+        els.roomInput.value = roomId;
+        showToast(t('saved.added'), 'ok');
+      }
+      function removeSavedRoom(roomId) {
+        const id = normalizeRoomToken(roomId);
+        let removed = false;
+        const stored = mutateSavedRooms((list) => {
+          const next = list.filter((r) => r.roomId !== id);
+          removed = next.length !== list.length;
+          return next;
+        });
+        if (!stored) { showToast(t('saved.storage.failed'), 'err'); return; }
+        if (removed) showToast(t('saved.removed'), 'ok');
+      }
+      function savedRoomHash(entry) {
+        return `${entry.mode}=${encodeURIComponent(entry.roomId)}&signal=${encodeURIComponent(entry.signal)}`;
+      }
+      function openSavedRoom(roomId) {
+        const entry = savedRoomEntry(roomId);
+        if (!entry) return;
+        window.location.hash = savedRoomHash(entry);
+      }
+      // Each tab runs ONE active room. Opening a saved room in a new tab is
+      // therefore how several rooms stay live at once: every tab is an
+      // independent room session with its own signaling and WebRTC state.
+      function openSavedRoomInNewTab(roomId) {
+        const entry = savedRoomEntry(roomId);
+        if (!entry) return;
+        const base = window.location.href.split('#')[0];
+        const win = window.open(base + '#' + savedRoomHash(entry), '_blank');
+        if (win) { try { win.opener = null; } catch (_) {} }
+        else showToast(t('saved.popupBlocked'), 'err');
+      }
       function rememberRecentRoom(mode, roomId) {
         if (!roomId || mode === 'home') return;
-        const list = state.roomUi.recentRooms.filter((r) => !(r.roomId === roomId && r.mode === mode));
-        list.unshift({ roomId, mode, signal: state.signalMethod, ts: Date.now() });
-        state.roomUi.recentRooms = list.slice(0, 8);
+        const id = normalizeRoomToken(roomId);
+        if (!id) return;
+        // Entering a room refreshes ITS entry (mode/signal/time) and moves it
+        // to the front; other rooms (including ones added by another tab)
+        // stay saved. Persist failures never block room entry.
+        mutateSavedRooms((list) => [
+          { roomId: id, mode, signal: state.signalMethod, ts: Date.now() },
+          ...list.filter((r) => r.roomId !== id),
+        ]);
       }
       function renderConversationList() {
         const list = els.conversationList;
@@ -9324,7 +9518,8 @@ import {
         const focused = document.activeElement && list.contains(document.activeElement)
           ? document.activeElement : null;
         const focusKey = focused
-          ? focused.getAttribute('data-room-id') + '|' + focused.getAttribute('data-mode') : '';
+          ? [focused.getAttribute('data-room-id'), focused.getAttribute('data-mode'),
+            focused.getAttribute('data-newtab-room-id') ? 'newtab' : 'open'].join('|') : '';
         list.replaceChildren();
         if (!state.roomUi.recentRooms.length) {
           const empty = document.createElement('div');
@@ -9334,6 +9529,14 @@ import {
           return;
         }
         state.roomUi.recentRooms.forEach((entry) => {
+          // Same new-tab affordance as the lobby: each tab holds one active
+          // room, so this is how several rooms run at once. The row keeps the
+          // room identity in data attributes for delegation and tests.
+          const row = document.createElement('div');
+          row.className = 'conversation-row';
+          row.dataset.roomId = entry.roomId;
+          row.dataset.mode = entry.mode;
+          row.dataset.signal = entry.signal || '';
           const item = document.createElement('button');
           item.type = 'button';
           item.className = 'conversation-item';
@@ -9360,12 +9563,25 @@ import {
             : modeLabel(entry.mode);
           item.title = entry.roomId;
           item.appendChild(top); item.appendChild(sub);
-          list.appendChild(item);
+          const newTab = document.createElement('button');
+          newTab.type = 'button';
+          newTab.className = 'conversation-item-newtab';
+          newTab.dataset.newtabRoomId = entry.roomId;
+          newTab.setAttribute('aria-label', t('saved.openTab') + ' ' + shortRoomLabel(entry.roomId));
+          newTab.title = t('saved.openTab');
+          newTab.textContent = '↗';
+          row.appendChild(item);
+          row.appendChild(newTab);
+          list.appendChild(row);
         });
         if (focusKey) {
-          const again = Array.from(list.querySelectorAll('.conversation-item')).find((el) =>
-            el.getAttribute('data-room-id') + '|' + el.getAttribute('data-mode') === focusKey);
-          if (again) again.focus();
+          const again = Array.from(list.querySelectorAll('.conversation-row')).find((el) => {
+            const open = el.querySelector('.conversation-item');
+            const newtab = el.querySelector('[data-newtab-room-id]');
+            return [open.getAttribute('data-room-id'), open.getAttribute('data-mode'),
+              newtab ? 'newtab' : 'open'].join('|') === focusKey;
+          });
+          if (again) (again.querySelector('[data-newtab-room-id]') || again.querySelector('.conversation-item')).focus();
         }
       }
       function renderConversationIdentity() {
@@ -9723,6 +9939,16 @@ import {
       els.regenRoomBtn.addEventListener('click', () => {
         els.roomInput.value = generateMnemonicToken(10);
         showToast(t('room.regen.toast'), 'ok');
+      });
+
+      els.saveRoomBtn.addEventListener('click', saveRoomFromInput);
+      els.savedRoomList.addEventListener('click', (ev) => {
+        const remove = ev.target.closest('[data-remove-room-id]');
+        if (remove) { removeSavedRoom(remove.getAttribute('data-remove-room-id')); return; }
+        const newTab = ev.target.closest('[data-newtab-room-id]');
+        if (newTab) { openSavedRoomInNewTab(newTab.getAttribute('data-newtab-room-id')); return; }
+        const open = ev.target.closest('.saved-room-open');
+        if (open && open.closest('.saved-room')) openSavedRoom(open.closest('.saved-room').getAttribute('data-room-id'));
       });
 
       els.copyRoomBtn.addEventListener('click', () => {
@@ -10256,6 +10482,14 @@ import {
         enterMode('home', '');
       });
       els.conversationList.addEventListener('click', (ev) => {
+        const newTab = ev.target.closest('[data-newtab-room-id]');
+        if (newTab) {
+          // Same new-tab action as the lobby: one active room per tab, several
+          // tabs at once. Never changes this tab's active room.
+          ev.stopPropagation();
+          openSavedRoomInNewTab(newTab.getAttribute('data-newtab-room-id'));
+          return;
+        }
         const item = ev.target.closest('.conversation-item');
         if (!item) return;
         const roomId = item.getAttribute('data-room-id');
@@ -10324,6 +10558,11 @@ import {
       els.btnVoiceMute.addEventListener('click', () => { toggleVoiceMute(); });
       els.btnVoiceLeave.addEventListener('click', () => { stopVoiceChat(true); });
       window.addEventListener('pagehide', () => { flushChatHistory(); });
+      // Cross-tab saved-room sync: another tab's write/removal updates this
+      // tab's lists; the active room session keeps running untouched.
+      window.addEventListener('storage', (ev) => {
+        if (ev.key === SAVED_ROOMS_STORAGE_KEY || ev.key === null) adoptStoredSavedRooms();
+      });
 
       // Hash change listener
       window.addEventListener('hashchange', () => {
@@ -10381,6 +10620,12 @@ import {
       // 13. Init
       // ============================================================
       els.roomInput.value = generateMnemonicToken(10);
+      // Saved rooms are validated/normalized on every load. Startup is
+      // READ-ONLY: writing the cleaned list back here could race another tab's
+      // just-added rooms, so invalid entries are dropped in memory and only a
+      // real mutation (which re-reads storage first) rewrites the list.
+      state.roomUi.recentRooms = savedRoomsFromStorage();
+      renderSavedRooms();
 
       // Expired-room startup pruning (homepage, no room key needed): the
       // plaintext expiry sidecars carry the deadlines; see

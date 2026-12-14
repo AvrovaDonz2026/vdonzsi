@@ -424,6 +424,102 @@
       #signalSelect { max-width: none; flex: 1 1 100%; width: 100%; }
     }
 
+    /* Saved rooms: a compact locally persisted list. Room IDs are long, so
+       every row truncates with ellipsis and keeps the full key in title. */
+    .saved-rooms-box { padding-top: 14px; padding-bottom: 14px; }
+    .saved-rooms-hint {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      text-align: right;
+    }
+    .saved-room-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 264px;
+      overflow-y: auto;
+    }
+    .saved-room {
+      display: flex;
+      align-items: stretch;
+      gap: 0;
+      border: 1px solid var(--rule);
+      background: var(--panel);
+      min-width: 0;
+    }
+    .saved-room:hover { border-color: var(--rule-2); }
+    .saved-room-open {
+      flex: 1 1 auto;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      text-align: left;
+      padding: 8px 10px;
+      background: transparent;
+      border: 0;
+      color: var(--ink);
+      cursor: pointer;
+    }
+    .saved-room-open:hover { background: var(--panel-3); }
+    .saved-room-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+    .saved-room-label {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .saved-room-mode {
+      flex: none;
+      font-family: var(--font-mono);
+      font-size: 9px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .saved-room-sub {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .saved-room-remove, .saved-room-newtab {
+      flex: none;
+      width: 36px;
+      min-height: 36px;
+      border: 0;
+      border-left: 1px solid var(--rule);
+      background: transparent;
+      color: var(--muted);
+      font-size: 16px;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .saved-room-newtab:hover { color: var(--seal); background: var(--panel-3); }
+    .saved-room-remove:hover { color: var(--danger); background: var(--panel-3); }
+    .saved-room-empty {
+      font-size: 11px;
+      color: var(--text-muted);
+      padding: 4px 2px;
+      line-height: 1.6;
+    }
+    @media (max-width: 560px) {
+      .saved-rooms-hint { text-align: left; }
+    }
+
     /* Mode Grid — Hairline Catalog Table Feel */
     .mode-grid {
       display: grid;
@@ -564,10 +660,17 @@
       overflow-y: auto;
     }
 
+    .conversation-row {
+      display: flex;
+      align-items: stretch;
+      min-width: 0;
+    }
+
     .conversation-item {
       display: flex;
       flex-direction: column;
       gap: 2px;
+      flex: 1 1 auto;
       width: 100%;
       text-align: left;
       padding: 9px 10px;
@@ -578,6 +681,21 @@
     }
 
     .conversation-item:hover { background: var(--panel-3); border-color: var(--rule-2); }
+
+    .conversation-item-newtab {
+      flex: none;
+      width: 36px;
+      min-height: 36px;
+      border: 1px solid var(--rule);
+      border-left: 0;
+      background: var(--panel);
+      color: var(--muted);
+      font-size: 15px;
+      line-height: 1;
+      cursor: pointer;
+    }
+
+    .conversation-item-newtab:hover { color: var(--seal); background: var(--panel-3); }
 
     .conversation-item[aria-current="true"] {
       border-left: 3px solid var(--seal);
@@ -1488,6 +1606,7 @@
 
     .toast.ok { border-left-color: var(--success); }
     .toast.err { border-left-color: var(--danger); }
+    .toast.warn { border-left-color: var(--warn); }
     /* Chat & Voice (normal UI only; never on OBS clean output) */
     /* Conversation chat column: fills the space between header and composer. */
     .chat-card.conversation-chat {
