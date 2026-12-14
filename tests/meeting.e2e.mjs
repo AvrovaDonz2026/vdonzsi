@@ -1169,7 +1169,7 @@ function identitySnapshotOk(reads) {
       const el = document.querySelector('#meetingUrlInput');
       return el && el.value && el.value.length > 10;
     }, null, { timeout: 20000 });
-    const switchUrl = await receiver.page.inputValue('#meetingUrlInput');
+    const switchUrl = (await receiver.page.inputValue('#meetingUrlInput')).replace(/([^?#]+)#/, '$1?embed=1#');
     // Receiver controls first; wait for its FIRST real Tracker announce and
     // hold the next genuine answer BEFORE the sender joins trackless.
     await showRoomMedia(receiver.page);
@@ -1558,7 +1558,7 @@ try {
     const el = document.querySelector('#meetingUrlInput');
     return el && el.value && el.value.length > 10;
   }, null, { timeout: 20000 });
-  const meetingUrl = await p1.page.inputValue('#meetingUrlInput');
+  const meetingUrl = (await p1.page.inputValue('#meetingUrlInput')).replace(/([^?#]+)#/, '$1?embed=1#');
   if (!meetingUrl) throw new Error('entry: meetingUrlInput empty after #startPushBtn');
   log('entry', 'creator entered via #startPushBtn; meeting link obtained (not logged)');
   // Regression: the user-editable custom ID (persisted display identity,

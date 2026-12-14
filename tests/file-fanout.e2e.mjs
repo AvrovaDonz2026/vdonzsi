@@ -704,7 +704,7 @@ export async function runFileFanout({ parts, baseUrl, relayUrl, scratchDir } = {
   base.hash = '';
   base.search = '';
   if (!base.pathname.endsWith('/')) base.pathname += '/';
-  const url = `${base}#file=${encodeURIComponent(room)}&signal=nostr`;
+  const url = `${base}?embed=1#file=${encodeURIComponent(room)}&signal=nostr`;
   await Promise.all(parts.map((p) => p.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 })));
   const lanes = await Promise.all(parts.map((p) => waitFor(
     async () => ((await laneCount(p.page)) === 12 ? 12 : null),

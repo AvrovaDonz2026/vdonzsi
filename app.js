@@ -70,6 +70,31 @@ import {
       // and nothing is synced; one room is active at a time in this tab.
       const SAVED_ROOMS_STORAGE_KEY = 'v_donz_si_saved_rooms_v1';
       const SAVED_ROOMS_MAX = 8;
+      // Multi-room shell: the parent tab hosts one same-origin iframe per
+      // joined room (each running this engine with ?embed=1), so switching
+      // the visible room never tears down another room's session. Only OBS
+      // clean mode stays a direct standalone page.
+      const MAX_LIVE_ROOMS = 4;
+      const SHELL_EMBED_PARAM = 'embed';
+      const SHELL_ROOM_MODES = ['file', 'push', 'view'];
+      const SHELL_MSG = {
+        READY: 'vds-room-ready',     // frame -> parent: engine booted in a room
+        UNREAD: 'vds-room-unread',   // frame -> parent: { count } unread records
+        LEAVE: 'vds-room-leave',     // frame -> parent: room session ended itself
+        VISIBLE: 'vds-room-visible', // parent -> frame: { visible }
+      };
+      // ?embed=1 runs the engine as a shell-owned room frame: no shell of its
+      // own (recursion is structurally impossible), parent-owned lists and
+      // storage sync suppressed, sidebar hidden. Works top-level too, which
+      // legacy engine tests use to reach unchanged in-room behavior.
+      const embedMode = new URLSearchParams(window.location.search).get(SHELL_EMBED_PARAM) === '1';
+      if (embedMode) document.body.classList.add('embed-mode');
+      // Top-level ?embed=1 (no parent shell) is a plain engine page, so it is
+      // fully visible; only a real framed instance starts hidden.
+      const embedFramed = embedMode && window.parent !== window;
+      // Framed-only chrome hiding lives in CSS; a top-level ?embed=1 page
+      // keeps its normal, fully visible engine UI.
+      if (embedFramed) document.body.classList.add('embed-framed');
       const CHAT_TEXT_MAX_CODEPOINTS = 2000;
       const CHAT_NAME_MAX_CODEPOINTS = 24;
       const CHAT_CAPABILITY = 'chat-v1';
@@ -141,7 +166,16 @@ import {
         roomUi: {
           mediaVisible: false, mediaUserChoice: false, detailsOpen: false,
           mobilePane: 'chat', recentRooms: [], unread: 0,
+        // Embed frames only: visibility handed over by the shell parent and
+        // unread records accumulated while hidden (posted to the parent).
+        // A fresh framed instance starts hidden; the parent's VISIBLE message
+        // wins. A top-level ?embed=1 page is visible.
+        shellVisible: !embedFramed, shellUnread: 0,
         },
+        // Multi-room shell (parent tab only): roomId -> { iframe, mode,
+        // signal, live, ready, unread }, plus the visible room. Never used
+        // inside an embed frame; switching rooms only toggles visibility.
+        shell: { rooms: new Map(), visibleRoom: '' },
         infoHash: '',
         peerId: generatePeerId(),
         runId: 0, // Signaling ownership identity; bumped on room entry/restart/leave, guards stale signaling callbacks
@@ -226,6 +260,7 @@ import {
         landingView: $('landingView'),
         studioView: $('studioView'),
         roomInput: $('roomInput'),
+        roomFrameHost: $('roomFrameHost'),
         saveRoomBtn: $('saveRoomBtn'),
         savedRoomList: $('savedRoomList'),
         regenRoomBtn: $('regenRoomBtn'),
@@ -549,6 +584,8 @@ import {
         renderSavedRooms();
         updateMediaButton();
         updateChatJump();
+        // Room labels inside the sidebar are locale-dependent too.
+        renderConversationList();
       }
 
       document.addEventListener('vdonzsi:langchange', renderGlobalStatus);
@@ -1180,7 +1217,9 @@ import {
         if (video.srcObject !== stream) {
           video.srcObject = stream;
         }
-        video.muted = isLocal;
+        // Hidden shell rooms stay connected but silent: a background frame
+        // never plays remote media, including tracks arriving after switch.
+        video.muted = isLocal || (embedMode && !state.roomUi.shellVisible);
         video.play().catch(() => {
           if (!isLocal) {
             video.muted = true;
@@ -1189,6 +1228,12 @@ import {
           }
         });
         updateGridLayout();
+      }
+
+      // Re-apply the hidden-room media policy to already rendered elements.
+      function applyShellMediaPolicy() {
+        if (!embedMode) return;
+        applyEmbedVisibility();
       }
 
       function removeVideoTile(tileId) {
@@ -1624,6 +1669,15 @@ import {
         updateFileChannelBadge();
         renderReceiverMonitors(); // Row disappears with the session
         renderViewQualityControls();
+        // The live pill mirrors "at least one connected peer". When the last
+        // one leaves, it must stop claiming a connection. Only while this room
+        // is still the active session (runRoomToken is cleared during a
+        // deliberate leave): manual rooms wait for codes, others re-arm the
+        // shared seek (pill + discovery notice).
+        if (!hasConnectedPeer() && state.mode !== 'home' && runRoomToken && runRoomToken === state.roomId) {
+          if (state.signalMethod === 'manual') setGlobalStatus('manual.wait.codes', 'warn');
+          else beginSignalingSeek(state.runId);
+        }
       }
 
       // Reuse one sender per kind: after stopLocalMedia the old track is ended
@@ -4117,6 +4171,14 @@ import {
         if (state.chatSeen.has(rec.id)) return false;
         state.chatSeen.add(rec.id);
         state.chatRecords.push(rec);
+        // Embed frames: a peer record appended while the room is hidden is
+        // unread. History replay on join fills the same list, so only records
+        // arriving after the load settles count; own messages never count.
+        // Replayed history records are marked read and never count, so a
+        // live message arriving during a sync session still counts as unread.
+        const chatCtx = state.chatRoomCtx;
+        if (!rec.mine && rec.read !== true && embedMode
+          && !state.roomUi.shellVisible && !(chatCtx && chatCtx.loading)) embedCountUnread();
         const list = els.chatList;
         if (list) {
           // Keep the reusable placeholder attached; updateChatEmptyState()
@@ -6713,6 +6775,8 @@ import {
           wrap.appendChild(el);
         }
         if (el.srcObject !== session.remoteVoiceStream) el.srcObject = session.remoteVoiceStream;
+        // Background shell rooms keep the voice PC but stay silent.
+        el.muted = embedMode && !state.roomUi.shellVisible;
         el.play().catch(() => {
           el.play().catch(() => showToast(t('voice.error.failed'), 'warn'));
         });
@@ -6739,6 +6803,11 @@ import {
       }
       async function joinVoiceChat() {
         if (state.voiceJoining || state.voiceJoined) return;
+        // Mic is a shared device: only the visible shell room may acquire it.
+        if (embedMode && !state.roomUi.shellVisible) {
+          showToast(t('shell.hiddenCapture'), 'warn');
+          return;
+        }
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { updateVoiceUI('voice.status.unsupported'); return; }
         const gen = state.roomEpoch;
         const roomAtStart = state.roomId;
@@ -7600,6 +7669,13 @@ import {
       }
 
       async function startMedia(sourceType) {
+        // Hidden shell rooms stay connected but never capture: the camera and
+        // microphone are shared devices and a background room must not grab
+        // them from the visible one. Switch to the room to start capture.
+        if (embedMode && !state.roomUi.shellVisible) {
+          showToast(t('shell.hiddenCapture'), 'warn');
+          return;
+        }
         const startedRunId = state.runId;
         const startedRoomId = state.roomId;
         const requestId = ++mediaCapture.seq;
@@ -9283,7 +9359,12 @@ import {
       }
 
       function buildShareUrls(roomId) {
-        const base = window.location.href.split('#')[0];
+        // Invite links must never carry the internal ?embed=1 flag: a shared
+        // link opens a normal page, not a shell frame.
+        const shareUrl = new URL(window.location.href);
+        shareUrl.searchParams.delete(SHELL_EMBED_PARAM);
+        shareUrl.hash = '';
+        const base = shareUrl.href;
         const signalSuffix = state.signalMethod && state.signalMethod !== 'tracker'
           ? `&signal=${encodeURIComponent(state.signalMethod)}`
           : '';
@@ -9380,6 +9461,8 @@ import {
       // it; the ACTIVE room session in this tab is untouched (its hash,
       // signaling and peers do not depend on the saved list).
       function adoptStoredSavedRooms() {
+        // Embed frames never own or react to the saved list.
+        if (embedMode) return;
         const latest = savedRoomsFromStorage();
         const current = JSON.stringify(state.roomUi.recentRooms);
         if (JSON.stringify(latest) === current) return;
@@ -9400,6 +9483,8 @@ import {
       function renderSavedRooms() {
         const list = els.savedRoomList;
         if (!list) return;
+        // The lobby list is the shell parent's; frames hide it entirely.
+        if (embedMode) { list.replaceChildren(); return; }
         list.replaceChildren();
         if (!state.roomUi.recentRooms.length) {
           const empty = document.createElement('div');
@@ -9471,6 +9556,9 @@ import {
       }
       function removeSavedRoom(roomId) {
         const id = normalizeRoomToken(roomId);
+        // Removing a saved room also ends its live session (if any); a room
+        // that is merely offline just disappears from the list.
+        if (!embedMode && shellRoomOf(id)) shellLeaveRoom(id);
         let removed = false;
         const stored = mutateSavedRooms((list) => {
           const next = list.filter((r) => r.roomId !== id);
@@ -9503,6 +9591,16 @@ import {
         if (!roomId || mode === 'home') return;
         const id = normalizeRoomToken(roomId);
         if (!id) return;
+        // Embed frames never write the parent-owned saved list (that would
+        // fight the shell: ordering churn + storage loops), but their own
+        // in-memory list still shows the active room and its mode.
+        if (embedMode) {
+          const list = state.roomUi.recentRooms.filter((r) => r.roomId !== id);
+          list.unshift({ roomId: id, mode, signal: state.signalMethod, ts: Date.now() });
+          state.roomUi.recentRooms = list.slice(0, SAVED_ROOMS_MAX);
+          renderConversationList();
+          return;
+        }
         // Entering a room refreshes ITS entry (mode/signal/time) and moves it
         // to the front; other rooms (including ones added by another tab)
         // stay saved. Persist failures never block room entry.
@@ -9511,6 +9609,369 @@ import {
           ...list.filter((r) => r.roomId !== id),
         ]);
       }
+      // ---------- multi-room shell (parent tab only; embed frames never run it) ----------
+      // One iframe per joined room, each an independent engine instance. The
+      // parent only manages the saved list, visibility, unread and lifecycle;
+      // switching never leaves a room, so background rooms stay connected.
+      function shellActive() { return !embedMode && !!els.roomFrameHost; }
+      // Normal rooms (file/push/view) are shell-managed; OBS clean stays a
+      // direct standalone page with its own session.
+      function shellRoute(mode, clean) { return shellActive() && SHELL_ROOM_MODES.includes(mode) && !clean; }
+      function shellSavedRooms() {
+        return state.roomUi.recentRooms.filter((r) => SHELL_ROOM_MODES.includes(r.mode));
+      }
+      // Join (if offline) and make visible. Returns false when capped.
+      function shellEnsureRoom(roomId) {
+        const id = normalizeRoomToken(roomId);
+        if (!id) return false;
+        const existing = shellRoomOf(id);
+        if (existing) {
+          // A frame that never became ready is retried on the next click
+          // instead of staying a dead room forever.
+          if (existing.failed && !existing.leaving) {
+            existing.failed = false;
+            existing.live = false;
+            // A reloading frame fires pagehide -> LEAVE; that is not a user
+            // leave, so the parent ignores LEAVE while retrying.
+            existing.retrying = true;
+            try { existing.iframe.contentWindow.location.reload(); } catch (_) {}
+            shellWatchReady(existing);
+          }
+          shellShowRoom(id);
+          return true;
+        }
+        return !!shellJoinRoom(id);
+      }
+      function shellActionMessage(ev) {
+        const data = ev.data;
+        if (!data || typeof data !== 'object' || typeof data.type !== 'string') return null;
+        // Frames may only report their own state upward; parent-only types
+        // (VISIBLE) are rejected.
+        if (![SHELL_MSG.READY, SHELL_MSG.UNREAD, SHELL_MSG.LEAVE].includes(data.type)) return null;
+        // Only messages from a registered room frame are trusted, and only
+        // from this origin. Room identity comes from OUR registry, never from
+        // the payload, so a frame can only speak for its own room.
+        const room = Array.from(state.shell.rooms.values()).find((r) => r.iframe && r.iframe.contentWindow === ev.source);
+        if (!room || ev.origin !== window.location.origin) return null;
+        return { room, data };
+      }
+      function shellOnMessage(ev) {
+        const msg = shellActionMessage(ev);
+        if (!msg) return;
+        const { room, data } = msg;
+        if (state.shell.rooms.get(room.roomId) !== room) return;
+        if (data.type === SHELL_MSG.READY) {
+          room.live = true;
+          room.failed = false;
+          room.retrying = false;
+          clearTimeout(room.readyTimer);
+          room.readyTimer = null;
+          // A theme toggle during frame load is lost in the iframe document;
+          // READY is the reliable moment to re-apply the parent's choice.
+          try {
+            const doc = room.iframe && room.iframe.contentDocument;
+            const mode = document.documentElement.getAttribute('data-mode') === 'night' ? 'night' : 'day';
+            if (doc && doc.body) {
+              doc.documentElement.setAttribute('data-mode', mode);
+              doc.body.setAttribute('data-mode', mode);
+            }
+          } catch (_) {}
+          // A re-posted stale count must not reappear after a ready/switch.
+          if (room.roomId === state.shell.visibleRoom) room.unread = 0;
+          renderConversationList();
+          renderConversationIdentity();
+          shellPost(room, { type: SHELL_MSG.VISIBLE, visible: room.roomId === state.shell.visibleRoom });
+          return;
+        }
+        if (data.type === SHELL_MSG.UNREAD) {
+          const n = Number.isSafeInteger(data.count) && data.count > 0 ? data.count : 0;
+          room.unread = room.roomId === state.shell.visibleRoom ? 0 : n;
+          renderConversationList();
+          return;
+        }
+        if (data.type === SHELL_MSG.LEAVE) {
+          // Only acks a leave we asked for: a frame reloading itself also
+          // fires pagehide/LEAVE, and must not be torn down mid-retry.
+          if (room.leaving && room.leaveFinish) room.leaveFinish();
+          return;
+        }
+      }
+      function shellRoomOf(roomId) {
+        return state.shell.rooms.get(normalizeRoomToken(roomId)) || null;
+      }
+      function shellLiveCount() {
+        let n = 0;
+        state.shell.rooms.forEach((room) => { if (room.live && !room.leaving) n++; });
+        return n;
+      }
+      // Cap counts every registered frame, not only READY ones: four booting
+      // frames already occupy the slots.
+      function shellFrameCount() {
+        let n = 0;
+        state.shell.rooms.forEach(() => { n++; });
+        return n;
+      }
+      function shellPost(room, msg) {
+        if (!room || !room.iframe) return;
+        try { room.iframe.contentWindow.postMessage(msg, window.location.origin); } catch (_) {}
+      }
+      function shellSyncVisibility() {
+        state.shell.rooms.forEach((room) => {
+          const visible = room.roomId === state.shell.visibleRoom;
+          if (room.iframe) {
+            room.iframe.classList.toggle('is-visible', visible);
+            room.iframe.setAttribute('aria-hidden', visible ? 'false' : 'true');
+          }
+          shellPost(room, { type: SHELL_MSG.VISIBLE, visible });
+        });
+        renderConversationIdentity();
+      }
+      function shellWriteOuterHash() {
+        const entry = savedRoomEntry(state.shell.visibleRoom);
+        const target = entry ? '#' + savedRoomHash(entry) : window.location.pathname + window.location.search;
+        // replaceState (not location.hash): switching rooms is not a
+        // navigation, and must not re-enter enterMode/leaveCurrentRoom.
+        try { history.replaceState(null, '', target); } catch (_) {}
+      }
+      function shellShowRoom(roomId) {
+        const room = shellRoomOf(roomId);
+        if (!room) return;
+        state.shell.visibleRoom = room.roomId;
+        room.unread = 0;
+        els.landingView.classList.add('hidden');
+        els.studioView.classList.remove('hidden');
+        els.studioView.classList.add('shell-active');
+        els.leaveRoomBtn.classList.remove('hidden');
+        shellSyncVisibility();
+        shellWriteOuterHash();
+        // In the shell the room lives in an iframe: closing the nav overlay
+        // must not hand focus to the parent's hidden chat pane.
+        state.roomUi.mobilePane = 'chat';
+        if (els.studioView) els.studioView.dataset.mobilePane = 'chat';
+        syncMobileInert();
+        renderConversationList();
+        try {
+          const frame = room.iframe && room.iframe.contentWindow;
+          if (frame) frame.focus();
+        } catch (_) {}
+      }
+      function shellJoinRoom(roomId) {
+        const id = normalizeRoomToken(roomId);
+        const saved = savedRoomEntry(id);
+        if (!saved || !shellActive()) return null;
+        const existing = shellRoomOf(id);
+        if (existing) { shellShowRoom(id); return existing; }
+        if (shellFrameCount() >= MAX_LIVE_ROOMS) {
+          showToast(t('shell.cap', { max: MAX_LIVE_ROOMS }), 'warn');
+          return null;
+        }
+        const base = window.location.href.split('#')[0].split('?')[0];
+        const iframe = document.createElement('iframe');
+        iframe.className = 'room-frame';
+        iframe.dataset.roomFrame = '';
+        iframe.dataset.roomId = id;
+        iframe.title = shortRoomLabel(id);
+        iframe.setAttribute('allow', 'camera; microphone; display-capture; autoplay; fullscreen');
+        iframe.src = `${base}?${SHELL_EMBED_PARAM}=1#${savedRoomHash(saved)}`;
+        const room = { roomId: id, mode: saved.mode, signal: saved.signal, iframe, live: false, unread: 0, leaving: false, leaveFinish: null };
+        iframe.addEventListener('load', () => {
+          // Theme/language live in localStorage per origin; frames read them
+          // at boot, and the storage event keeps later switches in sync.
+          shellPost(room, { type: SHELL_MSG.VISIBLE, visible: room.roomId === state.shell.visibleRoom });
+        });
+        state.shell.rooms.set(id, room);
+        els.roomFrameHost.appendChild(iframe);
+        shellWatchReady(room);
+        shellShowRoom(id);
+        return room;
+      }
+      // Ends ONE room's session but keeps its saved row (offline, rejoinable).
+      // The frame leaves gracefully (announces to peers, flushes history);
+      // the iframe is removed on its ack or after a bounded timeout.
+      function shellLeaveRoom(roomId) {
+        const room = shellRoomOf(roomId);
+        if (!room || room.leaving) return;
+        const finish = () => {
+          // Idempotent: an ack and the timeout may both fire, and a room may
+          // already be gone.
+          if (state.shell.rooms.get(room.roomId) !== room) return;
+          clearTimeout(room.leaveTimer);
+          room.leaveTimer = null;
+          state.shell.rooms.delete(room.roomId);
+          try { room.iframe.remove(); } catch (_) {}
+          if (state.shell.visibleRoom === room.roomId) {
+            const next = Array.from(state.shell.rooms.values()).find((r) => r.live && !r.leaving) || null;
+            state.shell.visibleRoom = next ? next.roomId : '';
+            // The outer URL must never keep naming a room we just left:
+            // otherwise a refresh would auto-rejoin it.
+            shellWriteOuterHash();
+            if (next) shellShowRoom(next.roomId);
+            else if (state.shell.rooms.size) shellSyncVisibility();
+            else enterMode('home', '');
+            renderConversationList();
+            return;
+          }
+          shellSyncVisibility();
+        };
+        room.leaving = true;
+        room.leaveFinish = finish;
+        if (!room.live) {
+          // Never-ready frame: nothing to announce; drop it now.
+          finish();
+          return;
+        }
+        shellPost(room, { type: SHELL_MSG.LEAVE });
+        // Bounded fallback when the frame never acks (dead/hung frame).
+        room.leaveTimer = setTimeout(finish, 1500);
+        renderConversationList();
+      }
+      // A frame that never posts READY (crash, CSP, bad script) must not stay
+      // a silently dead visible room: mark it failed and let the user retry
+      // or leave it.
+      function shellWatchReady(room) {
+        clearTimeout(room.readyTimer);
+        room.readyTimer = setTimeout(() => {
+          if (room.live || state.shell.rooms.get(room.roomId) !== room) return;
+          room.failed = true;
+          showToast(t('shell.frameFailed', { room: shortRoomLabel(room.roomId) }), 'err');
+          renderConversationList();
+        }, 20000);
+      }
+      // Frame side: announce readiness once the room engine is set up, post the
+      // unread count as records arrive, and validate parent messages by shape.
+      function embedAnnounceReady() {
+        if (!embedFramed) return;
+        embedPost(SHELL_MSG.READY, { roomId: state.roomId, mode: state.mode, signal: state.signalMethod });
+      }
+      // Closing every room when the route becomes a direct page (OBS clean or
+      // home via hash): each frame gets the graceful LEAVE first, and the
+      // registry is dropped immediately so the direct session can start.
+      // The frames' own leave announces to peers and snapshots history.
+      function shellCloseAllRooms() {
+        state.shell.rooms.forEach((room) => {
+          shellPost(room, { type: SHELL_MSG.LEAVE });
+          setTimeout(() => { try { room.iframe.remove(); } catch (_) {} }, 1200);
+        });
+        state.shell.rooms.clear();
+        state.shell.visibleRoom = '';
+        els.studioView.classList.remove('shell-active');
+      }
+      // Outer room route in the shell: join (if offline) and switch. The
+      // frame engine owns everything inside the room; the parent keeps the
+      // saved list, visibility, unread and lifecycle.
+      function enterShellRoute(mode, roomId, signal) {
+        const id = normalizeRoomToken(roomId) || generateMnemonicToken(10);
+        const entry = savedRoomEntry(id);
+        if (!entry) {
+          mutateSavedRooms((list) => [
+            { roomId: id, mode, signal: SIGNAL_METHODS.includes(signal) || signal === AUTO_METHOD ? signal : 'tracker', ts: Date.now() },
+            ...list.filter((r) => r.roomId !== id),
+          ]);
+        } else {
+          const nextMode = SHELL_ROOM_MODES.includes(mode) ? mode : entry.mode;
+          const nextSignal = SIGNAL_METHODS.includes(signal) || signal === AUTO_METHOD ? signal : entry.signal;
+          if (nextMode !== entry.mode || nextSignal !== entry.signal) {
+            const keepTs = entry.ts;
+            mutateSavedRooms((list) => list.map((r) => r.roomId === id
+              ? { ...r, mode: nextMode, signal: nextSignal, ts: keepTs } : r));
+          }
+        }
+        els.landingView.classList.add('hidden');
+        els.studioView.classList.remove('hidden');
+        els.leaveRoomBtn.classList.remove('hidden');
+        els.p2pErrorOverlay.classList.add('hidden');
+        document.body.classList.remove('obs-clean');
+        els.exitCleanBtn.classList.add('hidden');
+        setDetailsOpen(false);
+        // Keep the saved entry's mode/signal in sync with the route as read.
+        if (!shellEnsureRoom(id)) {
+          // Capped: keep the current view; the route's hash is not adopted.
+          shellWriteOuterHash();
+          return;
+        }
+        const room = shellRoomOf(id);
+        if (room && (room.mode !== mode || room.signal !== signal)) {
+          room.mode = mode;
+          room.signal = signal;
+        }
+        renderConversationIdentity();
+      }
+      // ---------- embed frame side (runs inside ?embed=1) ----------
+      // The frame is one room's whole engine. It reports readiness/unread and
+      // obeys visibility/leave from the shell; it never touches the saved
+      // list or the outer URL.
+      function embedPost(type, payload = {}) {
+        if (!embedFramed) return;
+        try { window.parent.postMessage({ type, ...payload }, window.location.origin); } catch (_) {}
+      }
+      function embedOnMessage(ev) {
+        if (!embedFramed) return;
+        if (ev.source !== window.parent || ev.origin !== window.location.origin) return;
+        const data = ev.data;
+        if (!data || typeof data !== 'object' || typeof data.type !== 'string') return;
+        if (data.type === SHELL_MSG.VISIBLE) {
+          if (typeof data.visible !== 'boolean') return;
+          const visible = data.visible;
+          // Visibility only changes what this room SHOWS/PLAYS. The room stays
+          // connected either way: no leave, no signaling restart.
+          state.roomUi.shellVisible = visible;
+          if (visible) {
+            // Read on switch: the badge is the parent's, the count is ours.
+            state.roomUi.shellUnread = 0;
+            embedPost(SHELL_MSG.UNREAD, { count: 0 });
+            scrollChatToLatest();
+          }
+          applyShellMediaPolicy();
+          updateChatJump();
+          return;
+        }
+        if (data.type === SHELL_MSG.LEAVE) {
+          // Graceful independent leave: announce to peers, then ack only after
+          // the queued history write settles, so removing the frame cannot
+          // lose the last debounced records. The ack is still sent on failure
+          // (the UI reports storage failures; the frame must not hang).
+          Promise.resolve(leaveCurrentRoom(true)).catch(() => {}).finally(() => embedPost(SHELL_MSG.LEAVE));
+        }
+      }
+      // Background rooms stay CONNECTED but must not play remote media: both
+      // video tiles and voice <audio> are muted while hidden and restored
+      // when shown. Newly arriving tracks go through the same helpers, so the
+      // policy holds for tracks that arrive later, not only at switch time.
+      function applyEmbedVisibility() {
+        const visible = state.roomUi.shellVisible;
+        els.videoGrid.querySelectorAll('video').forEach((v) => {
+          if (visible) {
+            v.muted = v.id === 'tile_local';
+            v.play().catch(() => {});
+          } else {
+            v.muted = true;
+          }
+        });
+        document.querySelectorAll('#voiceAudioWrap audio').forEach((a) => {
+          a.muted = !visible;
+          if (visible) a.play().catch(() => {});
+        });
+      }
+      function embedCountUnread() {
+        if (!embedMode || state.roomUi.shellVisible) return;
+        state.roomUi.shellUnread++;
+        embedPost(SHELL_MSG.UNREAD, { count: state.roomUi.shellUnread });
+      }
+      function shellShowHome() {
+        document.body.classList.remove('obs-clean');
+        els.landingView.classList.remove('hidden');
+        els.studioView.classList.add('hidden');
+        els.leaveRoomBtn.classList.add('hidden');
+        setGlobalStatus('status.ready', '');
+        els.trackerStatusCard.classList.remove('hidden');
+        els.signalStatusCard.classList.add('hidden');
+        els.manualPanel.classList.add('hidden');
+        setDetailsOpen(false);
+        state.shell.visibleRoom = '';
+        shellSyncVisibility();
+        try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch (_) {}
+      }
+
       function renderConversationList() {
         const list = els.conversationList;
         if (!list) return;
@@ -9519,7 +9980,8 @@ import {
           ? document.activeElement : null;
         const focusKey = focused
           ? [focused.getAttribute('data-room-id'), focused.getAttribute('data-mode'),
-            focused.getAttribute('data-newtab-room-id') ? 'newtab' : 'open'].join('|') : '';
+            focused.hasAttribute('data-leave-room-id') ? 'leave'
+              : focused.hasAttribute('data-remove-room-id') ? 'remove' : 'open'].join('|') : '';
         list.replaceChildren();
         if (!state.roomUi.recentRooms.length) {
           const empty = document.createElement('div');
@@ -9529,18 +9991,23 @@ import {
           return;
         }
         state.roomUi.recentRooms.forEach((entry) => {
-          // Same new-tab affordance as the lobby: each tab holds one active
-          // room, so this is how several rooms run at once. The row keeps the
-          // room identity in data attributes for delegation and tests.
+          // One row per SAVED room. data-live reflects a running frame; the
+          // inner button is aria-current only for the VISIBLE room. Clicking a
+          // row joins it (if offline) and switches; live rooms keep running.
+          const room = shellActive() ? shellRoomOf(entry.roomId) : null;
+          const live = !!(room && room.live && !room.leaving);
+          const current = embedMode
+            ? entry.roomId === state.roomId && entry.mode === state.mode
+            : entry.roomId === state.shell.visibleRoom;
           const row = document.createElement('div');
           row.className = 'conversation-row';
           row.dataset.roomId = entry.roomId;
           row.dataset.mode = entry.mode;
           row.dataset.signal = entry.signal || '';
+          row.dataset.live = live ? 'true' : 'false';
           const item = document.createElement('button');
           item.type = 'button';
           item.className = 'conversation-item';
-          const current = entry.roomId === state.roomId && entry.mode === state.mode;
           item.setAttribute('aria-current', current ? 'true' : 'false');
           item.dataset.roomId = entry.roomId;
           item.dataset.mode = entry.mode;
@@ -9554,47 +10021,75 @@ import {
           modeEl.className = 'conversation-item-mode';
           modeEl.textContent = modeLabel(entry.mode);
           top.appendChild(label); top.appendChild(modeEl);
+          if (room && room.unread > 0) {
+            const badge = document.createElement('span');
+            badge.className = 'conversation-unread';
+            badge.textContent = String(room.unread);
+            badge.setAttribute('aria-label', t('conversation.unread.aria', { n: room.unread }));
+            top.appendChild(badge);
+          }
           const sub = document.createElement('span');
           sub.className = 'conversation-item-sub';
           // Short real identity only in the tight label; the full key lives in
           // title (and the room identity block), so nothing overflows.
           sub.textContent = current
-            ? t('conversation.online', { n: onlineMemberCount() }) + ' · ' + t('conversation.current')
-            : modeLabel(entry.mode);
+            ? t('conversation.current')
+            : live ? t('conversation.live') : t('conversation.offline');
           item.title = entry.roomId;
           item.appendChild(top); item.appendChild(sub);
-          const newTab = document.createElement('button');
-          newTab.type = 'button';
-          newTab.className = 'conversation-item-newtab';
-          newTab.dataset.newtabRoomId = entry.roomId;
-          newTab.setAttribute('aria-label', t('saved.openTab') + ' ' + shortRoomLabel(entry.roomId));
-          newTab.title = t('saved.openTab');
-          newTab.textContent = '↗';
+          const actions = document.createElement('div');
+          actions.className = 'conversation-row-actions';
+          if (live || (room && !room.leaving)) {
+            // A failed/booting frame can also be left without deleting the
+            // saved room; only the × removes the entry.
+            const leave = document.createElement('button');
+            leave.type = 'button';
+            leave.className = 'conversation-row-btn';
+            leave.dataset.leaveRoomId = entry.roomId;
+            leave.setAttribute('aria-label', t('conversation.leaveRoom.aria', { room: shortRoomLabel(entry.roomId) }));
+            leave.title = t('conversation.leaveRoom');
+            leave.textContent = '⏻';
+            actions.appendChild(leave);
+          }
+          const remove = document.createElement('button');
+          remove.type = 'button';
+          remove.className = 'conversation-row-btn';
+          remove.dataset.removeRoomId = entry.roomId;
+          remove.setAttribute('aria-label', t('saved.remove') + ' ' + shortRoomLabel(entry.roomId));
+          remove.title = t('saved.remove');
+          remove.textContent = '×';
+          actions.appendChild(remove);
           row.appendChild(item);
-          row.appendChild(newTab);
+          if (shellActive()) row.appendChild(actions);
           list.appendChild(row);
         });
         if (focusKey) {
           const again = Array.from(list.querySelectorAll('.conversation-row')).find((el) => {
             const open = el.querySelector('.conversation-item');
-            const newtab = el.querySelector('[data-newtab-room-id]');
+            const action = el.querySelector('[data-leave-room-id]') || el.querySelector('[data-remove-room-id]');
             return [open.getAttribute('data-room-id'), open.getAttribute('data-mode'),
-              newtab ? 'newtab' : 'open'].join('|') === focusKey;
+              action ? (action.hasAttribute('data-leave-room-id') ? 'leave' : 'remove') : 'open'].join('|') === focusKey;
           });
-          if (again) (again.querySelector('[data-newtab-room-id]') || again.querySelector('.conversation-item')).focus();
+          if (again) (again.querySelector('.conversation-item') || again).focus();
         }
       }
       function renderConversationIdentity() {
-        if (els.conversationTitle) els.conversationTitle.textContent = shortRoomLabel(state.roomId);
+        // Shell: identity is the VISIBLE frame's room. The parent itself never
+        // joins a room, so state.roomId stays empty there.
+        const shellRoom = shellActive() && state.shell.visibleRoom ? state.shell.visibleRoom : '';
+        const shownRoom = shellRoom || state.roomId;
+        if (els.conversationTitle) els.conversationTitle.textContent = shortRoomLabel(shownRoom);
         if (els.conversationSubtitle) {
-          els.conversationSubtitle.textContent = state.mode === 'home' ? ''
-            : modeLabel(state.mode) + ' · ' + t('conversation.online', { n: onlineMemberCount() });
+          els.conversationSubtitle.textContent = shellRoom
+            ? t('conversation.liveCount', { n: shellLiveCount() })
+            : state.mode === 'home' ? ''
+              : modeLabel(state.mode) + ' · ' + t('conversation.online', { n: onlineMemberCount() });
         }
         if (els.roomIdentityValue) {
-          els.roomIdentityValue.textContent = state.roomId || '';
-          els.roomIdentityValue.title = state.roomId || '';
+          els.roomIdentityValue.textContent = shownRoom || '';
+          els.roomIdentityValue.title = shownRoom || '';
         }
-        if (els.conversationTitle) els.conversationTitle.title = state.roomId || '';
+        if (els.conversationTitle) els.conversationTitle.title = shownRoom || '';
         renderConversationList();
       }
       function renderRoomMembers() {
@@ -9702,6 +10197,14 @@ import {
           if (on) el.setAttribute('inert', '');
           else el.removeAttribute('inert');
         };
+        // The shell keeps the room itself inside iframes: the frame host must
+        // never be inert (it is the visible room), only the overlaying panes.
+        if (shellActive()) {
+          setInert(els.conversationNav, mobile && !navOpen);
+          setInert(els.roomFrameHost, false);
+          setInert(els.roomDetailsPanel, navOpen);
+          return;
+        }
         setInert(els.conversationNav, mobile && !navOpen);
         setInert(els.chatColumn, navOpen || detailsOpen);
         setInert(els.roomDetailsPanel, navOpen);
@@ -9730,7 +10233,9 @@ import {
       function updateChatJump() {
         const btn = els.chatJumpLatestBtn;
         if (!btn) return;
-        const n = state.roomUi.unread;
+        // The shell's unread badge is the parent's; a hidden frame never
+        // shows the in-room jump pill.
+        const n = embedMode && !state.roomUi.shellVisible ? 0 : state.roomUi.unread;
         btn.classList.toggle('hidden', n <= 0);
         btn.setAttribute('aria-label', t('conversation.jump.latest.aria', { n }));
       }
@@ -9765,6 +10270,16 @@ import {
       }
 
       async function enterMode(mode, roomId, clean = false, signal = '') {
+        // Multi-room shell: a normal room route only joins/switches a frame.
+        // It never runs leaveCurrentRoom/enterMode's singleton setup, so
+        // other joined rooms keep their sessions untouched.
+        if (shellRoute(mode, clean)) {
+          enterShellRoute(mode, roomId, signal);
+          return;
+        }
+        // OBS clean (or an embed frame) is a DIRECT standalone session: the
+        // shell's frames are separate sessions and are closed here.
+        if (!embedMode && state.shell.rooms.size) shellCloseAllRooms();
         // Same-room re-entry (hashchange replay of the current URL): the
         // durable store is authoritative for this room's history, so the
         // leaving flush below must NOT rewrite the entry — it would clobber
@@ -9814,6 +10329,8 @@ import {
           els.exitCleanBtn.classList.add('hidden');
         }
 
+        // A shell frame reports readiness once its room engine is running.
+        embedAnnounceReady();
         const urls = buildShareUrls(state.roomId);
         els.obsUrlInput.value = urls.obs;
         els.viewUrlInput.value = urls.view;
@@ -9892,7 +10409,7 @@ import {
         // chat/files stay in IndexedDB for the 48h retention window after
         // leaving — pruning happens on the next startup/room access, not
         // eagerly at leave.
-        if (!keepRoomEntry) flushChatHistory();
+        const flushPending = keepRoomEntry ? null : flushChatHistory();
         endChatSyncIn('clear', { notifyCancel: false });
         clearTimeout(state.chatPersistTimer);
         state.chatPersistTimer = null;
@@ -9921,17 +10438,25 @@ import {
         if (resetHash) {
           history.replaceState(null, '', window.location.pathname + window.location.search);
         }
+        // The queued history write carries its own snapshot; callers that
+        // must not drop the last debounced records (frame leave) await it.
+        return flushPending || Promise.resolve();
       }
 
       // ============================================================
       // 12. Event Listeners
       // ============================================================
       els.brandHomeBtn.addEventListener('click', () => {
+        // The shell keeps joined rooms running when returning to the lobby.
+        if (shellActive()) { shellShowHome(); return; }
         leaveCurrentRoom(true);
         enterMode('home', '');
       });
 
       els.leaveRoomBtn.addEventListener('click', () => {
+        // In the shell this leaves only the VISIBLE room; other joined rooms
+        // keep running and the saved row stays offline.
+        if (shellActive() && state.shell.visibleRoom) { shellLeaveRoom(state.shell.visibleRoom); return; }
         leaveCurrentRoom(true);
         enterMode('home', '');
       });
@@ -9943,6 +10468,8 @@ import {
 
       els.saveRoomBtn.addEventListener('click', saveRoomFromInput);
       els.savedRoomList.addEventListener('click', (ev) => {
+        // The shell parent owns this list; frames only serve their one room.
+        if (embedMode) return;
         const remove = ev.target.closest('[data-remove-room-id]');
         if (remove) { removeSavedRoom(remove.getAttribute('data-remove-room-id')); return; }
         const newTab = ev.target.closest('[data-newtab-room-id]');
@@ -10289,6 +10816,8 @@ import {
 
       // View controls
       els.btnUnmuteView.addEventListener('click', () => {
+        // A hidden shell room never unmutes: its audio is policy-controlled.
+        if (embedMode && !state.roomUi.shellVisible) return;
         els.videoGrid.querySelectorAll('.video-tile:not(#tile_local) video').forEach((v) => {
           v.muted = false;
           v.play().catch(() => {});
@@ -10478,16 +11007,20 @@ import {
         els.conversationBackBtn.focus();
       });
       els.conversationLeaveBtn.addEventListener('click', () => {
+        if (shellActive() && state.shell.visibleRoom) { shellLeaveRoom(state.shell.visibleRoom); return; }
         leaveCurrentRoom(true);
         enterMode('home', '');
       });
       els.conversationList.addEventListener('click', (ev) => {
-        const newTab = ev.target.closest('[data-newtab-room-id]');
-        if (newTab) {
-          // Same new-tab action as the lobby: one active room per tab, several
-          // tabs at once. Never changes this tab's active room.
-          ev.stopPropagation();
-          openSavedRoomInNewTab(newTab.getAttribute('data-newtab-room-id'));
+        const leave = ev.target.closest('[data-leave-room-id]');
+        if (leave) {
+          // Ends only THIS room's session; its saved row stays (offline).
+          shellLeaveRoom(leave.getAttribute('data-leave-room-id'));
+          return;
+        }
+        const remove = ev.target.closest('[data-remove-room-id]');
+        if (remove) {
+          removeSavedRoom(remove.getAttribute('data-remove-room-id'));
           return;
         }
         const item = ev.target.closest('.conversation-item');
@@ -10495,6 +11028,13 @@ import {
         const roomId = item.getAttribute('data-room-id');
         const mode = item.getAttribute('data-mode');
         if (!roomId || !mode) return;
+        if (shellActive()) {
+          // Join (if offline) and switch; live rooms keep running. Never
+          // leaves another room.
+          if (!shellEnsureRoom(roomId)) return;
+          setMobilePane('chat');
+          return;
+        }
         if (roomId === state.roomId && mode === state.mode) { setMobilePane('chat'); return; }
         // Selection reuses the existing hash → enterMode lifecycle, so the
         // current room leaves cleanly and the chosen route re-enters.
@@ -10558,6 +11098,14 @@ import {
       els.btnVoiceMute.addEventListener('click', () => { toggleVoiceMute(); });
       els.btnVoiceLeave.addEventListener('click', () => { stopVoiceChat(true); });
       window.addEventListener('pagehide', () => { flushChatHistory(); });
+      // Shell <-> room frames. Both directions validate origin and the exact
+      // registered window/source; payloads never carry room identity.
+      if (shellActive()) window.addEventListener('message', shellOnMessage);
+      if (embedFramed) {
+        window.addEventListener('message', embedOnMessage);
+        // A closing frame announces its leave so shell peers see it at once.
+        window.addEventListener('pagehide', () => embedPost(SHELL_MSG.LEAVE));
+      }
       // Cross-tab saved-room sync: another tab's write/removal updates this
       // tab's lists; the active room session keeps running untouched.
       window.addEventListener('storage', (ev) => {
@@ -10589,6 +11137,18 @@ import {
         if (persist) {
           try { localStorage.setItem(THEME_STORAGE_KEY, next); } catch (_) {}
         }
+        // Room frames keep their own document; mirror the parent's choice.
+        if (!embedMode && state.shell.rooms.size) {
+          state.shell.rooms.forEach((room) => {
+            try {
+              const doc = room.iframe && room.iframe.contentDocument;
+              if (doc) {
+                doc.documentElement.setAttribute('data-mode', next);
+                doc.body.setAttribute('data-mode', next);
+              }
+            } catch (_) {}
+          });
+        }
       }
       if (themeToggleBtn) {
         themeToggleBtn.addEventListener('click', () => {
@@ -10607,6 +11167,14 @@ import {
       els.languageSelect.value = getLanguage();
       els.languageSelect.addEventListener('change', () => {
         setLanguage(els.languageSelect.value); // vdonzsi:langchange → re-render + state re-labels
+        // Same-origin frames do not receive this document's event: re-label
+        // each room frame's document explicitly.
+        state.shell.rooms.forEach((room) => {
+          try {
+            const win = room.iframe && room.iframe.contentWindow;
+            if (win && win.VDonzI18n) win.VDonzI18n.setLanguage(els.languageSelect.value);
+          } catch (_) {}
+        });
       });
       document.addEventListener('vdonzsi:langchange', renderI18nStatefulUI);
       // data-i18n on the theme button tracks the intended action, so a locale

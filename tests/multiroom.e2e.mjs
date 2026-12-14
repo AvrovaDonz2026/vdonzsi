@@ -1,0 +1,656 @@
+// tests/multiroom.e2e.mjs — Telegram-style single-tab multi-room regression:
+// joined rooms stay CONNECTED in the background of ONE page while the user
+// switches the visible room from the left sidebar.
+//
+//   1. Join room A in the (single) local tab; pair with remote peer A by
+//      manual codes; bidirectional chat in A.
+//   2. Join room B from the sidebar WITHOUT leaving A; pair with remote
+//      peer B; bidirectional chat in B. Peer A never sees a leave and A's
+//      native RTCPeerConnection stays `connected` throughout.
+//   3. Switch visible A -> B -> A by clicking sidebar rows: no disconnect
+//      on either side (both native PCs stay connected, live pill persists
+//      for the visible room), chat timelines do not cross.
+//   4. While viewing B, remote A sends: the A sidebar row shows unread,
+//      the message is NOT rendered in B's timeline; switching to A clears
+//      the unread badge and shows the message exactly once.
+//   5. Independent leave: leave B only (per-room control). Peer B sees the
+//      leave, B's row REMAINS saved with data-live="false" (rejoin by
+//      clicking it), A is unaffected and still exchanges chat both
+//      directions; rejoining B works.
+//   6. Refresh: the saved room list survives a reload; the outer-URL room
+//      auto-rejoins, other saved rooms stay offline until clicked, and
+//      entering each room shows only its own restored (IndexedDB) history.
+//   7. Push retain: a saved #push room joined in the background stays
+//      data-live="true" with its frame PC connected after switching away
+//      (shell owns #push too; only OBS #view&clean=1 stays standalone).
+//
+// LOCKED DESIGN (local-multiroom): iframe-per-room shell. app.js stays the
+// singleton room engine; the parent tab is the shell and each joined room
+// runs the unmodified engine in its own same-origin iframe (?embed=1 before
+// the hash) inside #roomFrameHost. Scope (corrected): #file, #push AND
+// #view use the shell; only OBS clean=1 (#view=..&clean=1) is standalone.
+// Remote peers here are therefore shell pages too — their room content is
+// reached through the same frame seam (`enterShellRoom` returns a Frame).
+//   - Sidebar rows: `.conversation-row[data-room-id][data-live]` inside
+//     `#conversationList`; visible = inner `.conversation-item` with
+//     `aria-current="true"`. Clicking a row joins (if not live) AND
+//     switches visible; clicking a live row only switches.
+//   - Unread: `.conversation-unread` inside the row; textContent is the
+//     count; hidden/absent when 0. Frames post unread to the parent.
+//   - Independent leave: `[data-leave-room-id]` inside the live row.
+//     Remove-saved is `[data-remove-room-id]` (also leaves if live).
+//   - Frames: `iframe[data-room-frame][data-room-id]` in #roomFrameHost,
+//     reached via frameLocator. `roomView()` below is the single seam.
+//   - Refresh: outer URL room auto-rejoins; saved rows for other rooms
+//     come back data-live="false" until clicked (pin asserted in step 6).
+//
+// Local only: static 127.0.0.1 server, offsite requests blocked, public STUN
+// stripped from every native RTCPeerConnection (host-only ICE on loopback).
+// Manual signaling only — no tracker/relay is contacted.
+// Run from tests/: npm run test:multiroom   (node multiroom.e2e.mjs)
+
+import { chromium } from 'playwright';
+import http from 'node:http';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(TESTS_DIR, '..');
+const TOKEN = randomBytes(3).toString('hex');
+const ROOM_A = `multiroom-a-${TOKEN}`;
+const ROOM_B = `multiroom-b-${TOKEN}`;
+const ROOM_C = `multiroom-c-push-${TOKEN}`;
+const SAVED_KEY = 'v_donz_si_saved_rooms_v1';
+const assert = (condition, message) => { if (!condition) throw new Error(message); };
+const MIME = {
+  '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript',
+  '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml',
+  '.png': 'image/png', '.ico': 'image/x-icon',
+};
+
+function startStaticServer() {
+  const server = http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const rel = url.pathname === '/' ? '/index.html' : url.pathname;
+      const allowed = rel === '/index.html' || rel === '/i18n.js' ||
+        rel === '/signaling.js' || rel === '/manual-code.js' || rel === '/file-transfer.js' || rel === '/app.js' || rel === '/styles.css' ||
+        rel.startsWith('/vendor/');
+      if (!allowed) { res.writeHead(404); return res.end(); }
+      const file = path.normalize(path.join(REPO_ROOT, rel));
+      if (!file.startsWith(REPO_ROOT)) { res.writeHead(403); return res.end(); }
+      res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream' });
+      res.end(await fs.readFile(file));
+    } catch {
+      res.writeHead(404);
+      res.end();
+    }
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () =>
+    resolve({ server, port: server.address().port })));
+}
+
+const browsers = [];
+const contexts = [];
+const blockedOffsiteRequests = [];
+let staticServer = null;
+
+// Same tailoring as manual-handoff.e2e.mjs: real RTCPeerConnection, public
+// STUN stripped, every offsite request aborted at routing. Real timers.
+async function tailorContext(context, localOrigin) {
+  await context.addInitScript(() => {
+    const NativePC = window.RTCPeerConnection;
+    if (!NativePC) return;
+    window.__multiroomHarness = { peerConnections: [] };
+    let nextId = 1;
+    window.RTCPeerConnection = function (config, ...rest) {
+      const servers = (config && Array.isArray(config.iceServers) ? config.iceServers : [])
+        .filter((server) => {
+          const urls = Array.isArray(server?.urls) ? server.urls : [server?.urls];
+          return !urls.some((url) => /^stuns?:/i.test(String(url || '')));
+        });
+      const effective = config ? { ...config, iceServers: servers } : config;
+      const pc = new NativePC(effective, ...rest);
+      window.__multiroomHarness.peerConnections.push({
+        id: nextId++, pc,
+        iceServerUrls: servers.flatMap((server) =>
+          Array.isArray(server?.urls) ? server.urls.map(String) : [String(server?.urls || '')]),
+      });
+      return pc;
+    };
+    window.RTCPeerConnection.prototype = NativePC.prototype;
+  });
+  await context.route('**/*', (route) => {
+    let origin = '';
+    try { origin = new URL(route.request().url()).origin; } catch {}
+    if (origin === localOrigin) return route.continue();
+    blockedOffsiteRequests.push(route.request().url());
+    return route.abort();
+  });
+  contexts.push(context);
+}
+
+// Locked design: each joined room renders inside its own same-origin
+// iframe (`?embed=1` engine instance) in the shell page. Playwright's
+// FrameLocator has no evaluate/waitForFunction, so room views resolve to
+// the actual Frame object (same surface as Page for our helpers). The
+// harness tailoring (STUN strip) is per-context, so it applies inside
+// frames too. `roomView` is the single seam.
+async function roomView(page, room, label = 'room view') {
+  const frameEl = page.locator(`iframe[data-room-frame][data-room-id="${room}"]`);
+  await frameEl.waitFor({ state: 'attached', timeout: 30000 })
+    .catch(() => { throw new Error(`${label}: no iframe[data-room-frame] for ${room}`); });
+  const handle = await frameEl.first().elementHandle();
+  const frame = handle ? await handle.contentFrame() : null;
+  assert(frame, `${label}: iframe for ${room} has no content frame`);
+  return frame;
+}
+
+const chatTextsOf = (view) => view.evaluate(() =>
+  Array.from(document.querySelectorAll('#chatList .chat-msg .chat-text')).map((el) => el.textContent || ''));
+
+async function waitForChatText(view, text, label) {
+  await view.waitForFunction((needle) =>
+    Array.from(document.querySelectorAll('#chatList .chat-msg .chat-text'))
+      .some((el) => (el.textContent || '') === needle), text, { timeout: 30000 })
+    .catch(async (err) => {
+      throw new Error(`${label}: never saw "${text}"; chat now=${JSON.stringify(await chatTextsOf(view).catch(() => []))} (${err.message})`);
+    });
+}
+
+async function assertChatAbsent(view, text, label) {
+  const texts = await chatTextsOf(view);
+  assert(!texts.includes(text), `${label}: found "${text}" in ${JSON.stringify(texts)}`);
+}
+
+async function sendChat(view, text, label) {
+  await view.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+  await view.locator('#chatInput').fill(text);
+  await view.locator('#chatSendBtn').click();
+  await waitForChatText(view, text, `${label} (own render)`);
+}
+
+async function waitForLive(view, label) {
+  await view.waitForFunction(() =>
+    document.querySelector('#globalStatusPill')?.classList.contains('live'), undefined, { timeout: 30000 })
+    .catch(async () => {
+      const status = await view.evaluate(() => document.getElementById('globalStatusText')?.textContent || '').catch(() => '?');
+      throw new Error(`${label}: never went live (status="${status}")`);
+    });
+}
+
+// Native-PC connection state inside one room's frame (each frame owns its
+// harness registry; a live frame holds exactly its room's PCs).
+async function pcStates(view) {
+  return view.evaluate(() => (window.__multiroomHarness?.peerConnections || []).map((r) => ({
+    id: r.id, connectionState: r.pc.connectionState, signalingState: r.pc.signalingState,
+  })));
+}
+
+async function assertPcConnected(view, label) {
+  const states = await pcStates(view);
+  assert(states.length > 0 && states.every((s) => s.connectionState === 'connected' || s.connectionState === 'connecting'),
+    `${label}: native PC(s) not connected: ${JSON.stringify(states)}`);
+  const connected = states.filter((s) => s.connectionState === 'connected').length;
+  assert(connected >= 1, `${label}: no connected native PC in ${JSON.stringify(states)}`);
+}
+
+// --- Sidebar helpers (the contract seam; see header) ---
+const rowOf = (page, room) => page.locator(`.conversation-row[data-room-id="${room}"]`);
+
+async function waitForRow(page, room, label) {
+  await rowOf(page, room).waitFor({ state: 'visible', timeout: 30000 })
+    .catch(async () => {
+      const rows = await page.evaluate(() =>
+        Array.from(document.querySelectorAll('.conversation-row')).map((el) => el.getAttribute('data-room-id')));
+      throw new Error(`${label}: no visible sidebar row for ${room}; rows=${JSON.stringify(rows)}`);
+    });
+}
+
+async function waitForVisibleRoom(page, room, label) {
+  await page.waitForFunction((wanted) => {
+    const row = document.querySelector(`.conversation-row[data-room-id="${wanted}"] .conversation-item`);
+    return !!row && row.getAttribute('aria-current') === 'true';
+  }, room, { timeout: 30000 }).catch(async () => {
+    const state = await page.evaluate(() => ({
+      hash: decodeURIComponent(window.location.hash),
+      currents: Array.from(document.querySelectorAll('.conversation-item[aria-current="true"]'))
+        .map((el) => el.getAttribute('data-room-id')),
+      identity: document.getElementById('roomIdentityValue')?.textContent || '',
+      status: document.getElementById('globalStatusText')?.textContent || '',
+    })).catch(() => ({}));
+    throw new Error(`${label}: ${room} never became the visible room: ${JSON.stringify(state)}`);
+  });
+}
+
+async function unreadOf(page, room) {
+  return rowOf(page, room).evaluate((row) => {
+    const badge = row.querySelector('.conversation-unread');
+    if (!badge) return 0;
+    const style = getComputedStyle(badge);
+    if (style.display === 'none' || style.visibility === 'hidden') return 0;
+    const n = Number.parseInt(badge.textContent || '', 10);
+    return Number.isFinite(n) ? n : 0;
+  }).catch(() => 0);
+}
+
+async function waitForUnread(page, room, atLeast, label) {
+  await page.waitForFunction(({ wanted, min }) => {
+    const row = document.querySelector(`.conversation-row[data-room-id="${wanted}"]`);
+    const badge = row?.querySelector('.conversation-unread');
+    if (!badge) return false;
+    const style = getComputedStyle(badge);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    const n = Number.parseInt(badge.textContent || '', 10);
+    return Number.isFinite(n) && n >= min;
+  }, { wanted: room, min: atLeast }, { timeout: 30000 })
+    .catch(async () => {
+      throw new Error(`${label}: unread for ${room} never reached >=${atLeast} (now ${await unreadOf(page, room)})`);
+    });
+}
+
+async function switchVisible(page, room, label) {
+  await waitForRow(page, room, label);
+  await rowOf(page, room).locator('.conversation-item').click();
+  await waitForVisibleRoom(page, room, label);
+}
+
+// Enter a room on a SHELL page and return its room Frame (the engine
+// instance). Works for the local tab and for remote shell pages alike:
+// goto the route, click the room's sidebar row if the shell has not
+// already joined the outer-URL room, then resolve the frame + its
+// manual panel inside the frame.
+async function enterShellRoom(page, baseUrl, role, room, label) {
+  await page.goto(`${baseUrl}#${role}=${encodeURIComponent(room)}&signal=manual`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  const frameEl = page.locator(`iframe[data-room-frame][data-room-id="${room}"]`);
+  const alreadyJoined = await frameEl.count().catch(() => 0);
+  if (!alreadyJoined) {
+    await waitForRow(page, room, label);
+    await rowOf(page, room).locator('.conversation-item').click();
+    await waitForVisibleRoom(page, room, label);
+  }
+  const frame = await roomView(page, room, label);
+  await frame.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+  if (await frame.evaluate(() => document.getElementById('roomDetailsPanel').classList.contains('is-closed'))) {
+    await frame.locator('#roomDetailsBtn').click();
+  }
+  await frame.locator('#manualPanel').waitFor({ state: 'visible', timeout: 30000 });
+  return frame;
+}
+
+// Manual pairing between two room views (Frames). offerView generates,
+// answerView applies the offer + publishes the answer, offerView applies
+// it. Both must go live.
+async function pairManual(offerView, answerView, label) {
+  await offerView.locator('#manualGenOfferBtn').click();
+  await offerView.waitForFunction(() => !!document.querySelector('#manualOfferCode')?.value.trim(), undefined, { timeout: 30000 });
+  const offer = await offerView.locator('#manualOfferCode').inputValue();
+  // A re-pairing answer view may still show its PREVIOUS answer in
+  // #manualAnswerCode: the field keeps the last published code until the
+  // next applyOffer overwrites it. Waiting for "non-empty" would read that
+  // stale code and the offer view would reject it as not matching the
+  // current invite, so wait until the code actually changes.
+  const previousAnswer = await answerView.locator('#manualAnswerCode').inputValue().catch(() => '');
+  await answerView.locator('#manualOfferCode').fill(offer);
+  await answerView.locator('#manualApplyOfferBtn').click();
+  await answerView.waitForFunction((previous) => {
+    const now = document.querySelector('#manualAnswerCode')?.value.trim();
+    return !!now && now !== previous;
+  }, previousAnswer, { timeout: 30000 });
+  const answer = await answerView.locator('#manualAnswerCode').inputValue();
+  await offerView.locator('#manualAnswerCode').fill(answer);
+  await offerView.locator('#manualApplyAnswerBtn').click();
+  await waitForLive(offerView, `${label} local`).catch(async (err) => {
+    const hints = await Promise.all([
+      offerView.evaluate(() => ({
+        offer: (document.querySelector('#manualOfferCode')?.value || '').slice(0, 20),
+        answer: (document.querySelector('#manualAnswerCode')?.value || '').slice(0, 20),
+        offerHint: document.querySelector('#manualOfferHint')?.textContent?.trim() || '',
+        answerHint: document.querySelector('#manualAnswerHint')?.textContent?.trim() || '',
+        status: document.getElementById('globalStatusText')?.textContent || '',
+      })).catch(() => ({})),
+      answerView.evaluate(() => ({
+        offerHint: document.querySelector('#manualOfferHint')?.textContent?.trim() || '',
+        answerHint: document.querySelector('#manualAnswerHint')?.textContent?.trim() || '',
+        status: document.getElementById('globalStatusText')?.textContent || '',
+      })).catch(() => ({})),
+    ]);
+    throw new Error(`${err.message} | local=${JSON.stringify(hints[0])} remote=${JSON.stringify(hints[1])}`);
+  });
+  await waitForLive(answerView, `${label} remote`);
+  console.log(`[pair] ${label} live`);
+}
+
+async function joinRoomFromSidebar(page, room, label) {
+  // Locked contract: one sidebar click joins in the background AND makes
+  // the room visible (frame made visible immediately); on an already-live
+  // row the same click only switches. Neither path leaves other rooms.
+  await waitForRow(page, room, label);
+  await rowOf(page, room).locator('.conversation-item').click();
+  await waitForVisibleRoom(page, room, label);
+  await page.waitForFunction((wanted) => {
+    const frame = document.querySelector(`iframe[data-room-frame][data-room-id="${CSS.escape(wanted)}"]`);
+    return !!frame;
+  }, room, { timeout: 30000 }).catch(async () => {
+    throw new Error(`${label}: no iframe[data-room-frame] appeared for ${room} after joining`);
+  });
+}
+
+async function waitForLiveFlag(page, room, live, label) {
+  await page.waitForFunction(({ wanted, wantLive }) => {
+    const row = document.querySelector(`.conversation-row[data-room-id="${CSS.escape(wanted)}"]`);
+    return !!row && row.getAttribute('data-live') === (wantLive ? 'true' : 'false');
+  }, { wanted: room, wantLive: live }, { timeout: 30000 }).catch(async () => {
+    const got = await page.evaluate((wanted) =>
+      document.querySelector(`.conversation-row[data-room-id="${wanted}"]`)?.getAttribute('data-live') ?? null, room)
+      .catch(() => 'unavailable');
+    throw new Error(`${label}: row for ${room} data-live=${got}, expected ${live}`);
+  });
+}
+
+async function assertNetworkIsolation(pagesAndFrames) {
+  for (const target of pagesAndFrames) {
+    // Frames: read the registry inside each live room frame; the shell
+    // page itself creates no RTCPeerConnections.
+    const urls = await target.evaluate(() =>
+      (window.__multiroomHarness?.peerConnections || []).flatMap((record) => record.iceServerUrls || []));
+    assert(urls.every((url) => !/^stuns?:/i.test(url)),
+      `public STUN reached Chromium: ${urls.join(', ')}`);
+  }
+  assert(blockedOffsiteRequests.every((u) => { try { return new URL(u).hostname === '127.0.0.1'; } catch { return false; } }),
+    `offsite request escaped routing: ${blockedOffsiteRequests.join(', ')}`);
+  console.log(`[fixture] offsite requests aborted by routing: ${blockedOffsiteRequests.length}`);
+}
+
+async function dumpDiagnostics(pages) {
+  for (const [label, page] of pages) {
+    try {
+      const info = await page.evaluate(() => ({
+        hash: decodeURIComponent(window.location.hash),
+        status: document.getElementById('globalStatusText')?.textContent || '',
+        identity: document.getElementById('roomIdentityValue')?.textContent || '',
+        rows: Array.from(document.querySelectorAll('.conversation-row')).map((el) => ({
+          room: el.getAttribute('data-room-id'),
+          live: el.getAttribute('data-live'),
+          current: el.querySelector('.conversation-item')?.getAttribute('aria-current'),
+          unread: el.querySelector('.conversation-unread')?.textContent?.trim() || '',
+        })),
+        frames: Array.from(document.querySelectorAll('iframe[data-room-frame]')).map((el) => el.getAttribute('data-room-id')),
+        chat: Array.from(document.querySelectorAll('#chatList .chat-msg .chat-text')).map((el) => el.textContent || ''),
+      }));
+      console.log(`[diag] ${label}: ${JSON.stringify(info)}`);
+    } catch (err) { console.log(`[diag] ${label}: unavailable (${err.message})`); }
+  }
+}
+
+const MSG = {
+  aLocal: `mroom-A-from-local-${TOKEN}`,
+  aRemote: `mroom-A-from-remote-${TOKEN}`,
+  aBgWhileViewingB: `mroom-A-bg-while-viewing-B-${TOKEN}`,
+  aAfterLeaveB: `mroom-A-after-leave-B-${TOKEN}`,
+  bLocal: `mroom-B-from-local-${TOKEN}`,
+  bRemote: `mroom-B-from-remote-${TOKEN}`,
+  bAfterRejoin: `mroom-B-after-rejoin-${TOKEN}`,
+  cLocal: `mroom-Cpush-from-local-${TOKEN}`,
+  cRemote: `mroom-Cpush-from-remote-${TOKEN}`,
+  cBgWhileInA: `mroom-Cpush-bg-while-viewing-A-${TOKEN}`,
+};
+
+let ok = false;
+let browser = null;
+let staticServerRef = null;
+const diagPages = [];
+try {
+  const started = await startStaticServer();
+  staticServer = started.server;
+  staticServerRef = started.server;
+  const baseUrl = `http://127.0.0.1:${started.port}/`;
+  const localOrigin = new URL(baseUrl).origin;
+
+  const launchOpts = {
+    headless: !process.env.VDS_HEADED,
+    args: [
+      '--no-sandbox', '--disable-dev-shm-usage', '--use-fake-device-for-media-stream',
+      '--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling',
+      '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
+      '--window-size=1280,900',
+    ],
+    ignoreDefaultArgs: ['--use-fake-ui-for-media-stream'],
+  };
+  if (process.env.VDS_CHROME_PATH) launchOpts.executablePath = process.env.VDS_CHROME_PATH;
+  else launchOpts.channel = 'chromium';
+  browser = await chromium.launch(launchOpts);
+  browsers.push(browser);
+
+  const ctxOpts = { permissions: ['camera', 'microphone'], viewport: { width: 1280, height: 900 } };
+  // ONE local page/context (the single tab under test); remotes independent.
+  const localCtx = await browser.newContext(ctxOpts);
+  const remoteACtx = await browser.newContext(ctxOpts);
+  const remoteBCtx = await browser.newContext(ctxOpts);
+  const remoteCCtx = await browser.newContext(ctxOpts);
+  for (const ctx of [localCtx, remoteACtx, remoteBCtx, remoteCCtx]) await tailorContext(ctx, localOrigin);
+
+  const local = await localCtx.newPage();
+  const remoteA = await remoteACtx.newPage();
+  const remoteB = await remoteBCtx.newPage();
+  const remoteC = await remoteCCtx.newPage();
+  diagPages.push(['local', local], ['remoteA-shell', remoteA], ['remoteB-shell', remoteB], ['remoteC-shell', remoteC]);
+  assert(localCtx.pages().length === 1, 'local tab must be a single page');
+
+  // Seed the saved list so all three rooms are sidebar-addressable:
+  // A/B are #file conversation rooms, C is a #push meeting room (step 7).
+  await local.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await local.evaluate(([key, a, b, c]) => {
+    localStorage.setItem(key, JSON.stringify([
+      { roomId: a, mode: 'file', signal: 'manual', ts: 1 },
+      { roomId: b, mode: 'file', signal: 'manual', ts: 2 },
+      { roomId: c, mode: 'push', signal: 'manual', ts: 3 },
+    ]));
+  }, [SAVED_KEY, ROOM_A, ROOM_B, ROOM_C]);
+  await local.reload({ waitUntil: 'domcontentloaded' });
+
+  // --- 1. Join A via the shell file route, pair with remote A ---
+  // Every page here (local + remotes) is a shell; room content lives in
+  // the per-room frame returned by enterShellRoom.
+  const viewA1 = await enterShellRoom(local, baseUrl, 'file', ROOM_A, 'local join A');
+  const remoteAView = await enterShellRoom(remoteA, baseUrl, 'view', ROOM_A, 'remote join A');
+  await waitForLiveFlag(local, ROOM_A, true, 'A live after outer-URL join');
+  await pairManual(viewA1, remoteAView, 'room A');
+  await sendChat(viewA1, MSG.aLocal, 'A local->remote');
+  await waitForChatText(remoteAView, MSG.aLocal, 'A local->remote received');
+  await sendChat(remoteAView, MSG.aRemote, 'A remote->local');
+  await waitForChatText(viewA1, MSG.aRemote, 'A remote->local received');
+  console.log('[chat] room A bidirectional');
+
+  // --- 2. Join B from the sidebar without leaving A ---
+  await joinRoomFromSidebar(local, ROOM_B, 'join B');
+  await waitForLiveFlag(local, ROOM_A, true, 'A stays live after B join');
+  await waitForLiveFlag(local, ROOM_B, true, 'B live after join');
+  const viewB = await roomView(local, ROOM_B, 'frame B');
+  const remoteBView = await enterShellRoom(remoteB, baseUrl, 'view', ROOM_B, 'remote join B');
+  await pairManual(viewB, remoteBView, 'room B');
+  await sendChat(viewB, MSG.bLocal, 'B local->remote');
+  await waitForChatText(remoteBView, MSG.bLocal, 'B local->remote received');
+  await sendChat(remoteBView, MSG.bRemote, 'B remote->local');
+  await waitForChatText(viewB, MSG.bRemote, 'B remote->local received');
+  console.log('[chat] room B bidirectional while A joined');
+  await assertPcConnected(await roomView(local, ROOM_A, 'frame A'), 'after joining B, frame A');
+  await assertPcConnected(viewB, 'after joining B, frame B');
+  await assertPcConnected(remoteAView, 'after joining B, remote A frame untouched');
+  // A must not have been left: its peer still sees our session live. A fresh
+  // message delivered after switching back (step 3/4) is the end-to-end
+  // proof; here assert A's history is still one switch away, unpolluted.
+  await assertChatAbsent(viewB, MSG.aLocal, 'B view');
+  await assertChatAbsent(viewB, MSG.aRemote, 'B view');
+
+  // --- 3. Switch visible B -> A -> B: no disconnect either side ---
+  await switchVisible(local, ROOM_A, 'switch B->A');
+  await waitForLive(await roomView(local, ROOM_A, 'frame A'), 'A after switch');
+  await assertChatAbsent(await roomView(local, ROOM_A, 'frame A'), MSG.bLocal, 'A view');
+  await assertChatAbsent(await roomView(local, ROOM_A, 'frame A'), MSG.bRemote, 'A view');
+  await waitForChatText(await roomView(local, ROOM_A, 'frame A'), MSG.aRemote, 'A history intact after switch');
+  await switchVisible(local, ROOM_B, 'switch A->B');
+  await waitForLive(await roomView(local, ROOM_B, 'frame B'), 'B after switch back');
+  await assertPcConnected(await roomView(local, ROOM_A, 'frame A'), 'after switch round-trip, frame A');
+  await assertPcConnected(await roomView(local, ROOM_B, 'frame B'), 'after switch round-trip, frame B');
+  await assertPcConnected(remoteAView, 'after switch round-trip, remote A frame');
+  await assertPcConnected(remoteBView, 'after switch round-trip, remote B frame');
+  console.log('[switch] round-trip with no disconnect on either room');
+
+  // --- 4. Background receive in A while viewing B -> unread, then clear ---
+  await sendChat(remoteAView, MSG.aBgWhileViewingB, 'A remote->local (background)');
+  // Discriminator (added after first failure): the message must land in
+  // hidden frame A even before any badge is judged.
+  await waitForChatText(await roomView(local, ROOM_A, 'frame A (hidden)'), MSG.aBgWhileViewingB, 'A background delivery into hidden frame');
+  await waitForUnread(local, ROOM_A, 1, 'background unread on A row');
+  await assertChatAbsent(viewB, MSG.aBgWhileViewingB, 'B view while A receives in background');
+  console.log(`[unread] A row unread=${await unreadOf(local, ROOM_A)} while viewing B; B timeline clean`);
+  await switchVisible(local, ROOM_A, 'switch to A to read background message');
+  await waitForChatText(await roomView(local, ROOM_A, 'frame A'), MSG.aBgWhileViewingB, 'A background message shown on switch');
+  const aTexts = await chatTextsOf(await roomView(local, ROOM_A, 'frame A'));
+  assert(aTexts.filter((t) => t === MSG.aBgWhileViewingB).length === 1,
+    `background message rendered != 1 time: ${JSON.stringify(aTexts)}`);
+  await local.waitForFunction((room) => {
+    const badge = document.querySelector(`.conversation-row[data-room-id="${room}"] .conversation-unread`);
+    if (!badge) return true;
+    const style = getComputedStyle(badge);
+    return style.display === 'none' || style.visibility === 'hidden' || !(Number.parseInt(badge.textContent || '', 10) > 0);
+  }, ROOM_A, { timeout: 30000 }).catch(async () => {
+    throw new Error(`unread for A did not clear after switching to it (now ${await unreadOf(local, ROOM_A)})`);
+  });
+  console.log('[unread] cleared on switch; background message shown exactly once');
+
+  // --- 5. Independent leave of B; A survives; B rejoinable ---
+  await switchVisible(local, ROOM_B, 'switch to B before leaving it');
+  const leaveB = local.locator(`[data-leave-room-id="${ROOM_B}"]`);
+  await leaveB.waitFor({ state: 'visible', timeout: 30000 });
+  await leaveB.click();
+  // Leave keeps the saved row with data-live="false" (rejoin by clicking);
+  // the live frame for B must be gone. Remove-saved is a different control.
+  await waitForLiveFlag(local, ROOM_B, false, 'B row offline after independent leave');
+  await local.waitForFunction((room) =>
+    !document.querySelector(`iframe[data-room-frame][data-room-id="${CSS.escape(room)}"]`), ROOM_B, { timeout: 30000 })
+    .catch(async () => { throw new Error('B iframe still present after independent leave'); });
+  // Peer B observes the leave: session removed (peer count 0, native PC
+  // closed). NOTE: the global pill class is NOT asserted — cleanupPeer
+  // never resets it when the last peer leaves (reported prod bug); the
+  // session/tile removal below is the real leave observable.
+  await remoteBView.waitForFunction(() => {
+    const text = (document.getElementById('peerCountLabel')?.textContent || '').trim();
+    const m = text.match(/(\d+)\s*$/);
+    return m !== null && Number.parseInt(m[1], 10) === 0;
+  }, undefined, { timeout: 30000 })
+    .catch(async () => {
+      const info = await remoteBView.evaluate(() => ({
+        peers: document.getElementById('peerCountLabel')?.textContent || '',
+        status: document.getElementById('globalStatusText')?.textContent || '',
+        tiles: document.querySelectorAll('#videoGrid .video-tile:not(#tile_local)').length,
+      }));
+      throw new Error(`peer B frame still holds the session after local leave: ${JSON.stringify(info)}`);
+    });
+  const bPcs = await pcStates(remoteBView);
+  assert(bPcs.every((s) => s.connectionState === 'closed' || s.signalingState === 'closed'),
+    `peer B native PC(s) not closed after local leave: ${JSON.stringify(bPcs)}`);
+  console.log('[leave] peer B session removed (peerCount 0, PC closed)');
+  // A untouched: still visible-switchable and bidirectional.
+  await switchVisible(local, ROOM_A, 'switch to A after leaving B');
+  await sendChat(remoteAView, MSG.aAfterLeaveB, 'A remote->local after B leave');
+  await waitForChatText(await roomView(local, ROOM_A, 'frame A'), MSG.aAfterLeaveB, 'A remote->local after B leave received');
+  await sendChat(await roomView(local, ROOM_A, 'frame A'), MSG.aAfterLeaveB + '-ack', 'A local->remote after B leave');
+  await waitForChatText(remoteAView, MSG.aAfterLeaveB + '-ack', 'A local->remote after B leave received');
+  console.log('[leave] B left independently; A bidirectional afterwards');
+
+  const remoteBView2 = await enterShellRoom(remoteB, baseUrl, 'view', ROOM_B, 'remote rejoin B');
+  await joinRoomFromSidebar(local, ROOM_B, 'rejoin B');
+  await waitForLiveFlag(local, ROOM_B, true, 'B live after rejoin');
+  await pairManual(await roomView(local, ROOM_B, 'frame B'), remoteBView2, 'room B rejoin');
+  await sendChat(await roomView(local, ROOM_B, 'frame B'), MSG.bAfterRejoin, 'B local->remote after rejoin');
+  await waitForChatText(remoteBView2, MSG.bAfterRejoin, 'B after rejoin received');
+  console.log('[leave] B rejoined and paired again');
+
+  // --- 7. Push retain: #push room C stays live in background ---
+  // (Corrected scope: shell owns #push too; only OBS clean=1 is standalone.)
+  await switchVisible(local, ROOM_A, 'switch to A before joining push C');
+  await joinRoomFromSidebar(local, ROOM_C, 'join push C');
+  await waitForLiveFlag(local, ROOM_C, true, 'push C live after join');
+  await waitForLiveFlag(local, ROOM_A, true, 'A stays live after push C join');
+  const viewC = await roomView(local, ROOM_C, 'frame C');
+  const remoteCView = await enterShellRoom(remoteC, baseUrl, 'view', ROOM_C, 'remote join push C');
+  await pairManual(viewC, remoteCView, 'push C');
+  await sendChat(viewC, MSG.cLocal, 'C local->remote');
+  await waitForChatText(remoteCView, MSG.cLocal, 'C local->remote received');
+  await sendChat(remoteCView, MSG.cRemote, 'C remote->local');
+  await waitForChatText(viewC, MSG.cRemote, 'C remote->local received');
+  // Switch away: C must stay live+connected in background.
+  await switchVisible(local, ROOM_A, 'switch away from push C to A');
+  await waitForLiveFlag(local, ROOM_C, true, 'push C stays live after switching away');
+  await assertPcConnected(viewC, 'push C frame after switching away');
+  await assertPcConnected(remoteCView, 'remote C frame after switching away');
+  // Background receive in C while viewing A: unread on C row, no leak into A.
+  await sendChat(remoteCView, MSG.cBgWhileInA, 'C remote->local (background push)');
+  await waitForUnread(local, ROOM_C, 1, 'background unread on push C row');
+  await assertChatAbsent(await roomView(local, ROOM_A, 'frame A'), MSG.cBgWhileInA, 'A view while push C receives');
+  await assertChatAbsent(await roomView(local, ROOM_A, 'frame A'), MSG.cLocal, 'A view (push C history)');
+  await switchVisible(local, ROOM_C, 'switch back to push C');
+  await waitForChatText(viewC, MSG.cBgWhileInA, 'push C background message shown on switch');
+  console.log('[push-retain] push room stayed live+connected in background, unread delivered, no leak into A');
+
+  // --- 6. Refresh: saved list survives; histories stay room-isolated ---
+  await local.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
+  await local.waitForFunction(() =>
+    document.querySelectorAll('#savedRoomList .saved-room').length >= 2, undefined, { timeout: 30000 })
+    .catch(async () => {
+      const saved = await local.evaluate((k) => localStorage.getItem(k), SAVED_KEY).catch(() => 'unavailable');
+      throw new Error(`saved room list did not survive refresh: ${saved}`);
+    });
+  for (const room of [ROOM_A, ROOM_B, ROOM_C]) await waitForRow(local, room, 'post-refresh sidebar');
+  // Locked refresh semantics: the outer-URL room (C, last visible route)
+  // auto-rejoins live; A/B stay saved-but-offline until clicked. ASSUMPTION
+  // (flagged to production): shell rewrites outer hash to the visible room
+  // on join/switch, so C is the outer room here. If prod keeps the first
+  // room in the URL instead, flip these pins to that room.
+  await waitForLiveFlag(local, ROOM_C, true, 'outer-URL room (last visible) auto-rejoins after refresh');
+  await waitForLiveFlag(local, ROOM_A, false, 'A offline (not auto-rejoined) after refresh');
+  await waitForLiveFlag(local, ROOM_B, false, 'B offline (not auto-rejoined) after refresh');
+  // Enter A (saved row click joins + switches) and check its restored
+  // history has A messages only; then B likewise.
+  await joinRoomFromSidebar(local, ROOM_A, 'post-refresh enter A');
+  await local.waitForTimeout(1500); // IDB decrypt/load settle
+  const restoredA = await chatTextsOf(await roomView(local, ROOM_A, 'frame A'));
+  for (const own of [MSG.aLocal, MSG.aRemote]) {
+    assert(restoredA.includes(own), `A history after refresh missing "${own}": ${JSON.stringify(restoredA)}`);
+  }
+  for (const foreign of [MSG.bLocal, MSG.bRemote, MSG.bAfterRejoin, MSG.cLocal, MSG.cRemote, MSG.cBgWhileInA]) {
+    assert(!restoredA.includes(foreign), `cross-room history leak into A after refresh: "${foreign}" in ${JSON.stringify(restoredA)}`);
+  }
+  await joinRoomFromSidebar(local, ROOM_B, 'post-refresh enter B');
+  await local.waitForTimeout(1500);
+  const restoredB = await chatTextsOf(await roomView(local, ROOM_B, 'frame B'));
+  for (const own of [MSG.bLocal, MSG.bRemote]) {
+    assert(restoredB.includes(own), `B history after refresh missing "${own}": ${JSON.stringify(restoredB)}`);
+  }
+  for (const foreign of [MSG.aLocal, MSG.aRemote, MSG.aBgWhileViewingB, MSG.aAfterLeaveB, MSG.cLocal, MSG.cRemote, MSG.cBgWhileInA]) {
+    assert(!restoredB.includes(foreign), `cross-room history leak into B after refresh: "${foreign}" in ${JSON.stringify(restoredB)}`);
+  }
+  console.log(`[refresh] saved list intact; A history=${JSON.stringify(restoredA)} B history=${JSON.stringify(restoredB)}`);
+
+  assert(localCtx.pages().length === 1, `local tab spawned extra pages: ${localCtx.pages().length}`);
+  await assertNetworkIsolation([
+    await roomView(local, ROOM_A, 'frame A'), await roomView(local, ROOM_B, 'frame B'), await roomView(local, ROOM_C, 'frame C'),
+    remoteAView, remoteBView2, remoteCView,
+  ]);
+
+  ok = true;
+  console.log('[result] PASS multiroom: single-tab A+B(+push C) concurrent, switch no-disconnect, bg unread, independent leave, refresh isolation');
+} catch (error) {
+  console.error('FAIL multiroom:', error && (error.stack || error.message || error));
+  await dumpDiagnostics(diagPages).catch(() => {});
+  process.exitCode = 1;
+} finally {
+  for (const ctx of contexts) { try { await ctx.close(); } catch {} }
+  for (const instance of browsers) { try { await instance.close(); } catch {} }
+  if (staticServerRef) await new Promise((resolve) => staticServerRef.close(() => resolve()));
+}
+process.exit(ok ? 0 : 1);

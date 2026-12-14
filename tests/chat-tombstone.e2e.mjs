@@ -296,7 +296,7 @@ try {
 
   const roomA = `tomb-a-${TOK}`;
   const roomB = `tomb-b-${TOK}`;
-  const url = (mode, room) => `${baseUrl}#${mode}=${encodeURIComponent(room)}&signal=nostr`;
+  const url = (mode, room) => `${baseUrl}?embed=1#${mode}=${encodeURIComponent(room)}&signal=nostr`;
   const names = [`S-${TOK}`, `R-${TOK}`, `D-${TOK}`];
   await enter(s.page, url('push', roomA), names[0]);
   await enter(d.page, url('view', roomA), names[2]);
@@ -712,7 +712,7 @@ try {
       if (document.querySelectorAll('#chatList .chat-msg').length) throw new Error('clear did not synchronously remove the pre-context message');
       const postClearId = send(postClearText);
       return { temporaryId, postClearId };
-    }, { roomUrl: `${baseUrl}#push=${encodeURIComponent(legacyRoom)}&signal=manual`, temporaryText, postClearText });
+    }, { roomUrl: `${baseUrl}?embed=1#push=${encodeURIComponent(legacyRoom)}&signal=manual`, temporaryText, postClearText });
     assert(temporaryId && postClearId && temporaryId !== postClearId, 'load-boundary messages must have distinct DOM record ids');
     // Clear contract (all entry formats, zero-deadline legacy included): a
     // clear that lands before the room context exists wipes the room's PRIOR
@@ -768,7 +768,7 @@ try {
       `clear must remove the room's retained attachment byte rows (keys=${JSON.stringify(legacyKeys)})`);
     // Post-clear message survives leave + re-entry; cleared legacy history must not revive.
     await legacy.page.click('#leaveRoomBtn');
-    await legacy.page.goto(`${baseUrl}#push=${encodeURIComponent(legacyRoom)}&signal=manual`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await legacy.page.goto(`${baseUrl}?embed=1#push=${encodeURIComponent(legacyRoom)}&signal=manual`, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await legacy.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
     await until(() => legacy.page.evaluate((txt) =>
       Array.from(document.querySelectorAll('#chatList .chat-text'), (el) => el.textContent || '').includes(txt), postClearText),
@@ -802,7 +802,7 @@ try {
       ],
       exclusions: [{ id: migExcludedId, ts: Date.now() - 500 }],
     });
-    await mig.page.goto(`${baseUrl}#push=${encodeURIComponent(migRoom)}&signal=manual`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await mig.page.goto(`${baseUrl}?embed=1#push=${encodeURIComponent(migRoom)}&signal=manual`, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await mig.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
     await until(() => mig.page.evaluate((txt) =>
       Array.from(document.querySelectorAll('#chatList .chat-text'), (el) => el.textContent || '').includes(txt), migKeepText),
@@ -890,7 +890,7 @@ try {
         return orig.call(this, algorithm, ...rest);
       };
     });
-    const roomUrl = `${baseUrl}#push=${encodeURIComponent(slowRoom)}&signal=manual`;
+    const roomUrl = `${baseUrl}?embed=1#push=${encodeURIComponent(slowRoom)}&signal=manual`;
     await slow.page.goto(roomUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await slow.page.waitForFunction(() => window.__chatGate && window.__chatGate.hits >= 1, null, { timeout: 15000 });
     // The load is now suspended before it adopts its context (chatRoomCtx is
@@ -998,8 +998,8 @@ try {
         return orig.call(this, algorithm, ...rest);
       };
     });
-    const swUrlA = `${baseUrl}#push=${encodeURIComponent(swRoomA)}&signal=manual`;
-    const swUrlB = `${baseUrl}#push=${encodeURIComponent(swRoomB)}&signal=manual`;
+    const swUrlA = `${baseUrl}?embed=1#push=${encodeURIComponent(swRoomA)}&signal=manual`;
+    const swUrlB = `${baseUrl}?embed=1#push=${encodeURIComponent(swRoomB)}&signal=manual`;
     await sw.page.goto(swUrlA, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await sw.page.waitForFunction(() => window.__switchGate && window.__switchGate.hits >= 1, null, { timeout: 15000 });
     await sw.page.evaluate(({ urlB, text }) => {

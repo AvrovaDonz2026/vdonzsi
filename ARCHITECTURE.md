@@ -83,6 +83,27 @@ flowchart LR
     FilePc -->|"DTLS 之上的 SCTP 文件分片"| PeerB
 ```
 
+多房间 shell 运行时时，父页面只保留清单/可见性/未读/生命周期，每个已加入房间是一个同源 iframe 中的独立引擎实例（各自 peerId、信令、PC、聊天存储与手动码面板）：
+
+```mermaid
+flowchart LR
+    subgraph Parent["父页面（shell，普通 #file/#push/#view 路由）"]
+        Sidebar["左侧房间列表<br/>已保存清单 · data-live · 未读"]
+        Host["#roomFrameHost<br/>可见帧 is-visible"]
+        Store["localStorage<br/>v_donz_si_saved_rooms_v1"]
+    end
+    subgraph Frames["同源 iframe（每房间一个，?embed=1）"]
+        FA["房间 A 引擎<br/>独立 peerId/信令/PC/IDB"]
+        FB["房间 B 引擎<br/>独立 peerId/信令/PC/IDB"]
+    end
+    Sidebar -->|"点击：加入(若离线)并切换可见性"| Host
+    Host --- FA
+    Host --- FB
+    FA -->|"READY / UNREAD / LEAVE<br/>postMessage(origin, 已登记 source)"| Sidebar
+    Sidebar -->|"VISIBLE / LEAVE"| FA
+    Store --- Sidebar
+```
+
 ### 2.1 文件、模块与加载关系
 
 `index.html` 是唯一页面；样式与逻辑都在同源静态模块里。没有打包器、转译器或运行时依赖注入。
@@ -106,7 +127,7 @@ flowchart LR
 
 - **必需资源**：`index.html` 加载 `styles.css`、语言资源 `i18n.js` 和同源原生模块 `app.js`。`app.js` 静态导入 `./manual-code.js` 与 `./file-transfer.js`（手动码信封、文件分片成帧、接收几何校验、名称/MIME 清洗与通道背压等待），缺少任一文件都会影响所有模式的启动，手动码与纯 Tracker 也一样。
 - **按需资源**：`signaling.js` 与 `vendor/` 提供加密信令和手动二维码；显式 Tracker 不依赖它们，但完整部署应保留，否则 MQTT / Nostr、节点默认值和二维码不可用。
-- **模块布局**：`index.html` + `styles.css` 是页面与样式；`i18n.js` 是同步语言资源；`app.js` 是唯一应用模块；`manual-code.js` 与 `file-transfer.js` 是纯辅助模块；`signaling.js` 是动态加载的信令/二维码模块；`vendor/` 放 MQTT、Noble 与二维码实现。没有构建步骤、没有后端状态：房间状态只存在于各浏览器页面内；刷新页面即离开房间。完整部署清单见第 10 节。界面是会话优先的单页布局：左侧会话列表（本机保存的已进房间）、中间聊天区、顶部按钮开合的房间详情与媒体区；同一时刻只有一个活动房间，切换会话走原有的进入/离开生命周期，不做后台多会话。已保存房间清单只存房间密钥与路由元数据（`v_donz_si_saved_rooms_v1`，见 9.5 节），不改变单房间的运行模型。
+- **模块布局**：`index.html` + `styles.css` 是页面与样式；`i18n.js` 是同步语言资源；`app.js` 是唯一应用模块；`manual-code.js` 与 `file-transfer.js` 是纯辅助模块；`signaling.js` 是动态加载的信令/二维码模块；`vendor/` 放 MQTT、Noble 与二维码实现。没有构建步骤、没有后端状态：房间状态只存在于各浏览器页面内；刷新页面会离开当前页面内的房间，并在重新打开外层 URL 指向的房间时重新加入。完整部署清单见第 10 节。界面是会话优先的单页布局：左侧房间列表（本机保存的已进房间）、中间房间区、顶部按钮开合的房间详情与媒体区。普通房间由 shell 托管：每个已加入房间是同源 iframe 中的独立引擎实例，切换只改可见性，后台房间保持连接（见 3.1）。已保存房间清单只存房间密钥与路由元数据（`v_donz_si_saved_rooms_v1`，见 9.5 节）；每个引擎实例仍是单房间模型，多房间靠多个实例（同页 iframe 或多个标签页）。
 
 ## 3. 身份与寻址
 
@@ -118,13 +139,15 @@ flowchart LR
 | --- | --- | --- | --- |
 | 空 | home | 首页 | — |
 | `#push=<密钥>` | 会议/推流 | `push` 为空时立即生成 10 词助记词 | 不看 `clean`。 |
-| `#view=<密钥>` | 观看/OBS | **空值保持空房间**，由 `enterMode` 再生成助记词 | `clean=1` 进入 OBS 纯净模式；其它值不算纯净。 |
-| `#file=<密钥>` | 文件快传 | `file` 为空时立即生成 10 词助记词 | 不看 `clean`。 |
+| `#view=<密钥>` | 观看/OBS | **空值保持空房间**，由 `enterMode` 再生成助记词 | `clean=1` 进入 OBS 纯净模式（直接单房间页面，不进入 shell）；其它值不算纯净。 |
+| `#file=<密钥>` | 文件快传 | `file` 为空时立即生成 10 词助记词 | 不看 `clean`；普通路由由 shell 托管。 |
 | 其它/未知参数 | home | 回首页 | 只认 `push`/`view`/`file`。 |
 
 `signal` 参数只接受 `auto`、`tracker`、`mqtt`、`nostr`、`manual`；其它值归一化为空。**房间 hash 缺 `signal` 时按旧版多 Tracker 路径走**（首页下拉的自动选择不被 URL 覆盖），并把下拉重置为 `tracker`。首页三个进入按钮都会写回 `&signal=<下拉值>`；「进入观看端」要求先有密钥，空值提示 `room.need`；会议与文件按钮允许自动生成。首页主按钮「开始聊天」复用原来的文件按钮和 `#file=` 路由（不新增路由、不改连接方式）；会议/观看为次级入口。
 
-分享链接由 `buildShareUrls()` 生成四条：`chat` 为 `#file=<密钥>`（聊天/文件邀请，常驻显示），`push` 为 `#push=<密钥>`（参会链接，只在 push/会议模式显示，`meetingLinkWrap`），`obs` 为 `#view=<密钥>&clean=1`，`view` 为 `#view=<密钥>`；当前信令方式不是 `tracker` 时四者都追加 `&signal=<方式>`。分享面板始终显示「聊天链接」「OBS 纯净链接」与「观看 / 文件链接」。
+分享链接由 `buildShareUrls()` 生成四条：`chat` 为 `#file=<密钥>`（聊天/文件邀请，常驻显示），`push` 为 `#push=<密钥>`（参会链接，只在 push/会议模式显示，`meetingLinkWrap`），`obs` 为 `#view=<密钥>&clean=1`，`view` 为 `#view=<密钥>`；当前信令方式不是 `tracker` 时四者都追加 `&signal=<方式>`。分享链接始终去掉内部的 `?embed=1` 参数，收到链接的人打开的是普通页面而不是 shell 帧。
+
+**多房间 shell（同一标签页）**：普通的 `#file` / `#push` / `#view` 房间由父页面 shell 托管：每个已加入房间在自己的同源 iframe（`…?embed=1#<模式>=<密钥>&signal=…`）里运行完整的单房间引擎，shell 只负责已保存清单、可见性、未读和生命周期。切换房间只切换 iframe 可见性（`shellShowRoom`），**不调用** `leaveCurrentRoom`/`enterMode`，所以后台房间保持连接。外层 URL 用 `history.replaceState` 始终指向可见房间（切换后刷新会重新加入它）；`#view=…&clean=1` 的 OBS 纯净模式仍是直接单房间页面，不进入 shell。`?embed=1` 在顶层打开时是普通引擎页面（隐藏 shell 自己的侧栏等），只有被 shell iframe 承载时才进入隐藏、受限模式。
 
 ### 3.2 房间密钥
 
@@ -606,6 +629,7 @@ img-src 'self' data: blob:;
 media-src 'self' blob:;
 font-src 'self';
 connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*;
+frame-src 'self';
 worker-src 'none';
 base-uri 'self';
 form-action 'self'
@@ -615,9 +639,11 @@ form-action 'self'
 
 CSP 是**浏览器强制**的加载边界，不是网络隔离：页面仍会连接操作者选择的公共信令/STUN 节点；`connect-src` 允许所有 `wss:`，因此节点域名不受白名单限制。
 
+`frame-src 'self'` 只允许同源 iframe，是多房间 shell 的最小权限。shell 与房间帧之间的 `postMessage` 双向校验：父页面只接受 `event.origin === location.origin` 且 `event.source` 是**已登记** iframe 的 `contentWindow` 的消息，并按类型（READY / UNREAD / LEAVE）校验字段；帧只接受 `event.source === window.parent` 且同源的消息，只处理 VISIBLE / LEAVE，且 `visible` 必须是布尔值。房间身份永远来自父页面的登记表，绝不来自消息载荷，所以一个帧只能代表它自己的房间。发送一律指定目标 origin，从不使用 `'*'`。
+
 ### 9.5 本机存储的可见性
 
-IndexedDB 不随请求发给托管方。`msgs` 中的房间记录用 HKDF 派生的房间密钥做 AES-GCM 加密；`files` 中的附件字节分块加密。但房间指纹、附件标识、大小、写入时间和 `expiry|<房间指纹>` 中的期限不是机密。期限与加密记录在同一事务中写入，供首页清理使用。界面语言和自定义节点只存本机；显示名称也存本机，但会经 `ctrl` 同步给房内成员。已保存房间清单（`v_donz_si_saved_rooms_v1`）同样只在本机：每项仅含规范化后的房间密钥、进入方式（`push`/`view`/`file`）、信令方式和上次进入时间，最多 8 项，加载时逐项校验（只读，不写回；无效条目在下一次变更时被清理）；房间密钥本身就是入房凭证，因此清单不存消息、附件或邀请 URL，也从不发送给服务器或房内成员。多房间同时在线靠多标签页：`openSavedRoomInNewTab`（首页已保存列表与房间内会话列表共用）用 `window.open(..., '_blank')` 以对应 hash 打开新标签页并清空 `opener`，每个标签页仍是上述单活动房间模型，各自持有独立的信令与 WebRTC 状态；同一标签页内不会并行运行两个房间。清单跨标签页同步：`storage` 事件（键 `v_donz_si_saved_rooms_v1` 或被清除）触发 `adoptStoredSavedRooms` 重新读取并只更新列表，不触碰活动房间会话；每次变更（`mutateSavedRooms`）都先读取最新存储再应用，避免恢复别处已删除的条目或丢失别处新增的条目。启动时只读取并校验清单、不写回，防止旧标签页覆盖其他标签页刚写入的房间。不能据此推断整个浏览器存储都已加密。
+IndexedDB 不随请求发给托管方。`msgs` 中的房间记录用 HKDF 派生的房间密钥做 AES-GCM 加密；`files` 中的附件字节分块加密。但房间指纹、附件标识、大小、写入时间和 `expiry|<房间指纹>` 中的期限不是机密。期限与加密记录在同一事务中写入，供首页清理使用。界面语言和自定义节点只存本机；显示名称也存本机，但会经 `ctrl` 同步给房内成员。已保存房间清单（`v_donz_si_saved_rooms_v1`）同样只在本机：每项仅含规范化后的房间密钥、进入方式（`push`/`view`/`file`）、信令方式和上次进入时间，最多 8 项，加载时逐项校验（只读，不写回；无效条目在下一次变更时被清理）；房间密钥本身就是入房凭证，因此清单不存消息、附件或邀请 URL，也从不发送给服务器或房内成员。同一标签页内的多房间由 shell 托管：每个已加入房间在独立的同源 iframe 引擎实例中运行（见 3.1 与 9.4），切换只改可见性。首页已保存列表的 ↗ 仍可用 `window.open(..., '_blank')` 另开标签页（并清空 `opener`），但不再是多房间的唯一途径；每个 iframe 和每个标签页都各自持有独立的信令与 WebRTC 状态。清单跨标签页同步：`storage` 事件（键 `v_donz_si_saved_rooms_v1` 或被清除）触发 `adoptStoredSavedRooms` 重新读取并只更新列表，不触碰活动房间会话；每次变更（`mutateSavedRooms`）都先读取最新存储再应用，避免恢复别处已删除的条目或丢失别处新增的条目。启动时只读取并校验清单、不写回，防止旧标签页覆盖其他标签页刚写入的房间。不能据此推断整个浏览器存储都已加密。
 
 Cookie 只用于旧版聊天记录的一次性迁移：进房时读取本房间旧条目、导入后删除该条目；新记录不再写 Cookie。清除站点数据会同时丢失 IndexedDB 与旧 Cookie 历史。
 
@@ -655,7 +681,7 @@ Cookie 只用于旧版聊天记录的一次性迁移：进房时读取本房间�
 - **存储测试** `npm run test:storage` 在 Chromium 和 Firefox 中覆盖过期条目清理、零期限或缺失期限的旧条目不误删、超上限加载修剪、跨标签页期限可见性，并从迁移后的卡片下载 `legacy.bin`，核对文件名和全部 8 个字节，而不只检查下载按钮可见。它还门控聊天记录解密，在加载窗口内触发 `pagehide`，断言这次写入不会用未合并的快照覆盖已持久化记录，最终合并结果保留持久化记录与 v4 附件。附件 v4 部分验证常规、多分片与零字节行用独立密钥 + AAD 往返成功；被篡改的分片顺序、总大小或用错密钥的行一律不可解密/下载，也不会回退到旧格式；无版本的旧 packed 行仍可读。它还验证加载状态在加载结束后清除，并在语言切换时用存储的键与参数重新渲染。它在一次被挂起的 IDB 读取/解密期间执行清空，确认旧快照不会复活，清空期间新发的消息在离开、重进和刷新后仍然存在，清空的排除标记也持久保留。它还在 `onversionchange` 之后让两个并发写入重新打开当前版本的数据库，确认写入不会失败或产生两个句柄。
 - **顺序测试** `tests/chat-ordering.e2e.mjs` 由 `npm run test:ordering` 运行，是选定的有限确定性竞态矩阵，只覆盖协议导出的合法跨通道类，不覆盖所有交错：ctrl 按方向有序，fa1 的 accept 先于二进制，因此 chunk-before-accept、done-ack-before-accept 以及 done/abort-before-meta 不属于合法调度；四条文件通道彼此独立。覆盖类包括：O1 在捐赠方 Blob 读取被门控时验证回放卡片、文字与元信息先到、卡片保持待定、释放后内容与摘要一致（不验证历史协议 `done:true` 先于附件字节：`done:true` 在文件发送和 ACK 等待结束后才发出，只有收到确认时才说明接收方已确认）；O2 按住接收方最后一个分片，验证 ctrl file-done 先到时不提前完成、释放后只完成一次并收到确认；O3 验证离开后旧房间立即逻辑分离，旧房间的后续 ctrl 帧不进入新房间，反之亦然（传输层尾流数据有界排空，与逻辑分离正交）；O4 以真实门控让同一 aid 的历史持有请求与实时 file-meta 竞争，验证中途加入者只保留一张卡片、以该 aid 下载到与原件一致的字节，并确定性覆盖同 aid 的实时采用；O5 验证捐赠者对首个回放附件的 ACK 在其等待计时结束前到达时被复用，下一个附件立即继续，两个附件的总回放耗时有上限（不断言所有排列）；O6 在真实回放中扣留尾片并关闭捐赠方实际使用过的文件通道，验证发送方不发 file-done 而中止、file-abort 仅在 ctrl 仍活动时发出且中止迅速、发送方的回放行被清理而原有已完成传输行保留、请求方不会误报 Done（不断言所有排列）；O7 把接收方的 file-done-ack 提前到发送方 file-done 派发之前（发送方的 done 帧被扣住），验证早到的 ACK 被缓存、发送方只派发一次 done、释放后不产生第二个 ACK，最终一张卡片/一次完成且字节摘要一致；O8 在接收方已 finalize 后才投递 file-abort，验证晚到的 abort 不会撤销 Done、不产生重复 ACK 或传输行，字节仍可下载且摘要一致；O9 覆盖零字节 live 与零字节历史回放（done→持久化→ACK），验证 0 个二进制分片、恰好一次 done、accept 先于 ACK、0 字节下载；O10 在接收方扣住一个非尾部分片时先送 ctrl file-done，验证尾片已到也不提前完成、释放中间片后只 finalize/ACK 一次且分片不重复，字节摘要一致；O11 反向覆盖 O4：加入者在尚不知附件时发出的真实 chat-sync-request 被原生 ctrl 发送边界扣住，一次真实实时附件的 file-meta 先到后原样释放该 request，实时字节完成并被接受、卡片 Done、下载 SHA-256 一致后，再释放其产生的真实 chat-sync-pull；捐赠者按同一 aid 回放，历史批次中的文件记录按 aid 去重，随后 hist:true file-meta 被显式拒绝且不 accept/ack，最终只有一张卡片和一条接收行，下载字节与原件一致。O12 覆盖同一 aid 在加入者实时接收仍未完成时由真实第三成员提供历史回放的顺序：测试只扣住并释放真实原生通道帧，待两条路径都结算后断言最终只有一张卡片、没有残留的 pending 行，下载字节与原件一致。O13 扣住真实的 accept，验证发送方在 accept 阶段的有界等待后以 0 个二进制分片中止、不产生 done-ack，迟到的 accept 不会复活已中止的传输；O14 在接收方已 finalize 且 done-ack 被扣住时让发送方在尾片后关闭已用通道并先投递 abort，验证接收方仍为 Done、只有一次 ACK 和一条传输行且摘要一致；O15 在接收方边界扣住真实实时 file-meta，由第三位成员的同 aid 历史先完成，释放后仍只有一张卡片、没有残留的实时 pending 行；O16 与 O15 相同但扣住真实历史文件通道分片，使释放实时元信息时历史仍在进行，实时被拒绝后历史结算为一张卡片且摘要一致；O17 只覆盖当前无 fa1 的旧路径分支，把真实出站 file-pc-answer 改写为不带 sup:'fa1' 并扣住接收方的 done-ack，完成只证明当前回退路径，不证明与真实历史版本互操作；O18 以 page.evaluate 在活动的 A 与 B 页面上现场安装探针，并在请求方进入前断言探针已就绪。它扣住旧捐赠者 A 的真实历史 file-meta，再扣住第二位捐赠者 B 的真实 offer 以便选中 A，请求方在真实静默失败后按现有 60 秒夹具重试并生成新的 rid 与 offer。释放 B 的 offer 后，原生请求者收到 A 与 B 同一 aid 但记录 id 与 seq 不同的历史元信息。它先释放 B 的前缀分片，再释放 A 的陈旧元信息，最后释放 B 的尾部分片。陈旧的 A 没有字节、accept 或 ack，B 的全部有序分片到达，最后一个分片之后恰好一次 accept 与一次 ack，最终一条 Done 行与一张卡片且下载摘要一致，并以 try/finally 释放与恢复。O19 在能力未知时由 page.evaluate 在活动的 L 页面上现场安装包装，并在 R 进入前断言 window.__ordO19 带有 release 与 restore，L 不重新导航。它扣住真实的入站 file-pc-answer，先收到真实的 chat-sync-pull，800 毫秒后原样释放该事件，随后才出现历史 file-meta，最终一张卡片且下载摘要一致。O19 的迟到分支在请求方公开清除并结束回放后释放被扣住的应答，验证不再出现历史元信息、accept 或 done-ack，也没有卡片复活。O20 在旧捐赠者的最后分片之前扣住数据，再发起新的请求并以新的 rid 释放。陈旧的 rid 保持被扣住，最终 B 的全部片段、身份、一条行、一张卡片、一次 ack 与摘要一致。
 - **迟到名称同步** `tests/late-join-name.e2e.mjs` 由 `npm run test:late-join` 运行：成员已进房后保存名称，新成员再通过会议链接加入；首个 `display-name`/`device-info` ctrl 帧被丢弃时，重试同步仍会把名称和设备信息送达。
-- **CI 条件**（`.github/workflows/ci.yml`）：PR 和推送到 `main` 时依次运行 `npm test`（会议、Tracker、聊天、文件扇出、CSP）、`test:late-join`、`test:tombstone`、`test:ordering`、`test:manual`；PR/push 额外安装 Firefox 运行 `test:storage`（唯一使用 Firefox 的用例），并用 Chromium 运行 `test:signaling-media` 与 `test:ui`；定时或手动触发的线上冒烟用 `VDS_BASE_URL` 对已部署页面运行 `npm test`。工作流固定 Node 22、Playwright 1.62.0，并上传 `VDS_EVIDENCE_PATH` 证据（保留 7 天）。
+- **CI 条件**（`.github/workflows/ci.yml`）：PR 和推送到 `main` 时依次运行 `npm test`（会议、Tracker、聊天、文件扇出、CSP）、`test:late-join`、`test:tombstone`、`test:ordering`、`test:manual`；PR/push 额外安装 Firefox 运行 `test:storage`（唯一使用 Firefox 的用例），并用 Chromium 运行 `test:signaling-media`、`test:ui` 与 `test:multiroom`（同标签页 A+B 双房间与后台 `#push` C 房间同时在线、切换可见房间不断连、后台房间未读、独立离房与重进、刷新后仅外层 URL 房间自动重连且各房间历史隔离）；定时或手动触发的线上冒烟用 `VDS_BASE_URL` 对已部署页面运行 `npm test`。工作流固定 Node 22、Playwright 1.62.0，并上传 `VDS_EVIDENCE_PATH` 证据（保留 7 天）。
 - **触发条件的实际范围**：`VDS_BASE_URL` 只被 `tests/meeting.e2e.mjs` 读取，因此定时/手动触发的线上冒烟只改变 `npm test` 的页面来源；同一工作流中的其余脚本仍对本地回环夹具运行。线上冒烟中 `meeting.e2e.mjs` 跳过聊天与文件扇出阶段，它们只在本地 `npm test` 运行。
 - **边界**：回环测试验证协议行为，不代表公共节点、真实旧版本兼容性或跨网络 NAT 在生产可用；测试中的「旧版」是抑制聊天帧的注入模型，不是真实历史构建。生产冒烟说明见 [README](./README.md#本地测试)。
 
@@ -669,7 +695,8 @@ Cookie 只用于旧版聊天记录的一次性迁移：进房时读取本房间�
 - **链接泄露即入房**：没有口令二次校验、没有管理员踢人等服务端治理（浏览器端断开仅关本地会话）。
 - **本机历史与保管**：聊天记录和附件只在本机保留 48 小时（每次写入或离开刷新），需要在线且声明聊天能力的对端才能回放缺失历史；没有在线来源时只能恢复本机已有记录。清除站点数据会丢失本机历史，服务端没有备份；删除或清空只影响本机。
 - **旧版本互操作**：协议只保证当前实现与「未声明新能力」的旧路径共存；没有完整的跨版本测试矩阵。新版能力位（`fa1`、`chat-v1`、`voice-v1`、`viewer-quality-v1`、`ti`）缺失时各自回退。
-- **浏览器存储配额**：代码上限是每源 512 MiB 附件 + 每房间 200 条记录，但浏览器可能给更小的配额；配额失败会显式提示并停止该次持久化，不静默降级为明文。
+- **浏览器存储配额**：代码上限是每源 512 MiB 附件 + 每房间 200 条记录，但浏览器可能给更小的配额；配额失败会显式提示并停止该次持久化，不静默降级为明文。512 MiB 附件上限是同源共享的：shell 里同时在线的多个房间一起计入，新附件可能淘汰别的在线房间的最旧附件字节（聊天记录本身按房间保留，淘汰的是可重新请求的附件副本）。
+- **多房间资源**：同一页面最多 4 个在线房间（每个 iframe 一个完整引擎实例），每个实例有自己的连接、定时器、聊天存储连接和媒体元素。后台房间保持连接但静音，且不允许获取摄像头/麦克风（共享设备只给可见房间）；设备被可见房间占用时，其他房间的采集会失败并提示。刷新只重新加入外层 URL 指向的房间，其他已保存房间需重新点击。
 
 ## 13. 维护者速查
 

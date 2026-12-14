@@ -386,7 +386,10 @@ async function openRoomDetails(page) {
   await panel.waitFor({ state: 'visible', timeout: 20000 });
 }
 async function enterRoom(page, url) {
-  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  // Multi-room shell: legacy engine tests drive the embedded engine route
+  // directly (?embed=1) so in-room behaviour is exercised unchanged.
+  const engineUrl = url.replace(/([^?#]+)#/, '$1?embed=1#');
+  await page.goto(engineUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
   // Direct hash URLs auto-enter the room: never click #startPushBtn.
   await page.waitForSelector('#leaveRoomBtn', { state: 'visible', timeout: 30000 });
 }

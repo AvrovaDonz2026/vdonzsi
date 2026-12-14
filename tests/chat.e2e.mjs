@@ -70,6 +70,7 @@ async function showRoomMedia(page) {
   await panel.waitFor({ state: 'visible', timeout: 20000 });
 }
 async function enter(page, url, name) {
+  // URLs from url()/urlC() below already carry ?embed=1 (embedded engine).
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
   await page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
   if (name) {
@@ -266,7 +267,7 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
   const signal = local ? 'nostr' : 'auto';
   const roomA = `chat-a-${randomBytes(3).toString('hex')}`;
   const roomB = `chat-b-${randomBytes(3).toString('hex')}`;
-  const url = (mode, room) => `${root}#${mode}=${encodeURIComponent(room)}&signal=${signal}`;
+  const url = (mode, room) => `${root}?embed=1#${mode}=${encodeURIComponent(room)}&signal=${signal}`;
   const uA = { meeting: url('push', roomA), view: url('view', roomA), file: url('file', roomA) };
   const uB = url('push', roomB);
   const tag = randomBytes(3).toString('hex');
@@ -1102,7 +1103,7 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
     // Room-scoped: the script no-ops on any navigation whose hash does not
     // name roomC, so later rooms (ZWSP, startup-prune) are never seeded.
     const roomC = `chat-c-${randomBytes(3).toString('hex')}`;
-    const urlC = (mode) => `${root}#${mode}=${encodeURIComponent(roomC)}&signal=${signal}`;
+    const urlC = (mode) => `${root}?embed=1#${mode}=${encodeURIComponent(roomC)}&signal=${signal}`;
     await p1.context.addInitScript((room) => {
       if (!location.hash.includes(room)) return; // room-scoped: no seed elsewhere
       if (window.__peerIdSeeded) return;

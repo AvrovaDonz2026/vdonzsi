@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>v.donz.si</title>
   <meta name="theme-color" content="#EDEAE0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; worker-src 'none'; base-uri 'self'; form-action 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; frame-src 'self'; worker-src 'none'; base-uri 'self'; form-action 'self'">
   <script src="i18n.js"></script>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23110F0C'/%3E%3Cg fill='none' stroke='%239C3A24' stroke-width='2'%3E%3Ccircle cx='32' cy='32' r='21' opacity='.35'/%3E%3Ccircle cx='32' cy='32' r='13' opacity='.65'/%3E%3Ccircle cx='32' cy='32' r='5' opacity='.9'/%3E%3C/g%3E%3Ccircle cx='32' cy='32' r='2.5' fill='%23D2764F'/%3E%3C/svg%3E">
   <script type="module" src="app.js"></script>
@@ -134,6 +134,11 @@
           <button type="button" class="btn btn-sm" id="roomDetailsBtn" aria-expanded="false" aria-controls="roomDetailsPanel" data-i18n-title="conversation.details.open" title="打开房间详情" data-i18n="conversation.details">房间详情</button>
         </div>
       </header>
+
+      <!-- Multi-room shell: one same-origin iframe per joined room runs the
+           engine independently (?embed=1). Switching only toggles visibility;
+           background rooms stay connected. OBS clean stays direct. -->
+      <div class="room-frame-host" id="roomFrameHost"></div>
 
       <!-- Media pane: video stage + capture/playback controls (auto-open for push/view,
            hidden for file mode; toggle with #roomMediaBtn; OBS clean forces the stage) -->

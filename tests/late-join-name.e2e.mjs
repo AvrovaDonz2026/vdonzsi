@@ -228,7 +228,7 @@ try {
     const el = document.querySelector('#meetingUrlInput');
     return el && el.value && el.value.length > 10;
   }, null, { timeout: 20000 });
-  const meetingUrl = await pageA.inputValue('#meetingUrlInput');
+  const meetingUrl = (await pageA.inputValue('#meetingUrlInput')).replace(/([^?#]+)#/, '$1?embed=1#');
   if (!meetingUrl) throw new Error('A: meetingUrlInput empty after #startPushBtn');
   log('setup', 'A entered room; meeting link obtained');
 

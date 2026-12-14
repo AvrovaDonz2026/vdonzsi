@@ -468,7 +468,7 @@ try {
       // User-visible legacy attachment: the migrated card must become
       // available (Done + download button) from the retained bytes, without
       // any peer. The room is entered for real, then the card is read.
-      await page.goto(`${baseUrl}#push=${encodeURIComponent(upTok)}&signal=nostr`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.goto(`${baseUrl}?embed=1#push=${encodeURIComponent(upTok)}&signal=nostr`, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await page.waitForSelector('#chatInput', { state: 'visible', timeout: 30000 });
       const legacyCard = await poll(async () => {
         const ok = await page.evaluate(() => {
@@ -522,7 +522,7 @@ try {
       // the room via the hash so the entry load runs under the gate.
       await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
       await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
-      const gateUrl = `${baseUrl}#push=${encodeURIComponent(gateTok)}&signal=nostr`;
+      const gateUrl = `${baseUrl}?embed=1#push=${encodeURIComponent(gateTok)}&signal=nostr`;
       await page.goto(gateUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await poll(() => page.evaluate(() => !!(window.__vdsGate && window.__vdsGate.hits >= 1)),
         `${name} chat entry decrypt gated`, 30000);
@@ -575,7 +575,7 @@ try {
           { id: 'status-1', from: 'p', name: 'P', text: t.txt, ts: 10, kind: 'text' },
         ], Date.now() + 3600000, true);
       }, { tok: statusTok, txt: statusText });
-      await page.goto(`${baseUrl}#push=${encodeURIComponent(statusTok)}&signal=nostr`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.goto(`${baseUrl}?embed=1#push=${encodeURIComponent(statusTok)}&signal=nostr`, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await page.waitForSelector('#chatInput', { state: 'visible', timeout: 30000 });
       await poll(() => page.evaluate((txt) =>
         (document.getElementById('chatList')?.textContent || '').includes(txt), statusText),
@@ -648,7 +648,7 @@ try {
       await page.evaluate(() => sessionStorage.setItem('vds-gate-pending', '1'));
       await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
       await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
-      const clearUrl = `${baseUrl}#push=${encodeURIComponent(clearTok)}&signal=nostr`;
+      const clearUrl = `${baseUrl}?embed=1#push=${encodeURIComponent(clearTok)}&signal=nostr`;
       await page.goto(clearUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await poll(() => page.evaluate(() => !!(window.__vdsGate && window.__vdsGate.hits >= 1)),
         `${name} clear-arm entry decrypt suspended`, 30000);
@@ -739,7 +739,7 @@ try {
     // the current version instead of failing or adopting two handles.
     {
       const reopenTok = `st-reopen-${TOK}`;
-      const reopenUrl = `${baseUrl}#push=${encodeURIComponent(reopenTok)}&signal=nostr`;
+      const reopenUrl = `${baseUrl}?embed=1#push=${encodeURIComponent(reopenTok)}&signal=nostr`;
       await page.goto(reopenUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await page.waitForSelector('#chatInput', { state: 'visible', timeout: 30000 });
       const first = `reopen-first-${TOK}`;
@@ -819,7 +819,7 @@ try {
         await h.writeFileRowV4(t.tok, 'v4aid-multi', [1024 * 1024, 1234], { seed: 23 });
         await h.writeFileRowV4(t.tok, 'v4aid-empty', [0], { seed: 31 });
       }, { tok: v4Tok, recs: v4Recs });
-      await page.goto(`${baseUrl}#push=${encodeURIComponent(v4Tok)}&signal=nostr`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.goto(`${baseUrl}?embed=1#push=${encodeURIComponent(v4Tok)}&signal=nostr`, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await page.waitForSelector('#chatInput', { state: 'visible', timeout: 30000 });
       const reg = await downloadCardBytes(page, 'v4-reg.bin');
       assert(reg.name === 'v4-reg.bin' && reg.buf.equals(patternChunks([4096], 11)),
@@ -847,7 +847,7 @@ try {
         await h.writeFileRowV4(t.tok, 'tamper-size', [4096], { seed: 47, storedTotal: 4097 });
         await h.writeFileRowV4(t.tok, 'tamper-key', [4096], { seed: 53, useEntryKey: true });
       }, { tok: tamperTok, recs: tamperRecs });
-      await page.goto(`${baseUrl}#push=${encodeURIComponent(tamperTok)}&signal=nostr`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.goto(`${baseUrl}?embed=1#push=${encodeURIComponent(tamperTok)}&signal=nostr`, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await page.waitForSelector('#chatInput', { state: 'visible', timeout: 30000 });
       await expectNoDownloadAndUnavailable(page, 'tamper-order.bin', `${name} changed chunk order`);
       await expectNoDownloadAndUnavailable(page, 'tamper-size.bin', `${name} changed total`);
@@ -861,7 +861,7 @@ try {
         await h.writeEntry(t.tok, t.recs, Date.now() + 3600000, true);
         await h.writeFileRowLegacyPacked(t.tok, 'lpaid1', 1234, 17);
       }, { tok: lpTok, recs: lpRecs });
-      await page.goto(`${baseUrl}#push=${encodeURIComponent(lpTok)}&signal=nostr`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.goto(`${baseUrl}?embed=1#push=${encodeURIComponent(lpTok)}&signal=nostr`, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await page.waitForSelector('#chatInput', { state: 'visible', timeout: 30000 });
       const lp = await downloadCardBytes(page, 'legacy-packed.bin');
       assert(lp.name === 'legacy-packed.bin' && lp.buf.equals(patternChunks([1234], 17)),
@@ -895,7 +895,7 @@ try {
         await h.writeFileRowLegacyPacked(t.tok, 'geom-trail', 8, 5, { trailingBytes: 1 });
         await h.writeFileRowV4(t.tok, 'geom-unknown', [8], { seed: 7, version: 5 });
       }, { tok: geomTok, recs: geomRecs });
-      await page.goto(`${baseUrl}#push=${encodeURIComponent(geomTok)}&signal=nostr`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.goto(`${baseUrl}?embed=1#push=${encodeURIComponent(geomTok)}&signal=nostr`, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await page.waitForSelector('#chatInput', { state: 'visible', timeout: 30000 });
       const zero = await downloadCardBytes(page, 'legacy-zero.bin');
       assert(zero.name === 'legacy-zero.bin' && zero.buf.length === 0,
@@ -950,7 +950,7 @@ try {
     // Live over-cap prune: enter the over-cap room (local relay only). On
     // load the room's entry is trimmed to the newest cap while its bytes row
     // survives (room-level expiry policy for the live room).
-    await page.goto(`${baseUrl}#push=${encodeURIComponent(overcap)}&signal=nostr`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await page.goto(`${baseUrl}?embed=1#push=${encodeURIComponent(overcap)}&signal=nostr`, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await page.waitForSelector('#chatInput', { state: 'visible', timeout: 30000 });
     {
       const entry = await poll(async () => {

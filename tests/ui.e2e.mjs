@@ -29,10 +29,11 @@
 //  12. Heading structure: one h1 per view and no skipped levels; the static
 //      <title> is not empty and is localized by i18n.
 //  13. .pill .dot keeps its 6px size when the label is long.
-//  14. Conversation-first navigation: left session list + title on desktop,
-//      single-pane reachability on mobile; the saved-room list persists room
-//      IDs only (validated on load), survives reload, opens with its saved
-//      signaling method, and keeps exactly one active room.
+//   14. Conversation-first navigation (shell parent): left session list +
+//      title on desktop, single-pane reachability on mobile; the saved-room
+//      list persists room IDs only (validated on load), survives reload,
+//      opens with its saved signaling method, and switching the visible
+//      room never leaves another joined room (data-live stays true).
 //  15. Room details drawer: closed by default, auto-opens for manual rooms,
 //      toggles via the header button and its close button, stays a sidebar
 //      beside the visible chat on desktop, and holds invite links/members.
@@ -40,9 +41,9 @@
 //      the stage is opened before placeholder contrast is measured.
 //  17. Landing primary action is "Start chatting" on the existing file
 //      route; meeting and viewer stay secondary.
-//  18. Same-room mode switch (file -> push -> view) keeps one session and
-//      swaps the media controls; locale switches re-label the conversation
-//      chrome.
+//   18. Same-room mode switch (file -> push -> view, embed engine) keeps one
+//      session and swaps the media controls; locale switches re-label the
+//      conversation chrome.
 //  19. Sending always jumps to the latest message; a re-render (locale
 //      switch) while scrolled away keeps the reading position, and the
 //      required #chatJumpLatestBtn exists, is labelled, and clicking it
@@ -154,7 +155,10 @@ async function setTheme(page, mode) {
   await page.evaluate((m) => document.documentElement.setAttribute('data-mode', m), mode);
 }
 
-const ROOM_HASH = `#file=${encodeURIComponent('ui-test-room')}&signal=manual`;
+// Multi-room shell: engine-in-page tests drive the embedded engine route
+// directly (?embed=1, top-level = plain fully-visible engine page) so
+// in-room behaviour is unchanged; shell tests below stay on the parent.
+const ROOM_HASH = `?embed=1#file=${encodeURIComponent('ui-test-room')}&signal=manual`;
 
 // ---- Conversation-first navigation hooks (agreed redesign contract) ----
 // Panels may toggle via `hidden`, a class, or a native <dialog>; visibility
@@ -435,6 +439,9 @@ async function testTouchTargets() {
   });
   const tpage = await touchCtx.newPage();
   await tpage.goto(`http://127.0.0.1:${server.port}/index.html${ROOM_HASH}`, { waitUntil: 'load' });
+  // (ROOM_HASH carries ?embed=1; mobile single-pane nav is an engine/embed
+  // surface — the shell parent's mobile behaviour is covered by
+  // testConversationNavigation on the parent route.)
   await tpage.waitForFunction(() => window.VDonzI18n);
   await ensureConversationVisible(tpage);
   await ensureDetailsOpen(tpage);
@@ -474,7 +481,7 @@ async function testHoverReveals() {
   assert(Number.parseFloat(opacity) > 0.5, `OBS HUD stayed hidden on focus (opacity ${opacity})`);
 
   // Tile actions: build a real tile through the local camera path, then focus it.
-  const room = await openPage({ hash: '#push=ui-tile-room&signal=manual', permissions: ['camera', 'microphone'] });
+  const room = await openPage({ hash: '?embed=1#push=ui-tile-room&signal=manual', permissions: ['camera', 'microphone'] });
   await ensureMediaOpen(room.page);
   await room.page.click('#btnStartCam');
   await room.page.waitForFunction(() => document.querySelector('.video-tile .tile-btn'), null, { timeout: 15000 });
@@ -764,56 +771,76 @@ async function testLandingPrimaryAction() {
     assert(labels.fileBtnVisible && labels.pushVisible && labels.viewVisible, `[${lang}] landing actions not visible`);
     await context.close();
   }
-  // The primary action reuses the existing file route: no camera, same lifecycle.
+  // The primary action reuses the existing file route (shell): no camera,
+  // and the composer is reachable inside the joined room's frame.
   const { context, page } = await openPage({ lang: 'en' });
   await page.click('#startFileBtn');
   await page.waitForFunction(() => window.location.hash.startsWith('#file='));
   await page.waitForFunction(() => !document.getElementById('studioView').classList.contains('hidden'));
-  assert(await isPanelOpen(page, '#chatInput'), 'chat composer not reachable after primary entry');
+  const joined = await page.evaluate(() => ({
+    hash: decodeURIComponent(window.location.hash),
+    frame: !!document.querySelector('iframe[data-room-frame]'),
+  }));
+  assert(joined.frame, `primary entry did not join a shell room frame: ${joined.hash}`);
+  const roomId = decodeURIComponent(joined.hash).split('=')[1].split('&')[0];
+  assert(await roomFrameOf(page, roomId).then((f) => f.locator('#chatInput').isVisible()).catch(() => false),
+    'chat composer not reachable after primary entry');
   await context.close();
 }
 
+// Shell-parent navigation: the sidebar/title live in the parent, the room
+// itself (chat composer included) renders in the visible room's iframe.
+// Engine-surface helpers (ensureConversationVisible/closeDetails) target
+// the embed route; below they are applied to the room frame instead.
+async function roomFrameOf(page, room) {
+  const frame = page.frameLocator(`iframe[data-room-frame][data-room-id="${room}"]`);
+  await frame.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+  return frame;
+}
+
 async function testConversationNavigation() {
-  // Desktop: session list on the left, conversation pane to its right.
-  const { context, page } = await openPage({ hash: ROOM_HASH });
+  const SHELL_HASH = `#file=${encodeURIComponent('ui-test-room')}&signal=manual`;
+  // Desktop: session list on the left, conversation (frame host) to its right.
+  const { context, page } = await openPage({ hash: SHELL_HASH });
+  await page.waitForFunction(() => document.querySelectorAll('#conversationList .conversation-row').length >= 1);
+  await roomFrameOf(page, 'ui-test-room');
   const layout = await page.evaluate(() => {
     const rect = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, width: r.width, height: r.height }; };
     return {
       nav: rect(document.getElementById('conversationNav')),
-      listCount: document.querySelectorAll('#conversationList > *').length,
+      host: rect(document.getElementById('roomFrameHost')),
+      listCount: document.querySelectorAll('#conversationList .conversation-row').length,
       title: document.getElementById('conversationTitle')?.textContent.trim(),
-      composer: rect(document.getElementById('chatInput')),
       overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
     };
   });
   assert(layout.listCount >= 1, `desktop session list empty (${layout.listCount})`);
   assert(layout.title, 'desktop conversation title is empty');
-  assert(layout.nav.right <= layout.composer.left + 2,
-    `desktop conversation not right of session list (nav right ${layout.nav.right}, composer left ${layout.composer.left})`);
+  assert(layout.nav.right <= layout.host.left + 2,
+    `desktop conversation not right of session list (nav right ${layout.nav.right}, host left ${layout.host.left})`);
   assert(layout.overflow <= 0, `desktop page overflows by ${layout.overflow}px`);
   await context.close();
 
-  // Mobile + tablet: chat reachable in one pane, no body overflow.
+  // Mobile + tablet: chat reachable in one pane, no body overflow. The
+  // parent sidebar is the mobile root pane; selecting the current row
+  // returns to the visible room frame.
   for (const viewport of [{ width: 375, height: 812 }, { width: 768, height: 1024 }]) {
-    const c = await openPage({ hash: ROOM_HASH, viewport });
-    await ensureConversationVisible(c.page);
+    const c = await openPage({ hash: SHELL_HASH, viewport });
+    await c.page.waitForFunction(() => document.querySelectorAll('#conversationList .conversation-row').length >= 1);
+    const frame = await roomFrameOf(c.page, 'ui-test-room');
     const info = await c.page.evaluate(() => ({
-      chatVisible: (() => { const el = document.getElementById('chatInput'); const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; })(),
       overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
     }));
-    assert(info.chatVisible, `chat not reachable at ${viewport.width}x${viewport.height}`);
+    assert(await frame.locator('#chatInput').isVisible(), `chat not reachable at ${viewport.width}x${viewport.height}`);
     assert(info.overflow <= 0, `${viewport.width}x${viewport.height} page overflows by ${info.overflow}px`);
     // Back affordance is optional ("if needed"): exercise it only when shown.
-    // Manual rooms auto-open details, which overlays the header on mobile;
-    // close it first so the back button is genuinely reachable.
-    await closeDetails(c.page);
     const back = c.page.locator('#conversationBackBtn');
     if (await back.isVisible().catch(() => false)) {
       await back.click();
       await waitPanelState(c.page, '#conversationList', true);
       await c.page.locator('#conversationList .conversation-item').first().click();
-      await waitPanelState(c.page, '#conversationNav', false);
-      assert(await isPanelOpen(c.page, '#chatInput'), 'chat not reachable again after back navigation');
+      await c.page.waitForFunction(() => !document.getElementById('conversationNav').offsetParent || getComputedStyle(document.getElementById('conversationNav')).display === 'none');
+      assert(await frame.locator('#chatInput').isVisible(), 'chat not reachable again after back navigation');
     }
     await c.context.close();
   }
@@ -834,10 +861,21 @@ async function testSavedRoomsPersistReopenSwitch() {
   assert(stored[0].roomId === 'ui-nav-b-room' && stored[0].mode === 'file' && stored[0].signal === 'manual',
     `newest room not first/normalized: ${JSON.stringify(stored[0])}`);
 
-  // Selecting another listed session stays on the single-room lifecycle:
-  // the studio remains up and exactly this one room is active.
-  await page.locator('#conversationList > *').first().click();
+  // Shell semantics: clicking a live row only switches the visible room —
+  // it must NOT leave/disconnect. Both rooms stay joined (data-live=true);
+  // the hash now names the visible room (B, first row after save order),
+  // and this tab still owns exactly one page with two live frames.
+  await page.locator('#conversationList .conversation-row[data-room-id="ui-nav-b-room"] .conversation-item').click();
   await page.waitForFunction(() => !document.getElementById('studioView').classList.contains('hidden'));
+  await page.waitForFunction(() => document.querySelector('.conversation-row[data-room-id="ui-nav-b-room"]')?.getAttribute('data-live') === 'true');
+  const switched = await page.evaluate(() => ({
+    hash: decodeURIComponent(window.location.hash),
+    live: Array.from(document.querySelectorAll('#conversationList .conversation-row')).map((el) => `${el.getAttribute('data-room-id')}:${el.getAttribute('data-live')}`),
+    current: document.querySelectorAll('#conversationList [aria-current="true"]').length,
+  }));
+  assert(switched.hash.includes('ui-nav-b-room'), `visible-room switch did not rewrite outer hash: ${switched.hash}`);
+  assert(switched.current === 1, `expected exactly one visible room, got ${switched.current}`);
+  assert(switched.live.includes('ui-nav-b-room:true'), `switched-to room not live: ${switched.live.join(',')}`);
 
   // Reopen the page: the saved list survives and a room can be entered from
   // the landing list, preserving the entry's signaling method.
@@ -856,15 +894,20 @@ async function testSavedRoomsPersistReopenSwitch() {
   assert(active.hash.includes('ui-nav-a-room') && active.hash.includes('signal=manual'),
     `saved-room open did not preserve room/signal: ${active.hash}`);
   assert(active.studio, 'saved-room open did not enter the studio');
-  // Still one active room: switching rooms leaves the previous one.
+  // Shell: hash navigation to another saved room joins/switches WITHOUT
+  // leaving the previous one — both rows live, exactly one visible.
   await page.evaluate(() => { window.location.hash = '#file=ui-nav-b-room&signal=manual'; });
-  await page.waitForFunction(() => decodeURIComponent(window.location.hash).includes('ui-nav-b-room'));
+  await page.waitForFunction(() => decodeURIComponent(window.location.hash).includes('ui-nav-b-room')
+    && document.querySelector('.conversation-row[data-room-id="ui-nav-b-room"]')?.getAttribute('data-live') === 'true'
+    && document.querySelector('.conversation-row[data-room-id="ui-nav-a-room"]')?.getAttribute('data-live') === 'true');
   const single = await page.evaluate(() => ({
-    sessions: document.querySelectorAll('#conversationList > *').length,
+    sessions: document.querySelectorAll('#conversationList .conversation-row').length,
     active: document.querySelectorAll('#conversationList [aria-current="true"]').length,
+    live: Array.from(document.querySelectorAll('#conversationList .conversation-row'))
+      .filter((el) => el.getAttribute('data-live') === 'true').length,
   }));
-  assert(single.sessions === 2 && single.active === 1,
-    `multiple live rooms claimed (sessions ${single.sessions}, active ${single.active})`);
+  assert(single.sessions === 2 && single.active === 1 && single.live === 2,
+    `shell switch semantics wrong (sessions ${single.sessions}, visible ${single.active}, live ${single.live})`);
 
   // Remove is local and persists across reloads.
   await page.goto(`http://127.0.0.1:${server.port}/index.html`, { waitUntil: 'load' });
@@ -900,55 +943,44 @@ async function testSavedRoomsPersistReopenSwitch() {
     && cleaned[1].signal === 'tracker' && cleaned[1].ts === 0 && !('extra' in cleaned[1]),
     `tampered saved room not sanitized on mutation: ${JSON.stringify(cleaned)}`);
 
-  // Simultaneous rooms: each saved room opened in its OWN tab stays active
-  // there (one room per tab, several tabs at once). No signaling needed.
-  // The FIRST room is opened from the in-room conversation list (same ↗
-  // affordance as the lobby), the second from the lobby.
+  // Simultaneous rooms in ONE tab (shell): the lobby ↗ still opens a saved
+  // room in a new tab, but in-room conversation rows no longer carry ↗ —
+  // joining a second room here is a sidebar click, and the first room
+  // stays live behind it (no signaling needed to prove liveness flags).
   await page.evaluate((k) => localStorage.setItem(k, JSON.stringify([
     { roomId: 'ui-tab-a-room', mode: 'file', signal: 'manual', ts: 1 },
     { roomId: 'ui-tab-b-room', mode: 'file', signal: 'manual', ts: 2 },
   ])), KEY);
   await page.goto(`http://127.0.0.1:${server.port}/index.html#file=ui-tab-a-room&signal=manual`, { waitUntil: 'load' });
-  await page.waitForFunction(() => document.querySelectorAll('#conversationList .conversation-row').length === 2);
-  const inRoomTab = page.locator('#conversationList .conversation-row[data-room-id="ui-tab-b-room"] [data-newtab-room-id]');
-  assert(await inRoomTab.count() === 1, 'in-room conversation list has no new-tab action');
-  let popupPromise = context.waitForEvent('page');
-  await inRoomTab.click();
-  let popup = await popupPromise;
-  await popup.waitForLoadState('load');
-  await popup.waitForFunction(() => !document.getElementById('studioView').classList.contains('hidden'));
-  // Opening in a new tab never changes THIS tab's active room.
-  const thisTab = await page.evaluate(() => ({
+  await page.waitForFunction(() => document.querySelectorAll('#conversationList .conversation-row').length === 2
+    && document.querySelector('.conversation-row[data-room-id="ui-tab-a-room"]')?.getAttribute('data-live') === 'true');
+  assert(await page.locator('#conversationList .conversation-row [data-newtab-room-id]').count() === 0,
+    'in-room conversation rows still carry a new-tab action');
+  // Join B from the sidebar in THIS tab: both rooms live, one visible.
+  await page.locator('#conversationList .conversation-row[data-room-id="ui-tab-b-room"] .conversation-item').click();
+  await page.waitForFunction(() => document.querySelector('.conversation-row[data-room-id="ui-tab-b-room"]')?.getAttribute('data-live') === 'true');
+  const bothLive = await page.evaluate(() => ({
     hash: decodeURIComponent(window.location.hash),
-    studio: !document.getElementById('studioView').classList.contains('hidden'),
+    frames: Array.from(document.querySelectorAll('iframe[data-room-frame]')).map((el) => el.getAttribute('data-room-id')),
+    live: Array.from(document.querySelectorAll('#conversationList .conversation-row'))
+      .filter((el) => el.getAttribute('data-live') === 'true').map((el) => el.getAttribute('data-room-id')),
+    current: document.querySelectorAll('#conversationList [aria-current="true"]').length,
   }));
-  assert(thisTab.hash.includes('ui-tab-a-room') && thisTab.studio,
-    `new-tab action disturbed the active room: ${JSON.stringify(thisTab)}`);
-  // Back to the lobby for the second room, then open it from the saved list.
+  assert(bothLive.frames.includes('ui-tab-a-room') && bothLive.frames.includes('ui-tab-b-room'),
+    `expected live frames for both rooms: ${JSON.stringify(bothLive.frames)}`);
+  assert(bothLive.live.includes('ui-tab-a-room') && bothLive.live.includes('ui-tab-b-room'),
+    `expected both rows live: ${bothLive.live.join(',')}`);
+  assert(bothLive.current === 1 && bothLive.hash.includes('ui-tab-b-room'),
+    `visible room not uniquely B: ${JSON.stringify(bothLive)}`);
+  // Lobby ↗ (saved-room list, parent lobby page) still opens a new tab.
   await page.evaluate(() => { window.location.hash = ''; });
   await page.waitForFunction(() => !document.getElementById('landingView').classList.contains('hidden'));
-  popupPromise = context.waitForEvent('page');
+  const popupPromise = context.waitForEvent('page');
   await page.locator('#savedRoomList .saved-room[data-room-id="ui-tab-a-room"] .saved-room-newtab').click();
-  popup = await popupPromise;
+  const popup = await popupPromise;
   await popup.waitForLoadState('load');
   await popup.waitForFunction(() => !document.getElementById('studioView').classList.contains('hidden'));
-  // Both popups remain live at the same time, each with its own room hash and
-  // exactly one active room in its list.
-  assert(context.pages().length === 3, `expected 3 pages (main + 2 rooms), got ${context.pages().length}`);
-  const tabs = [];
-  for (const p of context.pages().slice(1)) {
-    tabs.push(await p.evaluate(() => ({
-      hash: decodeURIComponent(window.location.hash),
-      studio: !document.getElementById('studioView').classList.contains('hidden'),
-      active: document.querySelectorAll('#conversationList [aria-current="true"]').length,
-      identity: document.getElementById('roomIdentityValue').textContent,
-    })));
-  }
-  const hashes = tabs.map((t) => t.hash).join('|');
-  assert(tabs.every((t) => t.studio && t.active === 1), `a room tab is not live: ${JSON.stringify(tabs)}`);
-  assert(hashes.includes('ui-tab-a-room') && hashes.includes('ui-tab-b-room'),
-    `both room hashes not active simultaneously: ${hashes}`);
-  assert(new Set(tabs.map((t) => t.identity)).size === 2, `room tabs share one room identity: ${tabs.map((t) => t.identity)}`);
+  assert(context.pages().length === 2, `expected 2 pages (main + lobby-newtab room), got ${context.pages().length}`);
 
   // Cross-tab removal: removing a room in the lobby tab syncs to the other
   // tab's lists but never ends its ACTIVE session (no leave, same hash).
@@ -960,7 +992,7 @@ async function testSavedRoomsPersistReopenSwitch() {
   }));
   await page.locator('#savedRoomList .saved-room[data-room-id="ui-tab-b-room"] .saved-room-remove').click();
   await page.waitForFunction(() => document.querySelectorAll('#savedRoomList .saved-room').length === 1);
-  const removedRoom = before.identity === 'ui-tab-b-room' ? 'ui-tab-b-room' : 'ui-tab-a-room';
+  const removedRoom = 'ui-tab-b-room'; // the lobby removal below targets B
   await roomTab.waitForFunction((room) => !Array.from(document.querySelectorAll('#conversationList .conversation-row'))
     .some((el) => el.getAttribute('data-room-id') === room), removedRoom, { timeout: 5000 });
   const after = await roomTab.evaluate(() => ({
@@ -985,7 +1017,7 @@ async function testSavedRoomsPersistReopenSwitch() {
 
 async function testRoomDetailsPanel() {
   // Non-manual room: details starts closed on every screen size.
-  const { context, page } = await openPage({ hash: '#file=ui-details-room', lang: 'en' });
+  const { context, page } = await openPage({ hash: '?embed=1#file=ui-details-room', lang: 'en' });
   assert(!(await isPanelOpen(page, '#roomDetailsPanel')), 'details open by default for a non-manual room');
   await page.click('#roomDetailsBtn');
   await waitPanelState(page, '#roomDetailsPanel', true);
@@ -1023,14 +1055,14 @@ async function testRoomDetailsPanel() {
 
 async function testSameRoomModeSwitchAndLocale() {
   const room = 'ui-mode-switch-room';
-  const { context, page } = await openPage({ hash: `#file=${room}&signal=manual`, lang: 'zh-CN' });
+  const { context, page } = await openPage({ hash: `?embed=1#file=${room}&signal=manual`, lang: 'zh-CN' });
   await ensureConversationVisible(page);
   const snapshot = () => page.evaluate(() => ({
     studio: !document.getElementById('studioView').classList.contains('hidden'),
     pushControls: (() => { const el = document.getElementById('pushControlsWrap'); return !!el && !el.classList.contains('hidden'); })(),
     viewControls: (() => { const el = document.getElementById('viewControlsWrap'); return !!el && !el.classList.contains('hidden'); })(),
-    navLabels: Array.from(document.querySelectorAll('#conversationNav button, #conversationNav [role="tab"], #conversationTitle, #roomDetailsBtn, #roomMediaBtn'))
-      .map((el) => (el.id || el.textContent || '').trim()).filter(Boolean),
+    navLabels: Array.from(document.querySelectorAll('#roomHeader button, #conversationTitle, #roomDetailsBtn, #roomMediaBtn'))
+      .map((el) => (el.textContent || el.title || el.getAttribute('aria-label') || '').trim()).filter(Boolean),
     sessions: document.querySelectorAll('#conversationList > *').length,
   }));
   const fileSnap = await snapshot();
@@ -1057,6 +1089,8 @@ async function testSameRoomModeSwitchAndLocale() {
   assert(viewSnap.studio && viewSnap.viewControls, 'same-room switch to view lost the studio/view controls');
   assert(viewSnap.sessions >= 1, 'same-room mode switch dropped the session from the list');
   // Locale switch re-labels conversation chrome (user-visible, not exact copy).
+  // On the embed engine the visible chrome is the room header actions +
+  // title inside the engine page (top-level embed: fully visible).
   await setLanguage(page, 'en');
   const enSnap = await snapshot();
   assert(enSnap.navLabels.join('|') !== viewSnap.navLabels.join('|'),
@@ -1124,7 +1158,7 @@ async function testScrollPositionPreserved() {
 
 async function testFileChatInvitation() {
   const room = 'ui-file-invite-room';
-  const { context, page } = await openPage({ hash: `#file=${room}&signal=manual`, lang: 'en' });
+  const { context, page } = await openPage({ hash: `?embed=1#file=${room}&signal=manual`, lang: 'en' });
   await ensureDetailsOpen(page);
   const invite = await page.evaluate((r) => {
     const hit = document.getElementById('chatUrlInput');
@@ -1143,7 +1177,7 @@ async function testFileChatInvitation() {
 }
 
 async function testRoomMediaToggle() {
-  for (const [hash, defaultOpen] of [[ROOM_HASH, false], ['#view=ui-media-room&signal=manual', true]]) {
+  for (const [hash, defaultOpen] of [[ROOM_HASH, false], ['?embed=1#view=ui-media-room&signal=manual', true]]) {
     const { context, page } = await openPage({ hash });
     const panel = await page.evaluate(() => {
       const p = document.getElementById('roomMediaPanel');

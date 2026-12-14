@@ -134,7 +134,9 @@ async function createPeer(baseUrl, localOrigin, role, room, withholdRemoteIce) {
   page.on('websocket', (socket) => websocketUrls.push(socket.url()));
   // Timers are virtual; WebRTC itself remains Chromium's native transport.
   await page.clock.install({ time: new Date('2026-01-01T00:00:00.000Z') });
-  const url = `${baseUrl}#${role}=${encodeURIComponent(room)}&signal=manual`;
+  // Multi-room shell: legacy engine tests drive the embedded engine route
+  // directly (?embed=1) so in-room behaviour is exercised unchanged.
+  const url = `${baseUrl}?embed=1#${role}=${encodeURIComponent(room)}&signal=manual`;
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
   await page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
   // Manual rooms auto-open the details drawer; only toggle when it is closed

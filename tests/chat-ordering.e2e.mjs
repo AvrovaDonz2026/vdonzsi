@@ -962,7 +962,7 @@ try {
   wssHandle = relay.wss;
   const relayUrl = `ws://127.0.0.1:${relay.port}`;
   const baseUrl = `http://127.0.0.1:${stat.port}/`;
-  const url = (mode, room) => `${baseUrl}#${mode}=${encodeURIComponent(room)}&signal=nostr`;
+  const url = (mode, room) => `${baseUrl}?embed=1#${mode}=${encodeURIComponent(room)}&signal=nostr`;
 
   // Peers: D (donor, smallest peerId — deterministic replay donor), R
   // (replaying member), L (live member for the O2 arm). Assigned to the
