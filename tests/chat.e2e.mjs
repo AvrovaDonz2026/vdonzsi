@@ -51,10 +51,25 @@ async function numberIn(page, selector) {
 const waitNumber = (page, selector, n, label) =>
   until(async () => (await numberIn(page, selector)) === n || null, label);
 
+async function openRoomDetails(page) {
+  const panel = page.locator('#roomDetailsPanel');
+  if (await panel.isVisible().catch(() => false)) return;
+  await page.click('#roomDetailsBtn');
+  await panel.waitFor({ state: 'visible', timeout: 20000 });
+}
+async function showRoomMedia(page) {
+  const panel = page.locator('#roomMediaPanel');
+  // Media auto-opens for push/view and is only hidden in file mode; toggle
+  // only when genuinely hidden, never strand controls by closing it.
+  if (await panel.isVisible().catch(() => false)) return;
+  await page.click('#roomMediaBtn');
+  await panel.waitFor({ state: 'visible', timeout: 20000 });
+}
 async function enter(page, url, name) {
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
   await page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
   if (name) {
+    await openRoomDetails(page);
     await page.fill('#displayNameInput', name);
     await page.click('#displayNameSaveBtn');
   }
@@ -133,11 +148,25 @@ const waitVoice = (page, n, label) =>
 const audioCount = (page) => page.locator('#voiceAudioWrap audio').count();
 const waitAudio = (page, n, label) => until(async () => (await audioCount(page)) === n || null, label);
 
+// Voice controls live in the chat-actions details disclosure; ensure it is
+// open only when the caller drives them (never globally at entry).
+async function ensureVoiceActionsOpen(page) {
+  const details = page.locator('#chatActionsDetails');
+  // Joined state hides #btnVoiceJoin (the first DOM match), so never key off
+  // it: open the disclosure only when closed, then wait for whichever voice
+  // button is actually visible.
+  const isOpen = await details.evaluate((el) => el.open).catch(() => false);
+  if (!isOpen) await details.locator('summary').click();
+  await page.locator('#chatActionsDetails #btnVoiceJoin:visible, #chatActionsDetails #btnVoiceMute:visible, #chatActionsDetails #btnVoiceLeave:visible')
+    .first().waitFor({ state: 'visible', timeout: 20000 });
+}
 async function joinVoice(page) {
+  await ensureVoiceActionsOpen(page);
   await page.locator('#btnVoiceJoin').click();
   await page.locator('#btnVoiceLeave').waitFor({ state: 'visible', timeout: 30000 });
 }
 async function leaveVoice(page) {
+  await ensureVoiceActionsOpen(page);
   await page.locator('#btnVoiceLeave').click();
   await page.locator('#btnVoiceJoin').waitFor({ state: 'visible', timeout: 20000 });
 }
@@ -260,6 +289,56 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
   // Durable store: the record must be persisted (ciphertext) shortly after.
   const snap1 = await waitIdb(p1, (s) => s.msgs.length >= 1, 'history entry created in IndexedDB');
   secretsAbsentIn(snap1, secrets);
+
+  // Scroll retention on a two-peer room: the reader scrolls up, a peer
+  // message arrives, and the position must stay put with the unread
+  // jump-to-latest affordance shown; clicking it returns to the bottom and
+  // clears the unread state. Real sends only (composer submit), spaced so
+  // the shared channel never sees an unbounded burst.
+  {
+    // Same already-connected room A pair: no extra room state is created.
+    // Enough real messages to overflow the list; each send waits for its
+    // echo so the pacing is the app's own round trip, not a fixed sleep.
+    const fills = Array.from({ length: 16 }, (_, i) => `scroll fill ${i} ${tag}`);
+    secrets.push(...fills);
+    for (const text of fills) {
+      await send(p1.page, text);
+      await waitText(p2.page, text, 1, `scroll fill delivered (${text.slice(10, 14)})`);
+    }
+    await until(async () => await p2.page.evaluate(() => {
+      const list = document.querySelector('#chatList');
+      return !!list && list.scrollHeight - list.clientHeight > 200;
+    }) || null, 'scroll room list overflows');
+    // Reader scrolls up (away from the bottom) and stays there.
+    await p2.page.evaluate(() => { const l = document.querySelector('#chatList'); l.scrollTop = 0; });
+    await sleep(300); // scroll event dispatch
+    const marker = `scroll marker ${tag}`;
+    secrets.push(marker);
+    await send(p1.page, marker);
+    await waitText(p2.page, marker, 1, 'peer marker arrives while reading older messages');
+    const afterMarker = await p2.page.evaluate(() => {
+      const l = document.querySelector('#chatList');
+      const jump = document.querySelector('#chatJumpLatestBtn');
+      return {
+        scrollTop: l.scrollTop,
+        nearBottom: l.scrollHeight - l.scrollTop - l.clientHeight < 48,
+        jumpHidden: jump.classList.contains('hidden'),
+        jumpLabel: jump.getAttribute('aria-label') || '',
+      };
+    });
+    assert(afterMarker.scrollTop < 48 && !afterMarker.nearBottom,
+      `reader position was yanked to the bottom on a peer message: ${JSON.stringify(afterMarker)}`);
+    assert(!afterMarker.jumpHidden, `unread jump affordance hidden while reading older messages: ${JSON.stringify(afterMarker)}`);
+    assert(/1|new message|新消息/i.test(afterMarker.jumpLabel),
+      `unread jump label does not reflect one unread peer message: ${JSON.stringify(afterMarker)}`);
+    // Clicking the affordance jumps to the bottom and clears the unread state.
+    await p2.page.locator('#chatJumpLatestBtn').click();
+    await until(async () => await p2.page.evaluate(() => {
+      const l = document.querySelector('#chatList');
+      const jump = document.querySelector('#chatJumpLatestBtn');
+      return l.scrollHeight - l.scrollTop - l.clientHeight < 48 && jump.classList.contains('hidden') || null;
+    }), 'jump-to-latest clears unread and returns to the bottom');
+  }
 
   // Historical attachment BEFORE the late joiner: P1 sends a hash-verified
   // file to P2 now, both retain its bytes durably, and P3 must later obtain
@@ -545,11 +624,13 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
   assert((await voiceStats(p3.page)).reduce((s, v) => s + v.inbound, 0) === 0, 'P3 received voice RTP before opting in');
 
   // Local mute toggle (live sender .enabled) on P2.
+  await ensureVoiceActionsOpen(p2.page);
   await p2.page.locator('#btnVoiceMute').click();
   await until(async () => {
     const vs = await voiceStats(p2.page);
     return vs.length && vs.every((v) => v.senders.length && v.senders.every((s) => s.enabled === false)) || null;
   }, 'P2 mute disables microphone track');
+  await ensureVoiceActionsOpen(p2.page);
   await p2.page.locator('#btnVoiceMute').click();
   await until(async () => {
     const vs = await voiceStats(p2.page);
@@ -780,6 +861,7 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
     req.onerror = () => { db.close(); reject(req.error); };
   }))));
   p1.page.once('dialog', async (d) => { try { await d.accept(); } catch {} });
+  await openRoomDetails(p1.page);
   await p1.page.locator('#chatClearBtn').click();
   await until(async () => (await p1.page.locator('#chatList .chat-msg').count()) === 0 || null, 'room A cleared locally');
   // Durable clear verification: the tombstone entries (rids + file aids of
@@ -1223,6 +1305,10 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
     }, failSize);
     await p3.page.goto(urlC('file'), { waitUntil: 'domcontentloaded', timeout: 30000 });
     await p3.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+    // A direct goto bypasses the details auto-open flow: the transfer list
+    // lives inside #roomDetailsPanel, so open it explicitly before any
+    // progress-row wait (the partial gate itself is unchanged).
+    await openRoomDetails(p3.page);
     // Consumer-visible retry trace: observe P3's #chatStatus transitions
     // from BEFORE the replay starts (MutationObserver). The app writes the
     // sync lifecycle statuses here (sync.done / none / retry statuses) —

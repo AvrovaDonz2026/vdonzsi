@@ -68,200 +68,297 @@
 
     <div class="mode-grid">
       <div class="mode-card">
+        <h2 data-i18n="card3.h3">聊天</h2>
+        <p data-i18n="card3.p">文字、文件和媒体都在同一个会话里。</p>
+        <button class="btn btn-primary" id="startFileBtn" data-i18n="card3.btn">开始聊天</button>
+      </div>
+
+      <div class="mode-card">
         <h2 data-i18n="card1.h3">会议</h2>
         <p data-i18n="card1.p">开摄像头或共享屏幕，和大家一起开会。</p>
-        <button class="btn btn-primary" id="startPushBtn" data-i18n="card1.btn">进入会议</button>
+        <button class="btn btn-blue" id="startPushBtn" data-i18n="card1.btn">进入会议</button>
       </div>
 
       <div class="mode-card">
         <h2 data-i18n="card2.h3">观看 / OBS</h2>
         <p data-i18n="card2.p">观看画面，或接入 OBS。</p>
-        <button class="btn btn-blue" id="startViewBtn" data-i18n="card2.btn">进入观看端</button>
-      </div>
-
-      <div class="mode-card">
-        <h2 data-i18n="card3.h3">文件直传</h2>
-        <p data-i18n="card3.p">不用开摄像头。</p>
-        <button class="btn" id="startFileBtn" data-i18n="card3.btn">进入文件快传</button>
+        <button class="btn" id="startViewBtn" data-i18n="card2.btn">进入观看端</button>
       </div>
     </div>
 
   </main>
 
-  <!-- Studio View (Push / View / File) -->
+  <!-- Studio View: conversation-first room shell (conversation nav | chat + media | details).
+       Every pre-existing id is preserved; nodes were re-parented, never duplicated. -->
   <main class="studio-layout hidden" id="studioView">
-    <section class="stage-col">
-      <h1 class="visually-hidden" data-i18n="studio.h1">视频房与文件快传</h1>
-      <!-- Video Stage -->
-      <div class="video-stage" id="videoStage">
-        <div class="video-grid" id="videoGrid" data-count="0"></div>
+    <h1 class="visually-hidden" data-i18n="studio.h1">视频房与文件快传</h1>
 
-        <div class="stage-placeholder" id="stagePlaceholder">
-          <div style="font-size: 28px; opacity: 0.7;" id="placeholderIcon">◉</div>
-          <div style="font-size: 15px; font-weight: 600;" id="placeholderTitle" data-i18n="ph.default.title">等待媒体源或远端流…</div>
-          <div style="font-size: 12px; max-width: 380px;" id="placeholderSub" data-i18n="ph.default.sub">开启摄像头 / 屏幕共享，或等待远端接入。</div>
+    <!-- Conversation navigation (recent rooms, session only; mobile root pane) -->
+    <aside class="conversation-nav" id="conversationNav" aria-label="会话列表" data-i18n-aria-label="conversation.nav.aria">
+      <div class="conversation-nav-head">
+        <div class="card-title conversation-nav-title">
+          <span data-i18n="conversation.title">会话</span>
+          <button type="button" class="btn btn-sm conversation-nav-close" id="conversationNavCloseBtn" data-i18n-aria-label="conversation.nav.close" aria-label="关闭会话列表">×</button>
         </div>
+        <div class="room-identity">
+          <span class="room-identity-label" data-i18n="room.label">房间密钥</span>
+          <span class="room-identity-value" id="roomIdentityValue"></span>
+        </div>
+      </div>
+      <div class="conversation-list" id="conversationList"></div>
+      <button type="button" class="conversation-leave btn btn-sm" id="conversationLeaveBtn" data-i18n="leave.room">退出房间</button>
+    </aside>
 
-        <div class="stage-hud">
-          <div class="hud-chip" id="hudRoleChip">MODE</div>
-          <div style="display: flex; gap: 6px; flex-wrap: wrap;">
-            <div class="hud-chip" id="hudStreamChip">-- × -- @ -- fps · -- Mbps</div>
-            <button class="hud-chip hidden" id="exitCleanBtn" style="cursor: pointer;" data-i18n="exit.clean">退出纯净模式</button>
+    <!-- Chat column: room header, collapsible media pane, timeline, composer -->
+    <section class="chat-col" id="chatColumn" data-i18n-aria-label="chat.title" aria-label="房间聊天">
+      <header class="room-header" id="roomHeader">
+        <button type="button" class="btn btn-sm room-back-btn" id="conversationBackBtn" data-i18n-aria-label="conversation.back" aria-label="返回会话列表">‹</button>
+        <div class="room-header-id">
+          <span class="room-header-name" id="conversationTitle"></span>
+          <span class="room-header-meta" id="conversationSubtitle"></span>
+          <span class="room-header-peer-status" id="chatPeerStatus"></span>
+        </div>
+        <div class="room-header-actions">
+          <button type="button" class="btn btn-sm" id="roomMediaBtn" aria-pressed="true" aria-controls="roomMediaPanel" data-i18n-title="conversation.media.show" title="显示媒体区域" data-i18n="conversation.media">媒体</button>
+          <button type="button" class="btn btn-sm" id="roomDetailsBtn" aria-expanded="false" aria-controls="roomDetailsPanel" data-i18n-title="conversation.details.open" title="打开房间详情" data-i18n="conversation.details">房间详情</button>
+        </div>
+      </header>
+
+      <!-- Media pane: video stage + capture/playback controls (auto-open for push/view,
+           hidden for file mode; toggle with #roomMediaBtn; OBS clean forces the stage) -->
+      <div class="room-media hidden" id="roomMediaPanel">
+        <div class="video-stage" id="videoStage">
+          <div class="video-grid" id="videoGrid" data-count="0"></div>
+
+          <div class="stage-placeholder" id="stagePlaceholder">
+            <div style="font-size: 28px; opacity: 0.7;" id="placeholderIcon">◉</div>
+            <div style="font-size: 15px; font-weight: 600;" id="placeholderTitle" data-i18n="ph.default.title">等待媒体源或远端流…</div>
+            <div style="font-size: 12px; max-width: 380px;" id="placeholderSub" data-i18n="ph.default.sub">开启摄像头 / 屏幕共享，或等待远端接入。</div>
+          </div>
+
+          <div class="stage-hud">
+            <div class="hud-chip" id="hudRoleChip">MODE</div>
+            <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+              <div class="hud-chip" id="hudStreamChip">-- × -- @ -- fps · -- Mbps</div>
+              <button class="hud-chip hidden" id="exitCleanBtn" style="cursor: pointer;" data-i18n="exit.clean">退出纯净模式</button>
+            </div>
+          </div>
+
+          <!-- Explicit P2P Failure Overlay -->
+          <div class="p2p-error-overlay hidden" id="p2pErrorOverlay">
+            <div class="p2p-error-box">
+              <h3 data-i18n="p2p.err.title">P2P 直连失败（NAT 打洞超时）</h3>
+              <p data-i18n="p2p.err.body">双方都在严格的 NAT / 防火墙后，未建立直连通道；本站为纯 P2P，不使用 TURN 中继。</p>
+              <div class="diag-code" id="p2pErrorDiag">ICE State: failed</div>
+              <div class="controls-row" style="justify-content: center;">
+                <button class="btn btn-primary btn-sm" id="retryP2pBtn" data-i18n="p2p.retry">重新尝试打洞</button>
+                <button class="btn btn-sm" id="dismissErrorBtn" data-i18n="p2p.dismiss">关闭提示</button>
+              </div>
+            </div>
           </div>
         </div>
 
-        <!-- Explicit P2P Failure Overlay -->
-        <div class="p2p-error-overlay hidden" id="p2pErrorOverlay">
-          <div class="p2p-error-box">
-            <h3 data-i18n="p2p.err.title">P2P 直连失败（NAT 打洞超时）</h3>
-            <p data-i18n="p2p.err.body">双方都在严格的 NAT / 防火墙后，未建立直连通道；本站为纯 P2P，不使用 TURN 中继。</p>
-            <div class="diag-code" id="p2pErrorDiag">ICE State: failed</div>
-            <div class="controls-row" style="justify-content: center;">
-              <button class="btn btn-primary btn-sm" id="retryP2pBtn" data-i18n="p2p.retry">重新尝试打洞</button>
-              <button class="btn btn-sm" id="dismissErrorBtn" data-i18n="p2p.dismiss">关闭提示</button>
+        <!-- Media Controls Card -->
+        <div class="card" id="controlsCard">
+          <div class="card-title">
+            <span id="controlsCardTitle" data-i18n="controls.push">采集与参数</span>
+          </div>
+          <!-- Push Controls -->
+          <div id="pushControlsWrap">
+            <div class="controls-row">
+              <button class="btn btn-primary" id="btnStartCam" data-i18n="btn.cam">开启摄像头</button>
+              <button class="btn btn-blue" id="btnStartScreen" data-i18n="btn.screen">共享屏幕</button>
+              <button class="btn" id="btnToggleMute" disabled data-i18n="btn.mute">静音麦克风</button>
+              <button class="btn" id="btnToggleCam" disabled data-i18n="btn.cam.pause">暂停画面</button>
+              <button class="btn" id="btnMirrorCam" disabled aria-pressed="false" data-i18n="btn.mirror.preview">镜像本机预览</button>
+              <button class="btn btn-danger" id="btnStopMedia" disabled data-i18n="btn.stop">停止采集</button>
             </div>
+
+            <div class="settings-grid">
+              <div class="field">
+                <label for="selResolution" data-i18n="field.resolution">分辨率</label>
+                <select class="select" id="selResolution">
+                  <option value="3840x2160" data-i18n="opt.res.3840">4K</option>
+                  <option value="2560x1440" data-i18n="opt.res.2560">1440p</option>
+                  <option value="1920x1080" selected data-i18n="opt.res.1920">1080p</option>
+                  <option value="1280x720" data-i18n="opt.res.1280">720p</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label for="selFps" data-i18n="field.fps">帧率</label>
+                <select class="select" id="selFps">
+                  <option value="60" selected data-i18n="opt.fps.60">60</option>
+                  <option value="30" data-i18n="opt.fps.30">30</option>
+                  <option value="120" data-i18n="opt.fps.120">120</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label for="selBitrate" data-i18n="field.bitrate">码率上限</label>
+                <select class="select" id="selBitrate">
+                  <option value="4000" data-i18n="opt.br.4">4 Mbps</option>
+                  <option value="10000" data-i18n="opt.br.10">10 Mbps</option>
+                  <option value="20000" selected data-i18n="opt.br.20">20 Mbps</option>
+                  <option value="35000" data-i18n="opt.br.35">35 Mbps</option>
+                  <option value="50000" data-i18n="opt.br.50">50 Mbps</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label for="selCodec" data-i18n="field.codec">编码（下次协商）</label>
+                <select class="select" id="selCodec">
+                  <option value="AUTO" selected data-i18n="opt.codec.auto">自动</option>
+                  <option value="AV1" data-i18n="opt.codec.av1">AV1</option>
+                  <option value="VP9" data-i18n="opt.codec.vp9">VP9</option>
+                  <option value="H264" data-i18n="opt.codec.h264">H.264</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label for="selHint" data-i18n="field.hint">画面优化</label>
+                <select class="select" id="selHint">
+                  <option value="motion" selected data-i18n="opt.hint.motion">流畅优先</option>
+                  <option value="detail" data-i18n="opt.hint.detail">细节优先</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="toggle-row">
+              <label class="checkbox-label">
+                <input type="checkbox" id="chkProAudio" checked>
+                <span data-i18n="chk.proaudio">专业音频（采集或协商时应用）</span>
+              </label>
+            </div>
+            <div style="font-family: var(--mono); font-size: 11px; color: var(--text-muted); margin-top: 8px; min-height: 15px;" id="captureStatus"></div>
+          </div>
+
+          <!-- View Controls -->
+          <div id="viewControlsWrap" class="hidden">
+            <div class="controls-row">
+              <button class="btn btn-primary" id="btnUnmuteView" data-i18n="btn.view.unmute">取消静音 / 恢复播放</button>
+              <button class="btn" id="btnFullscreen" data-i18n="btn.view.fullscreen">全屏播放</button>
+              <button class="btn" id="btnPip" data-i18n="btn.view.pip">画中画 (PiP)</button>
+              <button class="btn" id="btnEnterClean" data-i18n="btn.view.clean">预览 OBS 纯净模式</button>
+              <button class="btn" id="btnReconnectView" data-i18n="btn.view.reconnect">强制重连</button>
+            </div>
+            <div class="settings-grid" style="margin-top: 12px;">
+              <div class="field">
+                <label for="viewQualitySource" data-i18n="view.quality.source">视频来源</label>
+                <select class="select" id="viewQualitySource">
+                  <option value="" data-i18n="view.quality.source.none">等待视频来源…</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="viewQualityResolution" data-i18n="view.quality.resolution">分辨率上限</label>
+                <select class="select" id="viewQualityResolution">
+                  <option value="auto" data-i18n="opt.res.auto">跟随推流端</option>
+                  <option value="3840x2160" data-i18n="opt.res.3840">4K</option>
+                  <option value="2560x1440" data-i18n="opt.res.1440">1440p</option>
+                  <option value="1920x1080" data-i18n="opt.res.1920">1080p</option>
+                  <option value="1280x720" data-i18n="opt.res.1280">720p</option>
+                  <option value="854x480" data-i18n="opt.res.480">480p</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="viewQualityBitrate" data-i18n="view.quality.bitrate">视频码率上限</label>
+                <select class="select" id="viewQualityBitrate">
+                  <option value="auto" data-i18n="opt.br.auto">跟随推流端</option>
+                  <option value="1000" data-i18n="opt.br.1">1 Mbps</option>
+                  <option value="2000" data-i18n="opt.br.2">2 Mbps</option>
+                  <option value="4000" data-i18n="opt.br.4">4 Mbps</option>
+                  <option value="10000" data-i18n="opt.br.10">10 Mbps</option>
+                  <option value="20000" data-i18n="opt.br.20">20 Mbps</option>
+                  <option value="35000" data-i18n="opt.br.35">35 Mbps</option>
+                  <option value="50000" data-i18n="opt.br.50">50 Mbps</option>
+                </select>
+              </div>
+            </div>
+            <div id="viewQualityStatus" role="status" aria-live="polite" style="font-family: var(--mono); font-size: 11px; color: var(--text-muted); margin-top: 8px; min-height: 15px;"></div>
+            <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;" data-i18n="view.quality.note">仅作用于所选来源到本接收端。仅设上限；实际值可更低，不会放大。以实时遥测为准。</div>
           </div>
         </div>
       </div>
 
-      <!-- Media Controls Card -->
-      <div class="card" id="controlsCard">
-        <div class="card-title">
-          <span id="controlsCardTitle" data-i18n="controls.push">采集与参数</span>
-          <span style="font-family: var(--mono); font-weight: 500; color: var(--text-muted);" id="peerCountLabel">已连接节点: 0</span>
+      <div class="chat-card conversation-chat" id="chatCard">
+        <div class="chat-list" id="chatList" role="log" aria-live="polite" data-i18n-aria-label="chat.title" aria-label="房间聊天">
+          <div class="chat-empty" id="chatEmpty" data-i18n="chat.empty">暂无消息。发送一条开始聊天。</div>
         </div>
-        <div class="field" style="margin-bottom: 12px;">
+        <button type="button" class="chat-jump-latest hidden" id="chatJumpLatestBtn" data-i18n-aria-label="conversation.jump.latest" aria-label="有新消息，回到底部">
+          <span data-i18n="conversation.jump.latest">有新消息 · 回到底部</span>
+        </button>
+
+        <form class="chat-composer" id="chatComposer">
+          <div class="chat-composer-box">
+            <textarea class="chat-input" id="chatInput" rows="2" maxlength="2000" data-i18n-placeholder="chat.placeholder" data-i18n-aria-label="chat.input.aria" aria-label="消息输入，Enter 发送" placeholder="输入消息，Enter 发送" spellcheck="false" autocomplete="off"></textarea>
+            <div class="chat-composer-row">
+              <button class="btn btn-sm btn-icon" type="button" id="chatAttachBtn" data-i18n-title="chat.attach" title="附加文件" data-i18n-aria-label="chat.attach" aria-label="附加文件">＋</button>
+              <input type="file" id="chatFileInput" multiple class="hidden">
+              <button class="btn btn-sm btn-primary" type="submit" id="chatSendBtn" data-i18n="chat.send">发送</button>
+            </div>
+          </div>
+          <div class="chat-meta" id="chatStatus" role="status" aria-live="polite"></div>
+        </form>
+
+        <details class="chat-actions" id="chatActionsDetails" open>
+          <summary data-i18n="conversation.actions">会话操作</summary>
+          <div class="chat-actions-row">
+            <div class="voice-row">
+              <button class="btn btn-sm btn-primary" id="btnVoiceJoin" data-i18n="voice.join">加入语音</button>
+              <button class="btn btn-sm hidden" id="btnVoiceMute" data-i18n="voice.mute">静音</button>
+              <button class="btn btn-sm btn-danger hidden" id="btnVoiceLeave" data-i18n="voice.leave">离开语音</button>
+            </div>
+            <div class="voice-status" id="voiceStatus" role="status" aria-live="polite"></div>
+          </div>
+        </details>
+        <div id="voiceAudioWrap" class="hidden" aria-hidden="true"></div>
+      </div>
+    </section>
+
+    <!-- Room details drawer: active invite, members, manual codes, files, telemetry, signaling -->
+    <aside class="room-details" id="roomDetailsPanel" aria-labelledby="roomDetailsTitle" tabindex="-1">
+      <div class="room-details-head">
+        <h2 class="room-details-title" id="roomDetailsTitle" data-i18n="conversation.details">房间详情</h2>
+        <button type="button" class="btn btn-sm" id="roomDetailsCloseBtn" data-i18n-aria-label="conversation.details.close" aria-label="关闭房间详情">×</button>
+      </div>
+
+      <section class="card room-members-card" aria-labelledby="roomMembersTitle">
+        <div class="card-title">
+          <span id="roomMembersTitle" data-i18n="conversation.members">成员</span>
+          <span class="room-members-count" id="peerCountLabel">已连接节点: 0</span>
+        </div>
+        <div class="room-member-list" id="roomMemberList"></div>
+        <div class="voice-status" id="roomVoiceSummary"></div>
+        <div class="field" style="margin-top: 10px;">
           <label for="displayNameInput" data-i18n="display.name.label">自定义 ID（显示名称）</label>
           <div class="link-row" style="margin-bottom: 0;">
             <input type="text" class="input" id="displayNameInput" maxlength="24" data-i18n-placeholder="display.name.placeholder" placeholder="例：小明" spellcheck="false" autocomplete="off">
             <button class="btn btn-sm btn-primary" id="displayNameSaveBtn" data-i18n="display.name.save">保存</button>
           </div>
         </div>
+      </section>
 
-        <!-- Push Controls -->
-        <div id="pushControlsWrap">
-          <div class="controls-row">
-            <button class="btn btn-primary" id="btnStartCam" data-i18n="btn.cam">开启摄像头</button>
-            <button class="btn btn-blue" id="btnStartScreen" data-i18n="btn.screen">共享屏幕</button>
-            <button class="btn" id="btnToggleMute" disabled data-i18n="btn.mute">静音麦克风</button>
-            <button class="btn" id="btnToggleCam" disabled data-i18n="btn.cam.pause">暂停画面</button>
-            <button class="btn" id="btnMirrorCam" disabled aria-pressed="false" data-i18n="btn.mirror.preview">镜像本机预览</button>
-            <button class="btn btn-danger" id="btnStopMedia" disabled data-i18n="btn.stop">停止采集</button>
-          </div>
-
-          <div class="settings-grid">
-            <div class="field">
-              <label for="selResolution" data-i18n="field.resolution">分辨率</label>
-              <select class="select" id="selResolution">
-                <option value="3840x2160" data-i18n="opt.res.3840">4K</option>
-                <option value="2560x1440" data-i18n="opt.res.2560">1440p</option>
-                <option value="1920x1080" selected data-i18n="opt.res.1920">1080p</option>
-                <option value="1280x720" data-i18n="opt.res.1280">720p</option>
-              </select>
-            </div>
-
-            <div class="field">
-              <label for="selFps" data-i18n="field.fps">帧率</label>
-              <select class="select" id="selFps">
-                <option value="60" selected data-i18n="opt.fps.60">60</option>
-                <option value="30" data-i18n="opt.fps.30">30</option>
-                <option value="120" data-i18n="opt.fps.120">120</option>
-              </select>
-            </div>
-
-            <div class="field">
-              <label for="selBitrate" data-i18n="field.bitrate">码率上限</label>
-              <select class="select" id="selBitrate">
-                <option value="4000" data-i18n="opt.br.4">4 Mbps</option>
-                <option value="10000" data-i18n="opt.br.10">10 Mbps</option>
-                <option value="20000" selected data-i18n="opt.br.20">20 Mbps</option>
-                <option value="35000" data-i18n="opt.br.35">35 Mbps</option>
-                <option value="50000" data-i18n="opt.br.50">50 Mbps</option>
-              </select>
-            </div>
-
-            <div class="field">
-              <label for="selCodec" data-i18n="field.codec">编码（下次协商）</label>
-              <select class="select" id="selCodec">
-                <option value="AUTO" selected data-i18n="opt.codec.auto">自动</option>
-                <option value="AV1" data-i18n="opt.codec.av1">AV1</option>
-                <option value="VP9" data-i18n="opt.codec.vp9">VP9</option>
-                <option value="H264" data-i18n="opt.codec.h264">H.264</option>
-              </select>
-            </div>
-
-            <div class="field">
-              <label for="selHint" data-i18n="field.hint">画面优化</label>
-              <select class="select" id="selHint">
-                <option value="motion" selected data-i18n="opt.hint.motion">流畅优先</option>
-                <option value="detail" data-i18n="opt.hint.detail">细节优先</option>
-              </select>
-            </div>
-          </div>
-
-          <div class="toggle-row">
-            <label class="checkbox-label">
-              <input type="checkbox" id="chkProAudio" checked>
-              <span data-i18n="chk.proaudio">专业音频（采集或协商时应用）</span>
-            </label>
-          </div>
-          <div style="font-family: var(--mono); font-size: 11px; color: var(--text-muted); margin-top: 8px; min-height: 15px;" id="captureStatus"></div>
+      <section class="card room-conversation-actions" aria-labelledby="roomConversationActionsTitle">
+        <div class="card-title">
+          <span id="roomConversationActionsTitle" data-i18n="conversation.actions">会话操作</span>
         </div>
-
-        <!-- View Controls -->
-        <div id="viewControlsWrap" class="hidden">
-          <div class="controls-row">
-            <button class="btn btn-primary" id="btnUnmuteView" data-i18n="btn.view.unmute">取消静音 / 恢复播放</button>
-            <button class="btn" id="btnFullscreen" data-i18n="btn.view.fullscreen">全屏播放</button>
-            <button class="btn" id="btnPip" data-i18n="btn.view.pip">画中画 (PiP)</button>
-            <button class="btn" id="btnEnterClean" data-i18n="btn.view.clean">预览 OBS 纯净模式</button>
-            <button class="btn" id="btnReconnectView" data-i18n="btn.view.reconnect">强制重连</button>
-          </div>
-          <div class="settings-grid" style="margin-top: 12px;">
-            <div class="field">
-              <label for="viewQualitySource" data-i18n="view.quality.source">视频来源</label>
-              <select class="select" id="viewQualitySource">
-                <option value="" data-i18n="view.quality.source.none">等待视频来源…</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="viewQualityResolution" data-i18n="view.quality.resolution">分辨率上限</label>
-              <select class="select" id="viewQualityResolution">
-                <option value="auto" data-i18n="opt.res.auto">跟随推流端</option>
-                <option value="3840x2160" data-i18n="opt.res.3840">4K</option>
-                <option value="2560x1440" data-i18n="opt.res.2560">1440p</option>
-                <option value="1920x1080" data-i18n="opt.res.1920">1080p</option>
-                <option value="1280x720" data-i18n="opt.res.1280">720p</option>
-                <option value="854x480" data-i18n="opt.res.480">480p</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="viewQualityBitrate" data-i18n="view.quality.bitrate">视频码率上限</label>
-              <select class="select" id="viewQualityBitrate">
-                <option value="auto" data-i18n="opt.br.auto">跟随推流端</option>
-                <option value="1000" data-i18n="opt.br.1">1 Mbps</option>
-                <option value="2000" data-i18n="opt.br.2">2 Mbps</option>
-                <option value="4000" data-i18n="opt.br.4">4 Mbps</option>
-                <option value="10000" data-i18n="opt.br.10">10 Mbps</option>
-                <option value="20000" data-i18n="opt.br.20">20 Mbps</option>
-                <option value="35000" data-i18n="opt.br.35">35 Mbps</option>
-                <option value="50000" data-i18n="opt.br.50">50 Mbps</option>
-              </select>
-            </div>
-          </div>
-          <div id="viewQualityStatus" role="status" aria-live="polite" style="font-family: var(--mono); font-size: 11px; color: var(--text-muted); margin-top: 8px; min-height: 15px;"></div>
-          <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;" data-i18n="view.quality.note">仅作用于所选来源到本接收端。仅设上限；实际值可更低，不会放大。以实时遥测为准。</div>
+        <div class="controls-row">
+          <button class="btn btn-sm" type="button" id="chatClearBtn" data-i18n="chat.clear">清除历史</button>
         </div>
-      </div>
-    </section>
+        <div class="chat-note" data-i18n="chat.storage.note">历史与附件以加密形式保存在本浏览器 IndexedDB（48 小时，本地最多 200 条，附件总重上限由浏览器配额决定），密钥由房间口令派生，不含明文；IndexedDB 不随请求发往服务器。新加入者会收到在线成员回放的历史。清除或删除仅清本机。</div>
+      </section>
 
-    <!-- Right Sidebar -->
-    <aside class="side-col">
-      <!-- Share Links -->
-      <div class="card">
+      <section class="card">
         <div class="card-title">
           <span data-i18n="share.title">分享链接</span>
         </div>
+        <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 4px;" data-i18n="share.chat">聊天链接</div>
+        <div class="link-row">
+          <input type="text" id="chatUrlInput" readonly data-i18n-aria-label="share.chat" aria-label="聊天链接">
+          <button class="btn btn-sm btn-primary" id="copyChatUrlBtn" data-i18n="share.copy">复制</button>
+        </div>
+        <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px; margin-bottom: 8px;" data-i18n="share.chat.hint">进入同一会话：聊天、传文件，也可自行开媒体。</div>
+
         <div id="meetingLinkWrap" class="hidden">
           <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 4px;" data-i18n="share.meeting">参会链接</div>
           <div class="link-row">
@@ -282,10 +379,10 @@
           <input type="text" id="viewUrlInput" readonly data-i18n-aria-label="share.view" aria-label="观看 / 文件链接">
           <button class="btn btn-sm" id="copyViewUrlBtn" data-i18n="share.copy">复制</button>
         </div>
-      </div>
+      </section>
 
-      <!-- Manual Signaling Panel (only in signal=manual rooms) -->
-      <div class="card hidden" id="manualPanel">
+      <!-- Manual Signaling Panel (only in signal=manual rooms; details auto-open) -->
+      <section class="card hidden" id="manualPanel">
         <div class="card-title">
           <span data-i18n="manual.title">手动信令码</span>
           <button class="btn btn-sm" id="manualResetBtn" data-i18n="manual.reset">重置</button>
@@ -310,10 +407,26 @@
           <button class="btn btn-sm btn-blue" id="manualApplyAnswerBtn" data-i18n="manual.answer.apply">应用应答码</button>
           <button class="btn btn-sm" id="manualCopyAnswerBtn" data-i18n="manual.answer.copy">复制应答码</button>
         </div>
-      </div>
+      </section>
+
+      <!-- P2P File Transfer -->
+      <section class="card">
+        <div class="card-title">
+          <span data-i18n="file.title">P2P 文件传输</span>
+          <span style="font-family: var(--mono); font-size: 11px; color: var(--text-muted);" id="fileChannelStatus" data-i18n="file.status.disconnected">未连接</span>
+        </div>
+
+        <button type="button" class="drop-zone" id="fileDropZone">
+          <span class="drop-zone-title" data-i18n="file.drop.title">点击选择或拖入文件</span>
+          <span class="drop-zone-sub" data-i18n="file.drop.sub">独立连接 · 4 路并发 · 直传对方</span>
+        </button>
+        <input type="file" id="fileInput" multiple class="hidden">
+
+        <div class="transfer-list" id="transferList"></div>
+      </section>
 
       <!-- Real-time Telemetry -->
-      <div class="card">
+      <section class="card">
         <div class="card-title">
           <span data-i18n="stat.title">实时遥测</span>
           <span style="font-family: var(--mono); font-size: 11px; color: var(--accent);" id="icePairType">ICE: --</span>
@@ -336,75 +449,28 @@
             <div class="stat-val" id="statLoss">--</div>
           </div>
         </div>
-      </div>
+      </section>
 
       <!-- Receiver Monitor (push side only): self-reported device family + per-peer outbound metrics -->
-      <div class="card hidden" id="receiverMonitorCard">
+      <section class="card hidden" id="receiverMonitorCard">
         <div class="card-title">
           <span data-i18n="rcv.title">接收方</span>
         </div>
         <div id="selfInfoLine" style="font-size: 11px; font-family: var(--mono); color: var(--text-muted); margin-bottom: 8px;"></div>
         <div class="tracker-list" id="receiverList"></div>
-      </div>
-
-      <!-- P2P File Transfer -->
-      <div class="card">
-        <div class="card-title">
-          <span data-i18n="file.title">P2P 文件传输</span>
-          <span style="font-family: var(--mono); font-size: 11px; color: var(--text-muted);" id="fileChannelStatus" data-i18n="file.status.disconnected">未连接</span>
-        </div>
-
-        <button type="button" class="drop-zone" id="fileDropZone">
-          <span class="drop-zone-title" data-i18n="file.drop.title">点击选择或拖入文件</span>
-          <span class="drop-zone-sub" data-i18n="file.drop.sub">独立连接 · 4 路并发 · 直传对方</span>
-        </button>
-        <input type="file" id="fileInput" multiple class="hidden">
-
-        <div class="transfer-list" id="transferList"></div>
-      </div>
-      <!-- Room Chat & Voice (normal UI only; hidden in OBS clean) -->
-      <div class="card" id="chatCard">
-        <div class="card-title">
-          <span data-i18n="chat.title">聊天</span>
-          <span style="font-family: var(--mono); font-size: 11px; color: var(--text-muted);" id="chatPeerStatus"></span>
-        </div>
-
-        <div class="chat-list" id="chatList" role="log" aria-live="polite" data-i18n-aria-label="chat.title" aria-label="房间聊天">
-          <div class="chat-empty" id="chatEmpty" data-i18n="chat.empty">暂无消息。发送一条开始聊天。</div>
-        </div>
-
-        <form class="chat-composer" id="chatComposer">
-          <textarea class="chat-input" id="chatInput" rows="2" maxlength="2000" data-i18n-placeholder="chat.placeholder" data-i18n-aria-label="chat.input.aria" aria-label="消息输入，Enter 发送" placeholder="输入消息，Enter 发送" spellcheck="false" autocomplete="off"></textarea>
-          <div class="chat-composer-row">
-            <button class="btn btn-sm" type="button" id="chatAttachBtn" data-i18n="chat.attach">附加文件</button>
-            <input type="file" id="chatFileInput" multiple class="hidden">
-            <button class="btn btn-sm" type="button" id="chatClearBtn" data-i18n="chat.clear">清除历史</button>
-            <button class="btn btn-sm btn-primary" type="submit" id="chatSendBtn" data-i18n="chat.send">发送</button>
-          </div>
-          <div class="chat-meta" id="chatStatus" role="status" aria-live="polite"></div>
-        </form>
-        <div class="chat-note" data-i18n="chat.storage.note">历史与附件以加密形式保存在本浏览器 IndexedDB（48 小时，本地最多 200 条，附件总重上限由浏览器配额决定），密钥由房间口令派生，不含明文；IndexedDB 不随请求发往服务器。新加入者会收到在线成员回放的历史。清除或删除仅清本机。</div>
-
-        <div class="voice-row">
-          <button class="btn btn-sm btn-primary" id="btnVoiceJoin" data-i18n="voice.join">加入语音</button>
-          <button class="btn btn-sm hidden" id="btnVoiceMute" data-i18n="voice.mute">静音</button>
-          <button class="btn btn-sm btn-danger hidden" id="btnVoiceLeave" data-i18n="voice.leave">离开语音</button>
-        </div>
-        <div class="voice-status" id="voiceStatus" role="status" aria-live="polite"></div>
-        <div id="voiceAudioWrap" class="hidden" aria-hidden="true"></div>
-      </div>
+      </section>
 
       <!-- Multi-Tracker Signaling Status -->
-      <div class="card" id="trackerStatusCard">
+      <section class="card" id="trackerStatusCard">
         <div class="card-title">
           <span data-i18n="tracker.card.title">Tracker 信令状态</span>
           <span style="font-family: var(--mono); font-size: 11px; color: var(--text-muted);" id="trackerSummary">0/0</span>
         </div>
         <div class="tracker-list" id="trackerStatusList"></div>
-      </div>
+      </section>
 
       <!-- MQTT / Nostr Signaling Status -->
-      <div class="card hidden" id="signalStatusCard">
+      <section class="card hidden" id="signalStatusCard">
         <div class="card-title">
           <span id="signalStatusTitle" data-i18n="signal.card.title">信令节点状态</span>
           <span style="font-family: var(--mono); font-size: 11px; color: var(--text-muted);" id="signalSummary">0/0</span>
@@ -413,7 +479,7 @@
         <div class="tracker-list" id="mqttStatusList" data-group="mqtt"></div>
         <div style="font-size: 11px; color: var(--text-muted); margin: 8px 0 2px;">Nostr</div>
         <div class="tracker-list" id="nostrStatusList" data-group="nostr"></div>
-      </div>
+      </section>
     </aside>
   </main>
 

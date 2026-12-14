@@ -137,6 +137,12 @@ async function createPeer(baseUrl, localOrigin, role, room, withholdRemoteIce) {
   const url = `${baseUrl}#${role}=${encodeURIComponent(room)}&signal=manual`;
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
   await page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+  // Manual rooms auto-open the details drawer; only toggle when it is closed
+  // (an unconditional click would close it again).
+  if (await page.evaluate(() => document.getElementById('roomDetailsPanel').classList.contains('is-closed'))) {
+    await page.click('#roomDetailsBtn');
+  }
+  await page.locator('#roomDetailsPanel').waitFor({ state: 'visible', timeout: 20000 });
   await page.locator('#manualPanel').waitFor({ state: 'visible', timeout: 30000 });
   const peer = { context, page, role, room, closed: false };
   peers.push(peer);

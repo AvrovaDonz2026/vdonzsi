@@ -119,6 +119,20 @@ function startRelay() {
 const browsers = [];
 let staticServer = null, wssHandle = null;
 
+async function openRoomDetails(page) {
+  const panel = page.locator('#roomDetailsPanel');
+  if (await panel.isVisible().catch(() => false)) return;
+  await page.click('#roomDetailsBtn');
+  await panel.waitFor({ state: 'visible', timeout: 20000 });
+}
+async function showRoomMedia(page) {
+  const panel = page.locator('#roomMediaPanel');
+  // Media auto-opens for push/view and is only hidden in file mode; toggle
+  // only when genuinely hidden, never strand controls by closing it.
+  if (await panel.isVisible().catch(() => false)) return;
+  await page.click('#roomMediaBtn');
+  await panel.waitFor({ state: 'visible', timeout: 20000 });
+}
 async function createPage(relayUrl) {
   const args = [
     '--no-sandbox', '--disable-dev-shm-usage',
@@ -215,8 +229,10 @@ try {
   log('setup', 'A entered room; meeting link obtained');
 
   // A starts camera, THEN saves its custom ID (nothing sent yet: no peers).
+  await showRoomMedia(pageA);
   await pageA.waitForSelector('#btnStartCam', { state: 'visible', timeout: 30000 });
   await pageA.click('#btnStartCam');
+  await openRoomDetails(pageA);
   await pageA.fill('#displayNameInput', A_NAME);
   await pageA.click('#displayNameSaveBtn');
   // Sanity: the saved value persisted (input reflects the sanitized name).
@@ -254,6 +270,7 @@ try {
   // ONLY NOW does B open the shared meeting link.
   const pageB = await createPage(relayUrl);
   await pageB.goto(meetingUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await showRoomMedia(pageB);
   await pageB.waitForSelector('#btnStartCam', { state: 'visible', timeout: 30000 });
   await pageB.click('#btnStartCam');
   log('join', 'B opened meeting link after A saved ID; B camera on');
@@ -340,6 +357,7 @@ try {
   // The new session must inherit localDisplayNameRev; a post-rebind save at
   // rev 1 would otherwise be rejected by B as stale and never acked.
   for (const nm of [A_NAME2, '', A_NAME]) {
+    await openRoomDetails(pageA);
     await pageA.fill('#displayNameInput', nm);
     await pageA.click('#displayNameSaveBtn');
     await sleep(300);
@@ -353,6 +371,7 @@ try {
   await pageA.click('#signalApplyBtn', { timeout: 10000 });
   log('rebind', 'A clicked apply-saved-nodes (full signaling restart)');
   await sleep(1000);
+  await openRoomDetails(pageA);
   await pageA.fill('#displayNameInput', A_NAME2);
   await pageA.click('#displayNameSaveBtn');
   const after = await waitLabel(pageB, A_NAME2, 25000);
@@ -360,6 +379,7 @@ try {
   log('PASS', 'post-rebind rename at inherited rev accepted by B (no stale rejection)');
 
   // Clear after rebind must also propagate (rev keeps climbing, never resets).
+  await openRoomDetails(pageA);
   await pageA.fill('#displayNameInput', '');
   await pageA.click('#displayNameSaveBtn');
   {

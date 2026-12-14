@@ -2,8 +2,10 @@
 //
 //   1. Stage placeholder title stays readable on the fixed dark stage in BOTH
 //      themes (light theme used to paint theme ink on #110F0C).
-//   2. English chat controls wrap inside the sidebar card at desktop and
-//      mobile widths without clipping or body overflow.
+//   2. English chat composer controls wrap inside the central chat column
+//      at desktop and mobile widths without clipping or body overflow;
+//      clear-history lives in room details, not the composer row, while
+//      the voice controls stay accessible under the composer.
 //   3. Keyboard focus-visible ring is real (outline) on editable fields,
 //      selects, textareas and buttons, in both themes and on the dark stage.
 //   4. #brandHomeBtn and #fileDropZone are native keyboard-operable elements;
@@ -27,6 +29,26 @@
 //  12. Heading structure: one h1 per view and no skipped levels; the static
 //      <title> is not empty and is localized by i18n.
 //  13. .pill .dot keeps its 6px size when the label is long.
+//  14. Conversation-first navigation: left session list + title on desktop,
+//      single-pane reachability on mobile, and the list is session-only
+//      (no raw room key is written to localStorage).
+//  15. Room details drawer: closed by default, auto-opens for manual rooms,
+//      toggles via the header button and its close button, stays a sidebar
+//      beside the visible chat on desktop, and holds invite links/members.
+//  16. Media stage + controls toggle via #roomMediaBtn in file/view modes;
+//      the stage is opened before placeholder contrast is measured.
+//  17. Landing primary action is "Start chatting" on the existing file
+//      route; meeting and viewer stay secondary.
+//  18. Same-room mode switch (file -> push -> view) keeps one session and
+//      swaps the media controls; locale switches re-label the conversation
+//      chrome. Recent rooms keep raw keys in memory only.
+//  19. Sending always jumps to the latest message; a re-render (locale
+//      switch) while scrolled away keeps the reading position, and the
+//      required #chatJumpLatestBtn exists, is labelled, and clicking it
+//      returns to the newest message. (Remote-unread visibility itself is
+//      exercised by the peer chat suites.)
+//  20. File-mode chat invitation resolves to the same #file room through
+//      its actual read-only link input.
 //
 // Local only: 127.0.0.1 static server, offsite requests blocked, no signaling
 // endpoint is contacted (manual rooms are used where a room is needed).
@@ -133,9 +155,79 @@ async function setTheme(page, mode) {
 
 const ROOM_HASH = `#file=${encodeURIComponent('ui-test-room')}&signal=manual`;
 
+// ---- Conversation-first navigation hooks (agreed redesign contract) ----
+// Panels may toggle via `hidden`, a class, or a native <dialog>; visibility
+// is judged by computed style + geometry, never by a specific mechanism.
+async function isPanelOpen(page, sel) {
+  return page.evaluate((s) => {
+    const el = document.querySelector(s);
+    if (!el) return false;
+    const cs = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    return !el.classList.contains('hidden') && cs.display !== 'none' &&
+      cs.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+  }, sel);
+}
+
+async function waitPanelState(page, sel, open) {
+  await page.waitForFunction(({ s, want }) => {
+    const el = document.querySelector(s);
+    if (!el) return !want;
+    const cs = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    const isOpen = !el.classList.contains('hidden') && cs.display !== 'none' &&
+      cs.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+    return isOpen === want;
+  }, { s: sel, want: open }, { timeout: 5000 });
+}
+
+async function ensureMediaOpen(page) {
+  if (await isPanelOpen(page, '#roomMediaPanel')) return;
+  await page.click('#roomMediaBtn');
+  await waitPanelState(page, '#roomMediaPanel', true);
+}
+
+async function ensureDetailsOpen(page) {
+  if (await isPanelOpen(page, '#roomDetailsPanel')) return;
+  await page.click('#roomDetailsBtn');
+  await waitPanelState(page, '#roomDetailsPanel', true);
+}
+
+async function closeDetails(page) {
+  if (!(await isPanelOpen(page, '#roomDetailsPanel'))) return;
+  const closeBtn = page.locator('#roomDetailsCloseBtn');
+  if (await closeBtn.isVisible().catch(() => false)) {
+    await closeBtn.click();
+  } else {
+    await page.click('#roomDetailsBtn');
+  }
+  await waitPanelState(page, '#roomDetailsPanel', false);
+}
+
+// On narrow single-pane layouts the conversation may start behind the
+// session list; selecting the current session is the consumer path to it.
+// Inert/focus/modal state is judged by real hit-testing: an open details
+// overlay (manual rooms auto-open it) covers the composer even though the
+// composer still has geometry, so close it before claiming visibility.
+async function ensureConversationVisible(page) {
+  if (await isPanelOpen(page, '#roomDetailsPanel')) await closeDetails(page);
+  if (await isPanelOpen(page, '#chatInput')) return;
+  const item = page.locator('#conversationList > *').first();
+  if (await item.count()) {
+    await item.click();
+    await page.waitForFunction(() => {
+      const el = document.getElementById('chatInput');
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && getComputedStyle(el).display !== 'none';
+    }, null, { timeout: 5000 });
+  }
+}
+
 async function testStagePlaceholderContrast(contrast) {
   for (const theme of ['day', 'night']) {
     const { context, page } = await openPage({ hash: ROOM_HASH, theme });
+    await ensureMediaOpen(page);
       const pair = await page.evaluate(() => {
       const el = document.getElementById('placeholderTitle');
       const surface = el.closest('.stage-placeholder');
@@ -153,6 +245,7 @@ async function testStagePlaceholderContrast(contrast) {
 async function testEnglishSendLayout() {
   for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024 }, { width: 375, height: 812 }]) {
     const { context, page } = await openPage({ hash: ROOM_HASH, lang: 'en', viewport });
+    await ensureConversationVisible(page);
     const info = await page.evaluate(() => {
       const card = document.getElementById('chatCard');
       const row = document.querySelector('.chat-composer-row');
@@ -171,6 +264,10 @@ async function testEnglishSendLayout() {
         overflowAdded: withCard - withoutCard,
         sendClipped: send.scrollWidth > send.clientWidth + 1,
         order: Array.from(row.children).map((n) => n.id || n.textContent.trim()),
+        clearInComposer: !!row.querySelector('#chatClearBtn'),
+        clearInChatActions: !!document.getElementById('chatActionsDetails')?.contains(document.getElementById('chatClearBtn')),
+        clearInDetails: !!document.getElementById('roomDetailsPanel')?.contains(document.getElementById('chatClearBtn')),
+        voiceInChat: !!document.getElementById('chatCard')?.contains(document.getElementById('btnVoiceJoin')),
       };
     });
     assert(info.sendText === 'Send', `Send label not English: ${info.sendText}`);
@@ -182,7 +279,11 @@ async function testEnglishSendLayout() {
     const iAttach = info.order.findIndex((o) => o === 'chatAttachBtn');
     const iClear = info.order.findIndex((o) => o === 'chatClearBtn');
     const iSend = info.order.findIndex((o) => o === 'chatSendBtn');
-    assert(iAttach < iClear && iClear < iSend, `logical order changed: ${info.order.join(',')}`);
+    assert(iAttach < iSend, `composer order changed: ${info.order.join(',')}`);
+    assert(!info.clearInComposer, 'clear-history must not sit in the composer row');
+    assert(info.clearInDetails, 'clear-history must live in room details');
+    assert(!info.clearInChatActions, 'clear-history unexpectedly left in chat actions');
+    assert(info.voiceInChat, 'voice controls left the chat column (they stay under the composer)');
     await context.close();
   }
 }
@@ -233,6 +334,8 @@ async function testKeyboardActivators() {
   assert(shape.dropClass.includes('drop-zone'), 'drop zone styles lost');
 
   // File chooser: Enter on the drop button opens exactly one chooser.
+  // The drop zone now lives in the room details panel.
+  await ensureDetailsOpen(page);
   let choosers = 0;
   page.on('filechooser', () => { choosers++; });
   await page.focus('#fileDropZone');
@@ -272,7 +375,8 @@ async function testAccessibleNames() {
       if (el.getAttribute('aria-labelledby')) {
         return el.getAttribute('aria-labelledby').split(/\s+/).map((id) => document.getElementById(id)?.textContent || '').join(' ');
       }
-      return el.labels && el.labels.length ? Array.from(el.labels, (l) => l.textContent.trim()).join(' ') : '';
+      if (el.labels && el.labels.length) return Array.from(el.labels, (l) => l.textContent.trim()).join(' ');
+      return el.tagName === 'BUTTON' ? (el.textContent || '').trim() : '';
     };
     return {
       room: acc(document.getElementById('roomInput')),
@@ -285,6 +389,8 @@ async function testAccessibleNames() {
       chat: acc(document.getElementById('chatInput')),
       chatList: acc(document.getElementById('chatList')),
       theme: acc(document.getElementById('themeToggleBtn')),
+      detailsBtn: acc(document.getElementById('roomDetailsBtn')),
+      mediaBtn: acc(document.getElementById('roomMediaBtn')),
     };
   });
   const zh = await names();
@@ -294,11 +400,15 @@ async function testAccessibleNames() {
   for (const [k, v] of Object.entries(en)) assert(v && v.trim(), `[en] ${k} has no accessible name`);
   assert(en.room !== zh.room && en.chat !== zh.chat, 'names did not localize');
   assert(en.theme.includes('day') && en.theme.includes('night'), `theme name not descriptive: ${en.theme}`);
+  assert(en.detailsBtn !== zh.detailsBtn || en.mediaBtn !== zh.mediaBtn,
+    'details/media button names did not localize');
   await context.close();
 }
 
 async function testTouchTargets() {
   const { context, page } = await openPage({ hash: ROOM_HASH, lang: 'en' });
+  await ensureConversationVisible(page);
+  await ensureDetailsOpen(page);
   await page.emulateMedia({ media: 'screen' });
   const sizes = await page.evaluate(() => {
     const out = {};
@@ -325,6 +435,8 @@ async function testTouchTargets() {
   const tpage = await touchCtx.newPage();
   await tpage.goto(`http://127.0.0.1:${server.port}/index.html${ROOM_HASH}`, { waitUntil: 'load' });
   await tpage.waitForFunction(() => window.VDonzI18n);
+  await ensureConversationVisible(tpage);
+  await ensureDetailsOpen(tpage);
   const coarse = await tpage.evaluate(() => ({
     coarse: matchMedia('(pointer: coarse)').matches,
     sizes: Object.fromEntries(['#chatAttachBtn', '#chatClearBtn', '#chatSendBtn', '#copyObsUrlBtn', '#themeToggleBtn', '#chatInput']
@@ -333,7 +445,9 @@ async function testTouchTargets() {
         return [sel, { w: Math.round(r.width), h: Math.round(r.height) }];
       })),
     overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    clearInDetails: !!document.getElementById('roomDetailsPanel')?.contains(document.getElementById('chatClearBtn')),
   }));
+  assert(coarse.clearInDetails, 'clear-history left room details (mobile)');
   assert(coarse.overflow <= 0, `mobile page overflows by ${coarse.overflow}px`);
   if (coarse.coarse) {
     for (const [sel, s] of Object.entries(coarse.sizes)) {
@@ -360,8 +474,16 @@ async function testHoverReveals() {
 
   // Tile actions: build a real tile through the local camera path, then focus it.
   const room = await openPage({ hash: '#push=ui-tile-room&signal=manual', permissions: ['camera', 'microphone'] });
+  await ensureMediaOpen(room.page);
   await room.page.click('#btnStartCam');
   await room.page.waitForFunction(() => document.querySelector('.video-tile .tile-btn'), null, { timeout: 15000 });
+  // Manual rooms auto-open details; on any width an open drawer can
+  // intercept interaction and change which element actually holds focus.
+  await closeDetails(room.page);
+  // The preceding OBS-clean page stays open; bring this page to the
+  // foreground so Chromium paints the focus-within reveal (background
+  // tabs can hold focus without updating rendered styles).
+  await room.page.bringToFront();
   await room.page.focus('.video-tile .tile-btn');
   await room.page.waitForTimeout(300); // opacity transition is 150ms
   const actions = await room.page.evaluate(() => {
@@ -456,6 +578,7 @@ async function testTouchGeometry() {
     const page = await ctx.newPage();
     await page.goto(`http://127.0.0.1:${server.port}/index.html${ROOM_HASH}`, { waitUntil: 'load' });
     await page.waitForFunction(() => window.VDonzI18n);
+    await ensureConversationVisible(page);
     const info = await page.evaluate(() => {
       const coarse = matchMedia('(pointer: coarse)').matches;
       const rect = (el) => { const r = el.getBoundingClientRect(); return { w: Math.round(r.width), h: Math.round(r.height) }; };
@@ -588,6 +711,8 @@ async function testPillDotShrink() {
 async function testContrastAA(contrast) {
   for (const theme of ['day', 'night']) {
     const { context, page } = await openPage({ hash: ROOM_HASH, theme });
+    await ensureConversationVisible(page);
+    await ensureDetailsOpen(page);
     // Badges: render the real tracker list markup with each state class.
     const pairs = await page.evaluate(() => {
       const host = document.getElementById('trackerStatusList');
@@ -617,6 +742,276 @@ async function testContrastAA(contrast) {
     assert(Number.parseFloat(pairs.chatDelOpacity) >= 1, `chat delete still translucent (${pairs.chatDelOpacity})`);
     const rDel = contrast.ratio(pairs.chatDel, pairs.chatDelBg);
     assert(rDel >= 4.5, `chat delete contrast ${rDel.toFixed(2)} in ${theme}`);
+    await context.close();
+  }
+}
+
+async function testLandingPrimaryAction() {
+  for (const [lang, primary] of [['zh-CN', '开始聊天'], ['en', 'Start chatting']]) {
+    const { context, page } = await openPage({ lang });
+    const labels = await page.evaluate(() => ({
+      primary: document.getElementById('startFileBtn')?.textContent.trim(),
+      push: document.getElementById('startPushBtn')?.textContent.trim(),
+      view: document.getElementById('startViewBtn')?.textContent.trim(),
+      fileBtnVisible: !!document.getElementById('startFileBtn')?.getClientRects().length,
+      pushVisible: !!document.getElementById('startPushBtn')?.getClientRects().length,
+      viewVisible: !!document.getElementById('startViewBtn')?.getClientRects().length,
+    }));
+    assert(labels.primary === primary, `[${lang}] primary file-route action is "${labels.primary}", expected "${primary}"`);
+    assert(labels.push && labels.view && labels.push !== labels.primary && labels.view !== labels.primary,
+      `[${lang}] secondary meeting/viewer actions missing or duplicated`);
+    assert(labels.fileBtnVisible && labels.pushVisible && labels.viewVisible, `[${lang}] landing actions not visible`);
+    await context.close();
+  }
+  // The primary action reuses the existing file route: no camera, same lifecycle.
+  const { context, page } = await openPage({ lang: 'en' });
+  await page.click('#startFileBtn');
+  await page.waitForFunction(() => window.location.hash.startsWith('#file='));
+  await page.waitForFunction(() => !document.getElementById('studioView').classList.contains('hidden'));
+  assert(await isPanelOpen(page, '#chatInput'), 'chat composer not reachable after primary entry');
+  await context.close();
+}
+
+async function testConversationNavigation() {
+  // Desktop: session list on the left, conversation pane to its right.
+  const { context, page } = await openPage({ hash: ROOM_HASH });
+  const layout = await page.evaluate(() => {
+    const rect = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, width: r.width, height: r.height }; };
+    return {
+      nav: rect(document.getElementById('conversationNav')),
+      listCount: document.querySelectorAll('#conversationList > *').length,
+      title: document.getElementById('conversationTitle')?.textContent.trim(),
+      composer: rect(document.getElementById('chatInput')),
+      overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    };
+  });
+  assert(layout.listCount >= 1, `desktop session list empty (${layout.listCount})`);
+  assert(layout.title, 'desktop conversation title is empty');
+  assert(layout.nav.right <= layout.composer.left + 2,
+    `desktop conversation not right of session list (nav right ${layout.nav.right}, composer left ${layout.composer.left})`);
+  assert(layout.overflow <= 0, `desktop page overflows by ${layout.overflow}px`);
+  await context.close();
+
+  // Mobile + tablet: chat reachable in one pane, no body overflow.
+  for (const viewport of [{ width: 375, height: 812 }, { width: 768, height: 1024 }]) {
+    const c = await openPage({ hash: ROOM_HASH, viewport });
+    await ensureConversationVisible(c.page);
+    const info = await c.page.evaluate(() => ({
+      chatVisible: (() => { const el = document.getElementById('chatInput'); const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; })(),
+      overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    }));
+    assert(info.chatVisible, `chat not reachable at ${viewport.width}x${viewport.height}`);
+    assert(info.overflow <= 0, `${viewport.width}x${viewport.height} page overflows by ${info.overflow}px`);
+    // Back affordance is optional ("if needed"): exercise it only when shown.
+    // Manual rooms auto-open details, which overlays the header on mobile;
+    // close it first so the back button is genuinely reachable.
+    await closeDetails(c.page);
+    const back = c.page.locator('#conversationBackBtn');
+    if (await back.isVisible().catch(() => false)) {
+      await back.click();
+      await waitPanelState(c.page, '#conversationList', true);
+      await c.page.locator('#conversationList .conversation-item').first().click();
+      await waitPanelState(c.page, '#conversationNav', false);
+      assert(await isPanelOpen(c.page, '#chatInput'), 'chat not reachable again after back navigation');
+    }
+    await c.context.close();
+  }
+}
+
+async function testRecentRoomsSessionOnly() {
+  const { context, page } = await openPage({ hash: '#file=ui-nav-a-room&signal=manual' });
+  await page.waitForFunction(() => document.querySelectorAll('#conversationList > *').length >= 1);
+  const afterA = await page.locator('#conversationList > *').count();
+  await page.evaluate(() => { window.location.hash = '#file=ui-nav-b-room&signal=manual'; });
+  await page.waitForFunction((n) => document.querySelectorAll('#conversationList > *').length > n, afterA, { timeout: 5000 });
+  // Selecting another listed session stays on the single-room lifecycle:
+  // the studio remains up and exactly this one room is active.
+  await page.locator('#conversationList > *').first().click();
+  await page.waitForFunction(() => !document.getElementById('studioView').classList.contains('hidden'));
+  const stored = await page.evaluate(() =>
+    Object.keys(localStorage).map((k) => `${k}=${localStorage.getItem(k)}`).join('\n'));
+  assert(!stored.includes('ui-nav-a-room') && !stored.includes('ui-nav-b-room'),
+    'raw room key written to localStorage (recent list must stay session-only)');
+  await context.close();
+}
+
+async function testRoomDetailsPanel() {
+  // Non-manual room: details starts closed on every screen size.
+  const { context, page } = await openPage({ hash: '#file=ui-details-room', lang: 'en' });
+  assert(!(await isPanelOpen(page, '#roomDetailsPanel')), 'details open by default for a non-manual room');
+  await page.click('#roomDetailsBtn');
+  await waitPanelState(page, '#roomDetailsPanel', true);
+  const inside = await page.evaluate(() => {
+    const panel = document.getElementById('roomDetailsPanel');
+    const active = document.activeElement;
+    return {
+      hasInviteLink: !!panel.querySelector('#viewUrlInput, #obsUrlInput, input[readonly]'),
+      hasChatLink: !!panel.querySelector('#chatUrlInput'),
+      hasMembers: !!panel.querySelector('#roomMemberList'),
+      hasVoiceSummary: !!panel.querySelector('#roomVoiceSummary'),
+      hasClear: !!panel.contains(document.getElementById('chatClearBtn')),
+      voiceInChat: !!document.getElementById('chatCard')?.contains(document.getElementById('btnVoiceJoin')),
+    };
+  });
+  assert(inside.hasInviteLink, 'room details holds no invite link surface');
+  assert(inside.hasChatLink, 'room details holds no chat invitation link (#chatUrlInput)');
+  assert(inside.hasMembers && inside.hasVoiceSummary, 'room details holds no member/voice surface');
+  assert(inside.hasClear, 'clear-history is not in room details');
+  assert(inside.voiceInChat, 'voice controls left the chat column (they stay under the composer)');
+  // Desktop: details is a sidebar; the chat composer stays visible beside it.
+  const geo = await page.evaluate(() => {
+    const p = document.getElementById('roomDetailsPanel').getBoundingClientRect();
+    const c = document.getElementById('chatInput').getBoundingClientRect();
+    return { panelLeft: p.left, chatRight: c.right, expanded: document.getElementById('roomDetailsBtn').getAttribute('aria-expanded') };
+  });
+  assert(geo.chatRight <= geo.panelLeft + 2, `desktop details covers the composer (chat right ${geo.chatRight}, panel left ${geo.panelLeft})`);
+  assert(geo.expanded === 'true', 'details button aria-expanded not true while open');
+  await closeDetails(page);
+  assert(!(await isPanelOpen(page, '#roomDetailsPanel')), 'details still open after close');
+  const collapsed = await page.evaluate(() => document.getElementById('roomDetailsBtn').getAttribute('aria-expanded'));
+  assert(collapsed === 'false', 'details button aria-expanded not false after close');
+  await context.close();
+}
+
+async function testSameRoomModeSwitchAndLocale() {
+  const room = 'ui-mode-switch-room';
+  const { context, page } = await openPage({ hash: `#file=${room}&signal=manual`, lang: 'zh-CN' });
+  await ensureConversationVisible(page);
+  const snapshot = () => page.evaluate(() => ({
+    studio: !document.getElementById('studioView').classList.contains('hidden'),
+    pushControls: (() => { const el = document.getElementById('pushControlsWrap'); return !!el && !el.classList.contains('hidden'); })(),
+    viewControls: (() => { const el = document.getElementById('viewControlsWrap'); return !!el && !el.classList.contains('hidden'); })(),
+    navLabels: Array.from(document.querySelectorAll('#conversationNav button, #conversationNav [role="tab"], #conversationTitle, #roomDetailsBtn, #roomMediaBtn'))
+      .map((el) => (el.id || el.textContent || '').trim()).filter(Boolean),
+    sessions: document.querySelectorAll('#conversationList > *').length,
+  }));
+  const fileSnap = await snapshot();
+  assert(fileSnap.studio, 'file mode did not enter the studio');
+  // Media panel may start closed; open it before judging which controls show.
+  await ensureMediaOpen(page).catch(() => {});
+  const mediaSnap = await snapshot();
+  assert(mediaSnap.pushControls && !mediaSnap.viewControls, 'file mode media did not show push-style controls');
+  await page.evaluate((r) => { window.location.hash = `#push=${r}&signal=manual`; }, room);
+  await page.waitForFunction(() => {
+    const v = document.getElementById('viewControlsWrap');
+    const p = document.getElementById('pushControlsWrap');
+    return p && !p.classList.contains('hidden') && v.classList.contains('hidden');
+  });
+  await ensureMediaOpen(page).catch(() => {});
+  assert((await snapshot()).studio, 'same-room switch to push left the studio');
+  await page.evaluate((r) => { window.location.hash = `#view=${r}&signal=manual`; }, room);
+  await page.waitForFunction(() => {
+    const v = document.getElementById('viewControlsWrap');
+    return v && !v.classList.contains('hidden') && document.getElementById('pushControlsWrap').classList.contains('hidden');
+  });
+  await ensureMediaOpen(page).catch(() => {});
+  const viewSnap = await snapshot();
+  assert(viewSnap.studio && viewSnap.viewControls, 'same-room switch to view lost the studio/view controls');
+  assert(viewSnap.sessions >= 1, 'same-room mode switch dropped the session from the list');
+  // Locale switch re-labels conversation chrome (user-visible, not exact copy).
+  await setLanguage(page, 'en');
+  const enSnap = await snapshot();
+  assert(enSnap.navLabels.join('|') !== viewSnap.navLabels.join('|'),
+    `conversation chrome labels did not change on locale switch: ${viewSnap.navLabels.join(',')} -> ${enSnap.navLabels.join(',')}`);
+  assert(enSnap.studio, 'locale switch left the room');
+  await context.close();
+}
+
+async function testScrollPositionPreserved() {
+  const { context, page } = await openPage({ hash: ROOM_HASH, lang: 'en' });
+  await ensureConversationVisible(page);
+  const sendAndWait = async (text) => {
+    await page.fill('#chatInput', text);
+    await page.click('#chatSendBtn');
+    await page.waitForFunction((t) =>
+      Array.from(document.querySelectorAll('#chatList .chat-msg'))
+        .some((el) => (el.textContent || '').includes(t)), text, { timeout: 5000 }).catch(() => null);
+  };
+  for (let i = 0; i < 24; i++) await sendAndWait(`ui-scroll-fill-${String(i).padStart(2, '0')}`);
+  const probe = await page.evaluate(() => {
+    const list = document.getElementById('chatList');
+    return { appended: document.querySelectorAll('#chatList .chat-msg').length, scrollable: list.scrollHeight > list.clientHeight + 8 };
+  });
+  assert(probe.appended >= 24, `local sends did not append messages (${probe.appended})`);
+  assert(probe.scrollable, 'chat list not scrollable after fills; raise the fill count');
+  await page.evaluate(() => { document.getElementById('chatList').scrollTop = 0; });
+  await page.waitForTimeout(50);
+  const before = await page.evaluate(() => document.getElementById('chatList').scrollTop);
+  // Retention across a full re-render (locale switch re-renders the
+  // timeline anchored by distance-from-bottom, not a jump to the end).
+  await setLanguage(page, 'zh-CN');
+  await page.waitForTimeout(150);
+  const retained = await page.evaluate(() => document.getElementById('chatList').scrollTop);
+  assert(Math.abs(retained - before) <= 8,
+    `re-render moved the reading position ${before}px -> ${retained}px`);
+  await setLanguage(page, 'en');
+  await page.evaluate(() => { document.getElementById('chatList').scrollTop = 0; });
+  // Sending always returns the sender to the latest message by design.
+  await sendAndWait('ui-scroll-newest-marker');
+  const after = await page.evaluate(() => {
+    const list = document.getElementById('chatList');
+    return { top: list.scrollTop, bottom: list.scrollHeight - list.clientHeight, jumpHidden: document.getElementById('chatJumpLatestBtn').classList.contains('hidden') };
+  });
+  assert(Math.abs(after.bottom - after.top) <= 4,
+    `local send did not jump to latest (top ${after.top}px, bottom ${after.bottom}px)`);
+  assert(after.jumpHidden, 'jump-to-latest shown after a local send (it tracks remote unread only)');
+  // Required hook: #chatJumpLatestBtn exists with an accessible name, and
+  // its click handler lands at the newest message. Remote-unread
+  // visibility needs a second peer (covered by the chat suites' receipt
+  // path); the handler itself is the shared scrollChatToLatest path.
+  const jump = await page.evaluate(() => {
+    const btn = document.getElementById('chatJumpLatestBtn');
+    return { exists: !!btn, label: btn?.getAttribute('aria-label') || '' };
+  });
+  assert(jump.exists, 'required #chatJumpLatestBtn hook missing');
+  assert(jump.label, 'jump-to-latest button has no accessible label');
+  await page.evaluate(() => { document.getElementById('chatList').scrollTop = 0; });
+  await page.evaluate(() => document.getElementById('chatJumpLatestBtn').click());
+  await page.waitForFunction(() => {
+    const l = document.getElementById('chatList');
+    return Math.abs(l.scrollHeight - l.clientHeight - l.scrollTop) <= 4;
+  }, null, { timeout: 5000 });
+  await context.close();
+}
+
+async function testFileChatInvitation() {
+  const room = 'ui-file-invite-room';
+  const { context, page } = await openPage({ hash: `#file=${room}&signal=manual`, lang: 'en' });
+  await ensureDetailsOpen(page);
+  const invite = await page.evaluate((r) => {
+    const hit = document.getElementById('chatUrlInput');
+    const copy = document.getElementById('copyChatUrlBtn');
+    if (!hit || !(hit.value || '').includes(`#file=${encodeURIComponent(r)}`)) return null;
+    return { id: hit.id, value: hit.value, readOnly: hit.readOnly, hasCopy: !!copy };
+  }, room);
+  assert(invite, 'no read-only #file invitation link for the active room');
+  assert(invite.readOnly, `#${invite.id} invitation input is not read-only`);
+  assert(invite.hasCopy, 'chat invitation has no copy button (#copyChatUrlBtn)');
+  const frag = invite.value.slice(invite.value.indexOf('#'));
+  await page.evaluate((f) => { window.location.hash = f; }, frag);
+  await page.waitForFunction(() => !document.getElementById('studioView').classList.contains('hidden'));
+  await ensureConversationVisible(page);
+  await context.close();
+}
+
+async function testRoomMediaToggle() {
+  for (const [hash, defaultOpen] of [[ROOM_HASH, false], ['#view=ui-media-room&signal=manual', true]]) {
+    const { context, page } = await openPage({ hash });
+    const panel = await page.evaluate(() => {
+      const p = document.getElementById('roomMediaPanel');
+      return {
+        hasStage: !!p?.contains(document.getElementById('videoStage')),
+        hasControls: !!p?.contains(document.getElementById('controlsCard')),
+      };
+    });
+    assert(panel.hasStage, `media panel holds no video stage (${hash})`);
+    assert(panel.hasControls, `media panel holds no controls card (${hash})`);
+    const before = await isPanelOpen(page, '#roomMediaPanel');
+    assert(before === defaultOpen, `media default state wrong for ${hash}: open=${before}, expected ${defaultOpen}`);
+    await page.click('#roomMediaBtn');
+    await waitPanelState(page, '#roomMediaPanel', !before);
+    await page.click('#roomMediaBtn');
+    await waitPanelState(page, '#roomMediaPanel', before);
     await context.close();
   }
 }
@@ -651,6 +1046,14 @@ async function main() {
     ['heading structure + title', () => testHeadingStructureAndTitle()],
     ['i18n own-property guard', () => testI18nOwnPropertyGuard()],
     ['pill dot shrink', () => testPillDotShrink()],
+    ['landing primary action', () => testLandingPrimaryAction()],
+    ['conversation navigation', () => testConversationNavigation()],
+    ['recent rooms session-only', () => testRecentRoomsSessionOnly()],
+    ['room details panel', () => testRoomDetailsPanel()],
+    ['room media toggle', () => testRoomMediaToggle()],
+    ['same-room mode switch + locale', () => testSameRoomModeSwitchAndLocale()],
+    ['scroll position preserved', () => testScrollPositionPreserved()],
+    ['file chat invitation', () => testFileChatInvitation()],
   ];
   let failed = 0;
   for (const [name, fn] of tests) {

@@ -130,6 +130,13 @@ import {
         globalStatus: { key: 'status.ready', args: {}, tone: '' },
         cleanMode: false,
         roomId: '',
+        // Conversation-first UI is pure presentation: media pane visibility,
+        // details drawer, mobile pane and session-only recent rooms. None of
+        // it feeds signaling/media/chat state.
+        roomUi: {
+          mediaVisible: false, mediaUserChoice: false, detailsOpen: false,
+          mobilePane: 'chat', recentRooms: [], unread: 0,
+        },
         infoHash: '',
         peerId: generatePeerId(),
         runId: 0, // Signaling ownership identity; bumped on room entry/restart/leave, guards stale signaling callbacks
@@ -335,7 +342,26 @@ import {
         manualCopyOfferBtn: $('manualCopyOfferBtn'),
         manualCopyAnswerBtn: $('manualCopyAnswerBtn'),
         manualResetBtn: $('manualResetBtn'),
-        toastWrap: $('toastWrap')
+        toastWrap: $('toastWrap'),
+        conversationNav: $('conversationNav'),
+        chatColumn: $('chatColumn'),
+        conversationNavCloseBtn: $('conversationNavCloseBtn'),
+        conversationList: $('conversationList'),
+        conversationLeaveBtn: $('conversationLeaveBtn'),
+        conversationTitle: $('conversationTitle'),
+        conversationSubtitle: $('conversationSubtitle'),
+        conversationBackBtn: $('conversationBackBtn'),
+        roomIdentityValue: $('roomIdentityValue'),
+        roomDetailsBtn: $('roomDetailsBtn'),
+        roomDetailsPanel: $('roomDetailsPanel'),
+        roomDetailsCloseBtn: $('roomDetailsCloseBtn'),
+        roomMediaBtn: $('roomMediaBtn'),
+        roomMediaPanel: $('roomMediaPanel'),
+        roomMemberList: $('roomMemberList'),
+        roomVoiceSummary: $('roomVoiceSummary'),
+        chatJumpLatestBtn: $('chatJumpLatestBtn'),
+        chatUrlInput: $('chatUrlInput'),
+        copyChatUrlBtn: $('copyChatUrlBtn')
       };
 
       // ============================================================
@@ -511,6 +537,10 @@ import {
         renderSelfInfoLine();
         if (state.mode !== 'home') syncPanelApplyRow();
         setMediaButtonStates();
+        renderConversationIdentity();
+        renderRoomMembers();
+        updateMediaButton();
+        updateChatJump();
       }
 
       document.addEventListener('vdonzsi:langchange', renderGlobalStatus);
@@ -2506,6 +2536,8 @@ import {
         session.remoteDisplayName = sanitizeDisplayName(msg.name) || null;
         session.remoteDisplayNameReceived = true;
         updateRemoteTileLabel(session);
+        renderRoomMembers();
+        renderConversationIdentity();
         if (state.mode === 'push' || state.mode === 'file') renderReceiverMonitors();
         try {
           session.dcCtrl.send(JSON.stringify({ type: 'display-name-ack', rev: rev !== null ? rev : (session.remoteDisplayNameRev || 0) }));
@@ -3760,6 +3792,9 @@ import {
         els.chatStatus.textContent = state.chatStorageOk
           ? (state.chatLastStatus || (open ? '' : t('chat.no.peers')))
           : t('chat.history.unavailable');
+        // Open ctrl channels are the online-member truth; keep the
+        // conversation identity/list in step whenever that changes.
+        renderConversationIdentity();
       }
       function setChatStatus(key, args) {
         state.chatLastStatusKey = key || '';
@@ -3814,10 +3849,17 @@ import {
       function renderChatMessages() {
         const list = els.chatList;
         if (!list) return;
+        // Preserve the reader's position when they are reading older messages:
+        // anchor by distance from the bottom, which is stable across a full
+        // re-render (append, trim or locale switch). Only auto-follow when the
+        // list was already at the bottom.
+        const nearBottom = chatNearBottom();
+        const fromBottom = list.scrollHeight - list.scrollTop - list.clientHeight;
         list.replaceChildren();
         ensureChatEmptyElement();
         for (const rec of state.chatRecords) list.appendChild(chatRecordElement(rec));
-        list.scrollTop = list.scrollHeight;
+        if (nearBottom) list.scrollTop = list.scrollHeight;
+        else list.scrollTop = Math.max(0, list.scrollHeight - list.clientHeight - fromBottom);
         updateChatEmptyState();
         refreshChatFileCards();
       }
@@ -4071,8 +4113,16 @@ import {
         if (list) {
           // Keep the reusable placeholder attached; updateChatEmptyState()
           // only hides it while records exist.
+          const nearBottom = chatNearBottom();
           list.appendChild(chatRecordElement(rec));
-          list.scrollTop = list.scrollHeight;
+          if (nearBottom) {
+            list.scrollTop = list.scrollHeight;
+          } else if (!rec.mine) {
+            // Reading older messages: keep position and offer an explicit
+            // jump-to-latest instead of yanking the timeline.
+            state.roomUi.unread++;
+            updateChatJump();
+          }
         }
         // Trim oldest beyond cap: evict the SAME DOM node.
         while (state.chatRecords.length > CHAT_RETENTION_MAX_RECORDS) {
@@ -5270,6 +5320,8 @@ import {
         persistChatRecordForSend();
         const n = fanOutChatRecord(rec);
         setChatStatus(n > 0 ? null : 'chat.no.peers');
+        // Sending always brings the sender back to the latest message.
+        scrollChatToLatest();
       }
       function sendChatFiles(fileList) {
         const files = Array.from(fileList || []);
@@ -6766,6 +6818,7 @@ import {
         }
         status.textContent = state.voiceMuted ? t('voice.status.muted') : t('voice.status.live');
         if (voicePartnerCount) status.textContent += ' · ' + voicePartnerCount;
+        renderRoomMembers();
       }
 
       function renderTransfers() {
@@ -7920,8 +7973,8 @@ import {
 
       function updatePeerCount() {
         els.peerCountLabel.textContent = t('peers.count', { n: state.peers.size });
-        updateChatStatus();
-        updateVoiceUI();
+        updateChatStatus(); // also refreshes the conversation identity/list
+        updateVoiceUI(); // ends with renderRoomMembers()
       }
 
       function updateFileChannelBadge() {
@@ -9229,8 +9282,252 @@ import {
         return {
           obs: `${base}#view=${encodeURIComponent(roomId)}&clean=1${signalSuffix}`,
           view: `${base}#view=${encodeURIComponent(roomId)}${signalSuffix}`,
-          push: `${base}#push=${encodeURIComponent(roomId)}${signalSuffix}`
+          push: `${base}#push=${encodeURIComponent(roomId)}${signalSuffix}`,
+          // The conversation entry: the file route is the chat-first room
+          // (chat, attachments, optional media), never a separate protocol.
+          chat: `${base}#file=${encodeURIComponent(roomId)}${signalSuffix}`
         };
+      }
+
+      // ---------- conversation-first presentation (no protocol state) ----------
+      // Everything here is derived from state.roomId/mode/peers and the
+      // session-only recent list; it never feeds signaling, media or chat.
+      function isMobileConversation() {
+        try { return window.matchMedia('(max-width: 720px)').matches; } catch (_) { return false; }
+      }
+      // Compact but REAL room identity: a 10-word mnemonic shows its first two
+      // words and last word; the full key is always in title/room identity.
+      function shortRoomLabel(roomId) {
+        const words = String(roomId || '').split('-').filter(Boolean);
+        if (words.length <= 3) return String(roomId || '');
+        return words.slice(0, 2).join('-') + '…-' + words[words.length - 1];
+      }
+      function modeLabel(mode) {
+        return t(mode === 'push' ? 'conversation.mode.push'
+          : mode === 'view' ? 'conversation.mode.view' : 'conversation.mode.file');
+      }
+      // Everyone in the room counts, including this tab, but only peers whose
+      // ctrl channel is actually open (the established predicate); provisional
+      // or half-bound sessions are not "online". #peerCountLabel keeps its
+      // existing remote-peer meaning for the technical readout.
+      function onlineMemberCount() { return openCtrlSessions().length + 1; }
+      function rememberRecentRoom(mode, roomId) {
+        if (!roomId || mode === 'home') return;
+        const list = state.roomUi.recentRooms.filter((r) => !(r.roomId === roomId && r.mode === mode));
+        list.unshift({ roomId, mode, signal: state.signalMethod, ts: Date.now() });
+        state.roomUi.recentRooms = list.slice(0, 8);
+      }
+      function renderConversationList() {
+        const list = els.conversationList;
+        if (!list) return;
+        // Status refreshes rebuild this list; never drop the user's focus.
+        const focused = document.activeElement && list.contains(document.activeElement)
+          ? document.activeElement : null;
+        const focusKey = focused
+          ? focused.getAttribute('data-room-id') + '|' + focused.getAttribute('data-mode') : '';
+        list.replaceChildren();
+        if (!state.roomUi.recentRooms.length) {
+          const empty = document.createElement('div');
+          empty.className = 'conversation-empty';
+          empty.textContent = t('conversation.empty');
+          list.appendChild(empty);
+          return;
+        }
+        state.roomUi.recentRooms.forEach((entry) => {
+          const item = document.createElement('button');
+          item.type = 'button';
+          item.className = 'conversation-item';
+          const current = entry.roomId === state.roomId && entry.mode === state.mode;
+          item.setAttribute('aria-current', current ? 'true' : 'false');
+          item.dataset.roomId = entry.roomId;
+          item.dataset.mode = entry.mode;
+          item.dataset.signal = entry.signal || '';
+          const top = document.createElement('span');
+          top.className = 'conversation-item-top';
+          const label = document.createElement('span');
+          label.className = 'conversation-item-label';
+          label.textContent = shortRoomLabel(entry.roomId);
+          const modeEl = document.createElement('span');
+          modeEl.className = 'conversation-item-mode';
+          modeEl.textContent = modeLabel(entry.mode);
+          top.appendChild(label); top.appendChild(modeEl);
+          const sub = document.createElement('span');
+          sub.className = 'conversation-item-sub';
+          // Short real identity only in the tight label; the full key lives in
+          // title (and the room identity block), so nothing overflows.
+          sub.textContent = current
+            ? t('conversation.online', { n: onlineMemberCount() }) + ' · ' + t('conversation.current')
+            : modeLabel(entry.mode);
+          item.title = entry.roomId;
+          item.appendChild(top); item.appendChild(sub);
+          list.appendChild(item);
+        });
+        if (focusKey) {
+          const again = Array.from(list.querySelectorAll('.conversation-item')).find((el) =>
+            el.getAttribute('data-room-id') + '|' + el.getAttribute('data-mode') === focusKey);
+          if (again) again.focus();
+        }
+      }
+      function renderConversationIdentity() {
+        if (els.conversationTitle) els.conversationTitle.textContent = shortRoomLabel(state.roomId);
+        if (els.conversationSubtitle) {
+          els.conversationSubtitle.textContent = state.mode === 'home' ? ''
+            : modeLabel(state.mode) + ' · ' + t('conversation.online', { n: onlineMemberCount() });
+        }
+        if (els.roomIdentityValue) {
+          els.roomIdentityValue.textContent = state.roomId || '';
+          els.roomIdentityValue.title = state.roomId || '';
+        }
+        if (els.conversationTitle) els.conversationTitle.title = state.roomId || '';
+        renderConversationList();
+      }
+      function renderRoomMembers() {
+        const list = els.roomMemberList;
+        if (!list) return;
+        list.replaceChildren();
+        const connected = openCtrlSessions();
+        const rows = [{ name: state.displayName || t('conversation.member.self'), self: true, voice: state.voiceJoined ? (state.voiceMuted ? 'muted' : 'live') : 'off' }];
+        connected.forEach((session) => {
+          rows.push({
+            name: session.remoteDisplayName || ('…' + chatPeerShort(session.remotePeerId)),
+            self: false,
+            voice: session.remoteVoiceState || 'off',
+          });
+        });
+        rows.forEach((row) => {
+          const el = document.createElement('div');
+          el.className = 'room-member';
+          const name = document.createElement('span');
+          name.className = 'room-member-name';
+          name.textContent = row.name;
+          const tags = document.createElement('span');
+          tags.className = 'room-member-tags';
+          if (row.self) {
+            const selfTag = document.createElement('span');
+            selfTag.textContent = t('conversation.member.self');
+            tags.appendChild(selfTag);
+          }
+          if (row.voice === 'live' || row.voice === 'muted') {
+            const v = document.createElement('span');
+            v.textContent = t(row.voice === 'live' ? 'conversation.member.voice.live' : 'conversation.member.voice.muted');
+            tags.appendChild(v);
+          }
+          el.appendChild(name); el.appendChild(tags);
+          list.appendChild(el);
+        });
+        if (!connected.length) {
+          const hint = document.createElement('div');
+          hint.className = 'conversation-empty';
+          hint.textContent = t('conversation.members.empty');
+          list.appendChild(hint);
+        }
+        if (els.roomVoiceSummary) {
+          els.roomVoiceSummary.textContent = state.voiceJoined
+            ? t(state.voiceMuted ? 'voice.status.muted' : 'voice.status.live')
+            : t('voice.status.off');
+        }
+      }
+      function updateMediaButton() {
+        const visible = state.roomUi.mediaVisible;
+        if (els.roomMediaBtn) {
+          els.roomMediaBtn.setAttribute('aria-pressed', visible ? 'true' : 'false');
+          els.roomMediaBtn.textContent = t('conversation.media');
+          const label = t(visible ? 'conversation.media.hide' : 'conversation.media.show');
+          els.roomMediaBtn.title = label;
+          els.roomMediaBtn.setAttribute('aria-label', label);
+        }
+        if (els.roomMediaPanel) els.roomMediaPanel.classList.toggle('hidden', !visible);
+      }
+      function setMediaVisible(visible, userChoice = false) {
+        state.roomUi.mediaVisible = !!visible;
+        if (userChoice) state.roomUi.mediaUserChoice = true;
+        updateMediaButton();
+      }
+      function setDetailsOpen(open, focus = true) {
+        const wasOpen = state.roomUi.detailsOpen;
+        state.roomUi.detailsOpen = !!open;
+        els.studioView.dataset.detailsOpen = open ? 'true' : 'false';
+        if (els.roomDetailsPanel) els.roomDetailsPanel.classList.toggle('is-closed', !open);
+        if (els.roomDetailsBtn) {
+          els.roomDetailsBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+          els.roomDetailsBtn.title = t(open ? 'conversation.details.close' : 'conversation.details.open');
+        }
+        // Opening moves focus into the drawer; on mobile the overlay starts at
+        // its Close button so the hidden background is never tabbable.
+        if (open && focus && !wasOpen && els.roomDetailsPanel) {
+          const target = isMobileConversation() ? els.roomDetailsCloseBtn : els.roomDetailsPanel;
+          if (target && target.focus) target.focus();
+        }
+        // Never strand keyboard focus inside a drawer that just closed.
+        if (!open && wasOpen && els.roomDetailsPanel && els.roomDetailsPanel.contains(document.activeElement)) {
+          els.roomDetailsBtn.focus();
+        }
+        syncMobileInert();
+      }
+      function setMobilePane(pane) {
+        const was = state.roomUi.mobilePane;
+        state.roomUi.mobilePane = pane === 'nav' ? 'nav' : 'chat';
+        if (els.studioView) els.studioView.dataset.mobilePane = state.roomUi.mobilePane;
+        // Moving panes deliberately: hand focus to the new pane's entry point.
+        if (was !== state.roomUi.mobilePane && isMobileConversation()) {
+          if (state.roomUi.mobilePane === 'nav') (document.querySelector('.conversation-item') || els.conversationNavCloseBtn).focus();
+          else els.conversationBackBtn.focus();
+        }
+        syncMobileInert();
+      }
+      // Mobile overlays are modal in practice: make the covered panes inert so
+      // Tab can never reach background controls. Desktop (no overlay) clears it.
+      function syncMobileInert() {
+        const mobile = isMobileConversation();
+        const navOpen = mobile && state.roomUi.mobilePane === 'nav';
+        const detailsOpen = mobile && state.roomUi.detailsOpen;
+        const setInert = (el, on) => {
+          if (!el) return;
+          if (on) el.setAttribute('inert', '');
+          else el.removeAttribute('inert');
+        };
+        setInert(els.conversationNav, mobile && !navOpen);
+        setInert(els.chatColumn, navOpen || detailsOpen);
+        setInert(els.roomDetailsPanel, navOpen);
+      }
+      // Escape closes the topmost mobile overlay, restoring focus.
+      function onConversationEscape(ev) {
+        if (ev.key !== 'Escape' || !isMobileConversation()) return;
+        if (state.roomUi.detailsOpen) { ev.preventDefault(); setDetailsOpen(false); return; }
+        if (state.roomUi.mobilePane === 'nav') { ev.preventDefault(); setMobilePane('chat'); }
+      }
+      function resetConversationUi(mode) {
+        state.roomUi.mediaUserChoice = false;
+        state.roomUi.unread = 0;
+        updateChatJump();
+        // Media auto-opens for the media-first modes and stays hidden for the
+        // chat/file default; the header button always toggles it back.
+        setMediaVisible(mode === 'push' || mode === 'view' || state.cleanMode);
+        // Details is secondary: only manual-code rooms need it immediately
+        // (the code exchange lives there); everything else opens on demand.
+        // Auto-open keeps the user's entry focus; explicit opens move focus.
+        setDetailsOpen(mode !== 'home' && state.signalMethod === 'manual', false);
+        setMobilePane('chat');
+        renderConversationIdentity();
+        renderRoomMembers();
+      }
+      function updateChatJump() {
+        const btn = els.chatJumpLatestBtn;
+        if (!btn) return;
+        const n = state.roomUi.unread;
+        btn.classList.toggle('hidden', n <= 0);
+        btn.setAttribute('aria-label', t('conversation.jump.latest.aria', { n }));
+      }
+      function chatNearBottom() {
+        const list = els.chatList;
+        if (!list) return true;
+        return list.scrollHeight - list.scrollTop - list.clientHeight < 48;
+      }
+      function scrollChatToLatest() {
+        const list = els.chatList;
+        if (list) list.scrollTop = list.scrollHeight;
+        state.roomUi.unread = 0;
+        updateChatJump();
       }
 
       function parseHash() {
@@ -9282,6 +9579,7 @@ import {
           els.trackerStatusCard.classList.remove('hidden'); // Tracker is the default option card on home
           els.signalStatusCard.classList.add('hidden');
           els.manualPanel.classList.add('hidden');
+          setDetailsOpen(false);
           return;
         }
 
@@ -9289,6 +9587,8 @@ import {
         els.studioView.classList.remove('hidden');
         els.leaveRoomBtn.classList.remove('hidden');
         els.p2pErrorOverlay.classList.add('hidden');
+        rememberRecentRoom(mode, state.roomId);
+        resetConversationUi(mode);
 
         if (clean) {
           document.body.classList.add('obs-clean');
@@ -9302,6 +9602,7 @@ import {
         els.obsUrlInput.value = urls.obs;
         els.viewUrlInput.value = urls.view;
         els.meetingUrlInput.value = urls.push;
+        if (els.chatUrlInput) els.chatUrlInput.value = urls.chat;
 
         // One run bump per room entry: every family joins the same identity.
         // This must precede loadChatForRoom — the load snapshots the room
@@ -9936,7 +10237,47 @@ import {
         if (item?.blobUrl) triggerDownload(item.blobUrl, item.name);
       });
 
-      // Chat & voice controls (shared sidebar card; hidden under OBS clean)
+      // Conversation shell controls: presentation only.
+      els.roomMediaBtn.addEventListener('click', () => {
+        setMediaVisible(!state.roomUi.mediaVisible, true);
+      });
+      els.roomDetailsBtn.addEventListener('click', () => setDetailsOpen(!state.roomUi.detailsOpen));
+      els.roomDetailsCloseBtn.addEventListener('click', () => setDetailsOpen(false));
+      els.conversationBackBtn.addEventListener('click', () => {
+        setMobilePane('nav');
+        els.conversationNavCloseBtn.focus();
+      });
+      els.conversationNavCloseBtn.addEventListener('click', () => {
+        setMobilePane('chat');
+        els.conversationBackBtn.focus();
+      });
+      els.conversationLeaveBtn.addEventListener('click', () => {
+        leaveCurrentRoom(true);
+        enterMode('home', '');
+      });
+      els.conversationList.addEventListener('click', (ev) => {
+        const item = ev.target.closest('.conversation-item');
+        if (!item) return;
+        const roomId = item.getAttribute('data-room-id');
+        const mode = item.getAttribute('data-mode');
+        if (!roomId || !mode) return;
+        if (roomId === state.roomId && mode === state.mode) { setMobilePane('chat'); return; }
+        // Selection reuses the existing hash → enterMode lifecycle, so the
+        // current room leaves cleanly and the chosen route re-enters.
+        const signal = item.getAttribute('data-signal') || state.signalMethod || 'tracker';
+        window.location.hash = `${mode}=${encodeURIComponent(roomId)}&signal=${encodeURIComponent(signal)}`;
+      });
+      els.chatJumpLatestBtn.addEventListener('click', scrollChatToLatest);
+      document.addEventListener('keydown', onConversationEscape);
+      // Crossing the 720px breakpoint changes which panes are overlays: keep
+      // inert/focus rules in sync (desktop clears every inert flag).
+      window.addEventListener('resize', () => syncMobileInert());
+      els.chatList.addEventListener('scroll', () => {
+        if (chatNearBottom()) { state.roomUi.unread = 0; updateChatJump(); }
+      });
+      if (els.copyChatUrlBtn) els.copyChatUrlBtn.addEventListener('click', () => copyText(els.chatUrlInput.value, t('share.copied.chat')));
+
+      // Chat & voice controls (shared conversation card; hidden under OBS clean)
       els.chatComposer.addEventListener('submit', (ev) => {
         ev.preventDefault();
         sendChatText();

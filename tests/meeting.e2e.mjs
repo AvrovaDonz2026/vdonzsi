@@ -506,11 +506,36 @@ function vdsInstrument({ local, selfIp, ipByUfrag } = {}) {
   } catch {}
 }
 
+// Consumer-side visibility: the video stage is what a real viewer samples,
+// so put it in the viewport before sampling frames (details/media layouts can
+// push it below the fold; offscreen decode still advances but markers and
+// presentation are only meaningful for what is actually on screen).
+async function revealStage(page) {
+  await page.evaluate(() => {
+    const stage = document.getElementById('videoStage');
+    if (stage) stage.scrollIntoView({ block: 'center', inline: 'nearest' });
+  }).catch(() => {});
+}
+
 // ---------------- participants ----------------
 const parts = [];
 let relayUrl = null;
 let fixtureBase = null;
 
+async function openRoomDetails(page) {
+  const panel = page.locator('#roomDetailsPanel');
+  if (await panel.isVisible().catch(() => false)) return;
+  await page.click('#roomDetailsBtn');
+  await panel.waitFor({ state: 'visible', timeout: 20000 });
+}
+async function showRoomMedia(page) {
+  const panel = page.locator('#roomMediaPanel');
+  // Media auto-opens for push/view and is only hidden in file mode; toggle
+  // only when genuinely hidden, never strand controls by closing it.
+  if (await panel.isVisible().catch(() => false)) return;
+  await page.click('#roomMediaBtn');
+  await panel.waitFor({ state: 'visible', timeout: 20000 });
+}
 async function createParticipant(idx, targetKey) {
   const args = [
     '--no-sandbox', '--disable-dev-shm-usage',
@@ -1143,12 +1168,14 @@ function identitySnapshotOk(reads) {
     const switchUrl = await receiver.page.inputValue('#meetingUrlInput');
     // Receiver controls first; wait for its FIRST real Tracker announce and
     // hold the next genuine answer BEFORE the sender joins trackless.
+    await showRoomMedia(receiver.page);
     await receiver.page.waitForSelector('#btnStartCam', { state: 'visible', timeout: 30000 });
     await receiver.page.selectOption('#selResolution', '1280x720');
     await receiver.page.selectOption('#selFps', '30');
     await waitUntil(() => Promise.resolve(Array.from(wssHandle.__vdsTrackerRooms.values()).some((m) => m.size >= 1)), 'receiver first Tracker announce', 20000);
     wssHandle.__vdsHoldNextAnswer();
     await sender.page.goto(switchUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await showRoomMedia(sender.page);
     await sender.page.waitForSelector('#btnStartCam', { state: 'visible', timeout: 30000 });
     await sender.page.selectOption('#selResolution', '1280x720');
     await sender.page.selectOption('#selFps', '30');
@@ -1384,6 +1411,7 @@ function identitySnapshotOk(reads) {
       }
       if (!readyD) throw new Error('trackerClosedLane recovery file download row never ready');
       const dlPromise = receiver.page.waitForEvent('download', { timeout: 15000 });
+      await openRoomDetails(receiver.page);
       await receiver.page.locator('.transfer-item', { hasText: nameD }).locator('[data-dl]').first().click();
       const dl = await dlPromise;
       const savePath = path.join(dlDir, 'P1-' + nameD);
@@ -1403,6 +1431,7 @@ function identitySnapshotOk(reads) {
       }
       if (!readyZ) throw new Error('trackerClosedLane zero-byte file download row never ready');
       const dlZPromise = receiver.page.waitForEvent('download', { timeout: 15000 });
+      await openRoomDetails(receiver.page);
       await receiver.page.locator('.transfer-item', { hasText: nameZ }).locator('[data-dl]').first().click();
       const dlZ = await dlZPromise;
       const saveZPath = path.join(dlDir, 'P1-' + nameZ);
@@ -1538,6 +1567,7 @@ try {
     return lab ? (lab.textContent || '') : '';
   });
   if (!p1IdLabel.includes('ID')) throw new Error('entry: editable identity field is not labeled as a custom ID: ' + JSON.stringify(p1IdLabel));
+  await openRoomDetails(p1.page);
   await p1.page.fill('#displayNameInput', PARTICIPANT_NAMES[0]);
   await p1.page.click('#displayNameSaveBtn');
   for (let i = 1; i < 4; i++) {
@@ -1554,6 +1584,7 @@ try {
     log('entry', p.label + ' opened meeting link');
   }
   for (const p of parts) {
+    await showRoomMedia(p.page);
     await p.page.waitForSelector('#btnStartCam', { state: 'visible', timeout: 30000 });
     await p.page.selectOption('#selResolution', '1280x720');
     await p.page.selectOption('#selFps', '30');
@@ -1572,6 +1603,7 @@ try {
   if (bad.length) throw new Error('stage1 camera click failed: ' + bad.join(','));
   log('stage1', 'all 4 #btnStartCam clicks issued in parallel');
   await waitTiles(BUDGET.tiles);
+  await Promise.all(parts.map((p) => revealStage(p.page)));
   const frames1 = await waitFramesAdvance(BUDGET.frames, false, 'stage1');
   evidence.phases.stage1 = {
     remoteTilesPerParticipant: frames1.cur.map((s) => s.remote.length),
@@ -1639,6 +1671,7 @@ try {
   // evidence records counts/booleans, never raw names/IPs/UAs/ufrags.
   phase = 'stage1-identity';
   for (let i = 0; i < 4; i++) {
+    await openRoomDetails(parts[i].page);
     await parts[i].page.fill('#displayNameInput', PARTICIPANT_NAMES[i]);
     await parts[i].page.click('#displayNameSaveBtn');
   }
@@ -1753,6 +1786,8 @@ try {
     };
     throw err;
   }
+  // Sample the stage as a real consumer would see it after the screen switch.
+  await Promise.all(parts.map((p) => revealStage(p.page)));
   const frames2 = await waitFramesAdvance(BUDGET.frames * 2, true, 'stage2');
   if (!markersOk(frames2.cur)) throw new Error('stage2 screen markers lost during continued mixed playback');
   const cap3 = summarizeCap(await capturesOf(parts[2]));
@@ -1924,6 +1959,7 @@ try {
     const clicked = results.filter((x) => x.recipient === 'P' + (d.recipientIdx + 1)).length;
     if (before !== clicked) throw new Error(`stage3 ${'P' + (d.recipientIdx + 1)} auto-saved ${before - clicked} ordinary file(s) before any click`);
     const dlPromise = rec.page.waitForEvent('download', { predicate: (dl) => dl.suggestedFilename() === exp.name, timeout: 15000 });
+    await openRoomDetails(rec.page);
     await rec.page.locator('.transfer-item', { hasText: exp.name }).locator('[data-dl]').first().click();
     const dl = await dlPromise;
     if (dl.suggestedFilename() !== exp.name) throw new Error('stage3 download filename mismatch: expected ' + exp.name + ' got ' + dl.suggestedFilename());
@@ -1992,6 +2028,7 @@ try {
     const oversizeRows = await receiver.page.locator('#transferList .transfer-item', { hasText: 'vdsOversize.bin' }).count();
     if (oversizeRows !== 0) throw new Error(`ordinary oversize precheck leaked ${oversizeRows} transfer row(s)`);
     const pending = receiver.page.waitForEvent('download', { predicate: (dl) => dl.suggestedFilename() === smallName, timeout: 20000 });
+    await openRoomDetails(receiver.page);
     await smallRow.locator('[data-dl]').first().click();
     const dlSmall = await pending;
     const savedSmall = path.join(dlDir, 'P2-' + smallName);

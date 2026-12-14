@@ -653,6 +653,8 @@ try {
       await poll(() => page.evaluate(() => !!(window.__vdsGate && window.__vdsGate.hits >= 1)),
         `${name} clear-arm entry decrypt suspended`, 30000);
       page.once('dialog', (dialog) => dialog.accept().catch(() => {}));
+      await page.locator('#roomDetailsBtn').click();
+      await page.locator('#roomDetailsPanel').waitFor({ state: 'visible', timeout: 20000 });
       await page.locator('#chatClearBtn').click();
       // Live send during the clear window: appended locally and must survive.
       await page.fill('#chatInput', postText);

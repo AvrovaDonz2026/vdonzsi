@@ -173,8 +173,22 @@ try {
   const enter = async (page, url, name) => {
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
-    if (name) { await page.fill('#displayNameInput', name); await page.click('#displayNameSaveBtn'); }
+    if (name) { await openRoomDetails(page); await page.fill('#displayNameInput', name); await page.click('#displayNameSaveBtn'); }
   };
+  async function openRoomDetails(page) {
+    const panel = page.locator('#roomDetailsPanel');
+    if (await panel.isVisible().catch(() => false)) return;
+    await page.click('#roomDetailsBtn');
+    await panel.waitFor({ state: 'visible', timeout: 20000 });
+  }
+  async function showRoomMedia(page) {
+    const panel = page.locator('#roomMediaPanel');
+    // Media auto-opens for push/view and is only hidden in file mode; toggle
+    // only when genuinely hidden, never strand controls by closing it.
+    if (await panel.isVisible().catch(() => false)) return;
+    await page.click('#roomMediaBtn');
+    await panel.waitFor({ state: 'visible', timeout: 20000 });
+  }
   const send = async (page, text) => { await page.fill('#chatInput', text); await page.click('#chatSendBtn'); };
   const texts = (page) => page.evaluate(() =>
     Array.from(document.querySelectorAll('#chatList .chat-msg .chat-text'), (el) => el.textContent || ''));
@@ -405,6 +419,7 @@ try {
     assert(keys.some((k) => k.startsWith(persistedBeforeClear.fp + '|')), `room B must retain its bytes row before clear (keys=${JSON.stringify(keys)})`);
   }
   await r.page.once('dialog', async (dd) => { try { await dd.accept(); } catch {} });
+  await openRoomDetails(r.page);
   await r.page.locator('#chatClearBtn').click();
   await until(async () => (await r.page.locator('#chatList .chat-msg').count()) === 0 || null, 'room B cleared locally');
   await sleep(1000);
@@ -484,6 +499,9 @@ try {
     const card = (page, name) => page.locator('#chatList .chat-msg', { hasText: name });
     const plainButton = r.page.locator('#transferList .transfer-item', { hasText: plain }).locator('[data-dl]');
     await s.page.setInputFiles('#fileInput', file(plain, Buffer.from('ordinary transfer')));
+    // The transfer list lives in the closed-by-default details panel: open it
+    // (real toggle) before any visibility wait or download click there.
+    await openRoomDetails(r.page);
     await plainButton.waitFor({ state: 'visible' });
 
     // Deliver one real frame; queue the rest on the sender until after clear.
@@ -527,6 +545,7 @@ try {
         return pct && +pct[1] > 0 && +pct[1] < 100;
       }, 'R received a partial attachment while S holds the real tail');
       r.page.once('dialog', (dialog) => dialog.accept());
+      await openRoomDetails(r.page);
       await r.page.locator('#chatClearBtn').click();
       await card(r.page, mid).waitFor({ state: 'detached' });
     } finally {
@@ -537,6 +556,7 @@ try {
     // This is the completion barrier for checking the released old tail.
     await s.page.setInputFiles('#chatFileInput', file(next, Buffer.from('post-clear bytes')));
     await card(r.page, next).locator('[data-chat-dl]').waitFor({ state: 'visible' });
+    // Chat-card download buttons are not in the details panel; nothing to open here.
     const entry = await until(async () => {
       const e = await readRoomEntry(r.page, roomB);
       const rec = e?.records.find((x) => x.file?.name === next);
@@ -550,6 +570,7 @@ try {
       'cleared attachment returned as a card or downloadable transfer');
     assert(entry.exclusions.some((ex) => ex.id === bOldRecord.id)
       && entry.exclusions.some((ex) => ex.aid === bFileRecord.file.aid), 'later receive lost prior clear exclusions');
+    await openRoomDetails(r.page);
     assert(await plainButton.isVisible(), 'chat clear removed the ordinary received file download');
     const [ordinaryDownload] = await Promise.all([
       r.page.waitForEvent('download', { predicate: (d) => d.suggestedFilename() === plain, timeout: 15000 }),
@@ -600,6 +621,7 @@ try {
     assert(await r.page.locator('#chatList .chat-msg').count() === 200,
       `retention cap exceeded after eviction burst (was ${beforeCount})`);
     const liveDl = r.page.locator('#transferList .transfer-item', { hasText: evictName }).locator('[data-dl]');
+    await openRoomDetails(r.page);
     await liveDl.waitFor({ state: 'visible', timeout: 15000 });
     const [dl] = await Promise.all([
       r.page.waitForEvent('download', { predicate: (d) => d.suggestedFilename() === evictName, timeout: 20000 }),
@@ -871,6 +893,7 @@ try {
     // still null). Clear has no records to confirm and must do the durable
     // work itself; its own derivation also queues on the gate, so release
     // right after the click.
+    await openRoomDetails(slow.page);
     await slow.page.evaluate(() => { document.querySelector('#chatClearBtn').click(); });
     await slow.page.evaluate(() => {
       localStorage.setItem('__chatGateDisabled', '1');

@@ -106,7 +106,7 @@ flowchart LR
 
 - **必需资源**：`index.html` 加载 `styles.css`、语言资源 `i18n.js` 和同源原生模块 `app.js`。`app.js` 静态导入 `./manual-code.js` 与 `./file-transfer.js`（手动码信封、文件分片成帧、接收几何校验、名称/MIME 清洗与通道背压等待），缺少任一文件都会影响所有模式的启动，手动码与纯 Tracker 也一样。
 - **按需资源**：`signaling.js` 与 `vendor/` 提供加密信令和手动二维码；显式 Tracker 不依赖它们，但完整部署应保留，否则 MQTT / Nostr、节点默认值和二维码不可用。
-- **模块布局**：`index.html` + `styles.css` 是页面与样式；`i18n.js` 是同步语言资源；`app.js` 是唯一应用模块；`manual-code.js` 与 `file-transfer.js` 是纯辅助模块；`signaling.js` 是动态加载的信令/二维码模块；`vendor/` 放 MQTT、Noble 与二维码实现。没有构建步骤、没有后端状态：房间状态只存在于各浏览器页面内；刷新页面即离开房间。完整部署清单见第 10 节。
+- **模块布局**：`index.html` + `styles.css` 是页面与样式；`i18n.js` 是同步语言资源；`app.js` 是唯一应用模块；`manual-code.js` 与 `file-transfer.js` 是纯辅助模块；`signaling.js` 是动态加载的信令/二维码模块；`vendor/` 放 MQTT、Noble 与二维码实现。没有构建步骤、没有后端状态：房间状态只存在于各浏览器页面内；刷新页面即离开房间。完整部署清单见第 10 节。界面是会话优先的单页布局：左侧会话列表（仅内存保存的最近房间）、中间聊天区、顶部按钮开合的房间详情与媒体区；同一时刻只有一个活动房间，切换会话走原有的进入/离开生命周期，不做后台多会话。
 
 ## 3. 身份与寻址
 
@@ -122,9 +122,9 @@ flowchart LR
 | `#file=<密钥>` | 文件快传 | `file` 为空时立即生成 10 词助记词 | 不看 `clean`。 |
 | 其它/未知参数 | home | 回首页 | 只认 `push`/`view`/`file`。 |
 
-`signal` 参数只接受 `auto`、`tracker`、`mqtt`、`nostr`、`manual`；其它值归一化为空。**房间 hash 缺 `signal` 时按旧版多 Tracker 路径走**（首页下拉的自动选择不被 URL 覆盖），并把下拉重置为 `tracker`。首页三个进入按钮都会写回 `&signal=<下拉值>`；「进入观看端」要求先有密钥，空值提示 `room.need`；会议与文件按钮允许自动生成。
+`signal` 参数只接受 `auto`、`tracker`、`mqtt`、`nostr`、`manual`；其它值归一化为空。**房间 hash 缺 `signal` 时按旧版多 Tracker 路径走**（首页下拉的自动选择不被 URL 覆盖），并把下拉重置为 `tracker`。首页三个进入按钮都会写回 `&signal=<下拉值>`；「进入观看端」要求先有密钥，空值提示 `room.need`；会议与文件按钮允许自动生成。首页主按钮「开始聊天」复用原来的文件按钮和 `#file=` 路由（不新增路由、不改连接方式）；会议/观看为次级入口。
 
-分享链接由 `buildShareUrls()` 生成：`obs` 为 `#view=<密钥>&clean=1`，`view` 为 `#view=<密钥>`；当前信令方式不是 `tracker` 时三者都追加 `&signal=<方式>`。分享面板始终显示「OBS 纯净链接」与「观看 / 文件链接」，「参会链接」只在 push/会议模式显示（`meetingLinkWrap`）。
+分享链接由 `buildShareUrls()` 生成四条：`chat` 为 `#file=<密钥>`（聊天/文件邀请，常驻显示），`push` 为 `#push=<密钥>`（参会链接，只在 push/会议模式显示，`meetingLinkWrap`），`obs` 为 `#view=<密钥>&clean=1`，`view` 为 `#view=<密钥>`；当前信令方式不是 `tracker` 时四者都追加 `&signal=<方式>`。分享面板始终显示「聊天链接」「OBS 纯净链接」与「观看 / 文件链接」。
 
 ### 3.2 房间密钥
 

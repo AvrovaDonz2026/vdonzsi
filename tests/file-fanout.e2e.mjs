@@ -121,6 +121,20 @@ function tagInit() {
   window.RTCPeerConnection = Tagged;
 }
 
+async function openRoomDetails(page) {
+  const panel = page.locator('#roomDetailsPanel');
+  if (await panel.isVisible().catch(() => false)) return;
+  await page.click('#roomDetailsBtn');
+  await panel.waitFor({ state: 'visible', timeout: 20000 });
+}
+async function showRoomMedia(page) {
+  const panel = page.locator('#roomMediaPanel');
+  // Media auto-opens for push/view and is only hidden in file mode; toggle
+  // only when genuinely hidden, never strand controls by closing it.
+  if (await panel.isVisible().catch(() => false)) return;
+  await page.click('#roomMediaBtn');
+  await panel.waitFor({ state: 'visible', timeout: 20000 });
+}
 async function laneCount(page) {
   try {
     return await page.evaluate(() => {
@@ -233,6 +247,7 @@ async function downloadOk(part, fx, to, dir) {
   const pending = page.waitForEvent('download', {
     predicate: (dl) => dl.suggestedFilename() === fx.name, timeout: 20000,
   });
+  await openRoomDetails(page);
   await page.locator('.transfer-item', { hasText: fx.name }).locator('[data-dl]').first().click();
   const dl = await pending;
   part.__dl.base = part.__dl.count;
@@ -1014,6 +1029,7 @@ export async function runFileFanout({ parts, baseUrl, relayUrl, scratchDir } = {
       const nextDownload = receiver.page.waitForEvent('download', { predicate: (dl) => dl.suggestedFilename() === nextFx.name, timeout: 30000 });
       await donor.page.setInputFiles('#fileInput', { name: nextFx.name, mimeType: 'application/octet-stream', buffer: nextFx.buf });
       await waitRowReady(receiver, nextFx.name);
+      await openRoomDetails(receiver.page);
       await receiver.page.locator('.transfer-item', { hasText: nextFx.name }).locator('[data-dl]').first().click();
       const nextDl = await nextDownload;
       const nextChunks = [];

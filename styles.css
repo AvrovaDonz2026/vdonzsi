@@ -490,29 +490,371 @@
 
     .textarea:focus { border-color: var(--seal); }
 
-    /* Studio Layout */
+    /* Studio Layout — conversation shell: nav | chat (+ media) | details */
     .studio-layout {
-      display: grid;
-      grid-template-columns: 1fr 360px;
-      gap: 18px;
-      padding: 18px 24px 28px;
-      max-width: 1600px;
+      display: flex;
+      align-items: stretch;
+      gap: 0;
+      padding: 0;
+      width: 100%;
+      max-width: none;
       margin: 0 auto;
-      min-height: calc(100vh - 56px);
+      height: calc(100vh - 57px);
+      min-height: 480px;
+      border-top: 1px solid var(--rule);
+      background: var(--wall);
+    }
+
+    .conversation-nav {
+      flex: 0 0 248px;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 14px 12px;
+      border-right: 1px solid var(--rule);
+      background: var(--panel);
+      overflow-y: auto;
+    }
+
+    .conversation-nav-head { display: flex; flex-direction: column; gap: 10px; }
+
+    .conversation-nav-title {
+      margin-bottom: 0;
+      padding-bottom: 8px;
+      align-items: center;
+    }
+
+    .conversation-nav-close { display: none; }
+
+    .room-identity {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+      padding: 8px 10px;
+      border: 1px solid var(--rule);
+      border-left: 3px solid var(--seal);
+      background: var(--panel-3);
+    }
+
+    .room-identity-label {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+
+    .room-identity-value {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .conversation-list {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      overflow-y: auto;
+    }
+
+    .conversation-item {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      width: 100%;
+      text-align: left;
+      padding: 9px 10px;
+      border: 1px solid var(--rule);
+      background: var(--panel);
+      color: var(--ink);
+      min-width: 0;
+    }
+
+    .conversation-item:hover { background: var(--panel-3); border-color: var(--rule-2); }
+
+    .conversation-item[aria-current="true"] {
+      border-left: 3px solid var(--seal);
+      background: var(--panel-3);
+    }
+
+    .conversation-item-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .conversation-item-label {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+
+    .conversation-item-mode {
+      flex: none;
+      font-family: var(--font-mono);
+      font-size: 9px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+
+    .conversation-item-sub {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .conversation-empty {
+      font-size: 11px;
+      color: var(--text-muted);
+      padding: 10px 2px;
+    }
+
+    .conversation-leave { margin-top: auto; width: 100%; }
+
+    .chat-col {
+      flex: 1 1 auto;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--wall);
+      overflow: hidden;
+    }
+
+    .room-header {
+      flex: none;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 16px;
+      border-bottom: 1px solid var(--rule);
+      background: var(--panel);
+      min-width: 0;
+    }
+
+    .room-back-btn { display: none; flex: none; }
+
+    .room-header-id {
+      flex: 1 1 auto;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      line-height: 1.35;
+    }
+
+    .room-header-name {
+      font-family: var(--font-serif);
+      font-size: 17px;
+      font-weight: 600;
+      color: var(--ink);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .room-header-meta {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .room-header-peer-status {
+      display: none;
+    }
+
+    .room-header-actions { flex: none; display: flex; gap: 6px; align-items: center; }
+
+    /* Media pane inside the conversation column */
+    .room-media {
+      flex: 0 1 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--rule);
+      background: var(--panel);
+      overflow-y: auto;
+      max-height: 62vh;
+      min-height: 0;
+    }
+
+    .room-media .video-stage { flex: none; }
+
+    .room-media #controlsCard { flex: none; }
+
+    /* Room details drawer (right side on desktop, overlay on mobile) */
+    .room-details {
+      flex: 0 0 344px;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding: 14px;
+      border-left: 1px solid var(--rule);
+      background: var(--panel);
+      overflow-y: auto;
+    }
+
+    /* Details is a secondary drawer: closed by default (manual mode opens it
+       on entry because the code exchange lives there), toggled by the header. */
+    .room-details.is-closed { display: none; }
+
+    .room-details-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .room-details-title {
+      font-family: var(--font-serif);
+      font-size: 17px;
+      font-weight: 600;
+    }
+
+    .room-members-count {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      font-weight: 500;
+    }
+
+    .room-member-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      max-height: 190px;
+      overflow-y: auto;
+    }
+
+    .room-member {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 9px;
+      border: 1px solid var(--rule);
+      background: var(--panel-3);
+      min-width: 0;
+    }
+
+    .room-member-name {
+      font-size: 12px;
+      color: var(--ink);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .room-member-tags {
+      flex: none;
+      display: flex;
+      gap: 4px;
+      align-items: center;
+      font-family: var(--font-mono);
+      font-size: 9px;
+      color: var(--muted);
     }
 
     @media (max-width: 1024px) {
-      .studio-layout {
-        grid-template-columns: 1fr;
-        padding: 14px;
-      }
+      .studio-layout { height: calc(100vh - 57px); }
+      .conversation-nav { flex-basis: 210px; }
+      .room-details { flex-basis: 300px; }
     }
 
-    .stage-col {
-      display: flex;
-      flex-direction: column;
-      gap: 16px;
-      min-width: 0;
+    /* Mobile: single-pane conversation with explicit navigation.
+       pane-nav shows the conversation list; pane-chat shows timeline+composer;
+       pane-details overlays the details drawer. The media pane lives inside
+       the chat pane and never conflicts with the drawer. */
+    @media (max-width: 720px) {
+      .studio-layout {
+        position: relative;
+        height: calc(100vh - 54px);
+        min-height: 0;
+        display: block;
+        overflow: hidden;
+      }
+
+      .conversation-nav {
+        display: none;
+        position: absolute;
+        inset: 0;
+        z-index: 30;
+        flex-basis: auto;
+        border-right: none;
+        overflow-y: auto;
+      }
+
+      .conversation-nav-close { display: inline-flex; }
+
+      .chat-col {
+        width: 100%;
+        height: 100%;
+      }
+
+      .studio-layout[data-mobile-pane="nav"] .conversation-nav { display: flex; }
+
+      .room-back-btn { display: inline-flex; }
+      .room-back-btn { min-width: 36px; }
+
+      .room-header {
+        padding: 8px 10px;
+        gap: 6px;
+      }
+
+      .room-header-name { font-size: 15px; }
+
+      .room-header-actions .btn { padding: 5px 8px; font-size: 11px; }
+
+      .room-media {
+        max-height: 46vh;
+        padding: 8px;
+      }
+
+      .room-media .video-stage { aspect-ratio: 16 / 10; }
+
+      .room-details {
+        position: absolute;
+        inset: 0;
+        z-index: 40;
+        flex-basis: auto;
+        border-left: none;
+        overflow-y: auto;
+        padding: 12px;
+      }
+
+      .room-details.is-closed { display: none; }
+
+      .chat-list { padding: 10px; }
+
+      .chat-msg { max-width: 88%; }
+
+      .chat-composer { padding: 6px 10px 4px; }
+
+      .chat-actions { padding: 6px 10px 8px; }
+
+      .chat-jump-latest { bottom: 120px; }
     }
 
     .video-stage {
@@ -817,13 +1159,8 @@
 
     .checkbox-label input { accent-color: var(--seal); }
 
-    /* Sidebar */
-    .side-col {
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-      min-width: 0;
-    }
+    /* Sidebar-style stacks inside details */
+    .room-details .card { flex: none; }
 
     .link-row {
       display: flex;
@@ -1076,7 +1413,9 @@
     }
 
     body.obs-clean .topbar,
-    body.obs-clean .side-col,
+    body.obs-clean .conversation-nav,
+    body.obs-clean .room-details,
+    body.obs-clean .room-header,
     body.obs-clean #controlsCard,
     body.obs-clean #peerBanner {
       display: none !important;
@@ -1089,9 +1428,21 @@
       max-width: none;
       width: 100vw;
       height: 100vh;
+      border-top: none;
     }
 
-    body.obs-clean .stage-col { width: 100%; height: 100%; gap: 0; }
+    body.obs-clean .chat-col { width: 100%; height: 100%; }
+    /* Clean output is video only: the media pane is forced open and the
+       conversation chrome (chat, composer, actions) is hidden. */
+    body.obs-clean #roomMediaPanel {
+      display: flex !important;
+      width: 100%;
+      height: 100%;
+      max-height: none;
+      padding: 0;
+      border: none;
+      background: #000;
+    }
 
     body.obs-clean .video-stage {
       border: none;
@@ -1099,6 +1450,8 @@
       width: 100vw;
       height: 100vh;
     }
+
+    body.obs-clean #chatCard { display: none !important; }
 
     body.obs-clean .stage-hud { opacity: 0; transition: opacity 0.2s; }
     body.obs-clean .video-stage:hover .stage-hud,
@@ -1135,24 +1488,59 @@
 
     .toast.ok { border-left-color: var(--success); }
     .toast.err { border-left-color: var(--danger); }
-    /* Chat & Voice (normal UI card in .side-col; never on OBS clean output) */
-    body.obs-clean #chatCard { display: none !important; }
+    /* Chat & Voice (normal UI only; never on OBS clean output) */
+    /* Conversation chat column: fills the space between header and composer. */
+    .chat-card.conversation-chat {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      border: none;
+      border-top: none;
+      background: transparent;
+      padding: 0;
+      position: relative;
+    }
     .chat-list {
+      flex: 1 1 auto;
+      min-height: 120px;
       display: flex;
       flex-direction: column;
       gap: 8px;
-      max-height: 320px;
       overflow-y: auto;
-      padding: 4px 2px;
+      padding: 14px 16px;
     }
     .chat-msg {
-      background: var(--panel-3);
+      align-self: flex-start;
+      max-width: min(78%, 620px);
+      background: var(--panel);
       border: 1px solid var(--rule);
+      border-left: 3px solid var(--rule-2);
       padding: 7px 10px;
-      font-size: 12px;
+      font-size: 13px;
       overflow-wrap: anywhere;
     }
-    .chat-msg.chat-self { border-left: 3px solid var(--seal); }
+    .chat-msg.chat-self {
+      align-self: flex-end;
+      border-left: 1px solid var(--rule);
+      border-right: 3px solid var(--seal);
+      background: var(--panel-3);
+    }
+    .chat-jump-latest {
+      position: absolute;
+      left: 50%;
+      bottom: 132px;
+      transform: translateX(-50%);
+      z-index: 5;
+      border: 1px solid var(--seal);
+      background: var(--panel);
+      color: var(--seal);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 5px 12px;
+      white-space: nowrap;
+    }
+    .chat-jump-latest:hover { background: var(--seal); color: var(--panel); }
     .chat-head {
       display: flex;
       align-items: center;
@@ -1196,34 +1584,71 @@
       padding: 10px 2px;
       text-align: center;
     }
-    .chat-composer { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+    .chat-composer {
+      flex: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin: 0;
+      padding: 8px 16px 6px;
+      border-top: 1px solid var(--rule);
+      background: var(--panel);
+    }
+    .chat-composer-box {
+      display: flex;
+      align-items: flex-end;
+      gap: 6px;
+      border: 1px solid var(--rule-2);
+      background: var(--panel);
+      padding: 4px;
+    }
+    .chat-composer-box:focus-within { border-color: var(--seal); }
     .chat-composer-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
     .chat-composer-row .btn { max-width: 100%; }
     /* No spacer span: keep Send at the trailing edge on one line, and still
        right-aligned on its own line after wrapping at narrow widths. */
     .chat-composer-row #chatSendBtn { margin-left: auto; }
+    .btn-icon { padding: 5px 10px; font-size: 16px; line-height: 1; }
     .chat-input {
       flex: 1;
       min-width: 0;
-      background: var(--panel);
-      border: 1px solid var(--rule-2);
+      background: transparent;
+      border: none;
       border-radius: 0;
       padding: 7px 9px;
-      font-size: 12px;
+      font-size: 13px;
       color: var(--ink);
       outline: none;
-      resize: vertical;
+      resize: none;
       min-height: 34px;
-      max-height: 96px;
+      max-height: 120px;
     }
-    .chat-input:focus { border-color: var(--seal); }
+    .chat-input:focus { border-color: transparent; }
     .chat-input:disabled { opacity: 0.5; }
     .chat-meta {
       font-family: var(--font-mono);
       font-size: 10px;
       color: var(--text-muted);
       min-height: 14px;
+      padding: 0 2px;
     }
     .chat-note { font-size: 10px; color: var(--text-muted); margin-top: 6px; }
+    .chat-actions {
+      flex: none;
+      border-top: 1px solid var(--rule);
+      background: var(--panel);
+      padding: 6px 16px 8px;
+    }
+    .chat-actions summary {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--rubric);
+      cursor: pointer;
+      padding: 2px 0;
+    }
+    .chat-actions-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }
+    .chat-actions .voice-row { margin-top: 0; border-top: none; padding-top: 0; }
     .voice-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 12px; border-top: 1px solid var(--rule); padding-top: 10px; }
     .voice-status { font-family: var(--font-mono); font-size: 10px; color: var(--text-muted); min-height: 14px; margin-top: 4px; }

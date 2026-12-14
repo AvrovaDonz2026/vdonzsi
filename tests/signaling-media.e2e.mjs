@@ -355,6 +355,32 @@ const peerCount = (page) => page.evaluate(() => {
 });
 const chatTexts = (page) => page.evaluate(() =>
   Array.from(document.querySelectorAll('#chatList .chat-msg .chat-text')).map((el) => el.textContent || ''));
+// Voice controls live in the chat-actions details disclosure; ensure it is
+// open only when the caller drives them (never globally at entry).
+async function ensureVoiceActionsOpen(page) {
+  const details = page.locator('#chatActionsDetails');
+  // Joined state hides #btnVoiceJoin (the first DOM match), so never key off
+  // it: open the disclosure only when closed, then wait for whichever voice
+  // button is actually visible.
+  const isOpen = await details.evaluate((el) => el.open).catch(() => false);
+  if (!isOpen) await details.locator('summary').click();
+  await page.locator('#chatActionsDetails #btnVoiceJoin:visible, #chatActionsDetails #btnVoiceMute:visible, #chatActionsDetails #btnVoiceLeave:visible')
+    .first().waitFor({ state: 'visible', timeout: 20000 });
+}
+async function showRoomMedia(page) {
+  const panel = page.locator('#roomMediaPanel');
+  // Media auto-opens for push/view and is only hidden in file mode; toggle
+  // only when genuinely hidden, never strand controls by closing it.
+  if (await panel.isVisible().catch(() => false)) return;
+  await page.click('#roomMediaBtn');
+  await panel.waitFor({ state: 'visible', timeout: 20000 });
+}
+async function openRoomDetails(page) {
+  const panel = page.locator('#roomDetailsPanel');
+  if (await panel.isVisible().catch(() => false)) return;
+  await page.click('#roomDetailsBtn');
+  await panel.waitFor({ state: 'visible', timeout: 20000 });
+}
 async function enterRoom(page, url) {
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
   // Direct hash URLs auto-enter the room: never click #startPushBtn.
@@ -529,7 +555,9 @@ async function main() {
         .then(([na, nb]) => (na >= 1 && nb >= 1 ? true : null)),
       { label: 'keep-established peers discovered', timeout: 30000 });
       // Voice: its own PC must survive the signaling ownership change.
+      await ensureVoiceActionsOpen(a.page);
       await a.page.click('#btnVoiceJoin');
+      await ensureVoiceActionsOpen(b.page);
       await b.page.click('#btnVoiceJoin');
       await waitFor(() => a.page.locator('#btnVoiceMute').isVisible(),
         { label: 'A joined voice before apply', timeout: 20000 });
@@ -667,7 +695,7 @@ async function main() {
         // button, then compare the downloaded bytes' length and sha256.
         const [download] = await Promise.all([
           b.page.waitForEvent('download', { timeout: 25000, predicate: (d) => d.suggestedFilename() === fileName }),
-          b.page.locator('.transfer-item').filter({ hasText: fileName }).locator('button[data-dl]').click(),
+          (async () => { await openRoomDetails(b.page); await b.page.locator('.transfer-item').filter({ hasText: fileName }).locator('button[data-dl]').click(); })(),
         ]);
         const chunks = [];
         for await (const chunk of await download.createReadStream()) chunks.push(Buffer.from(chunk));
@@ -712,7 +740,7 @@ async function main() {
             // sanitized name ("env") has no extension; accept both suggestions.
             predicate: (d) => d.suggestedFilename() === 'env' || d.suggestedFilename() === 'env.txt',
           }),
-          envRow.locator('button[data-dl]').click(),
+          (async () => { await openRoomDetails(b.page); await envRow.locator('button[data-dl]').click(); })(),
         ]);
         const envChunks = [];
         for await (const chunk of await envDownload.createReadStream()) envChunks.push(Buffer.from(chunk));
@@ -725,7 +753,7 @@ async function main() {
         { label: 'zero-byte file completed on B', timeout: 30000 });
         const [zeroDownload] = await Promise.all([
           b.page.waitForEvent('download', { timeout: 25000, predicate: (d) => d.suggestedFilename() === zeroName }),
-          zeroRow.locator('button[data-dl]').click(),
+          (async () => { await openRoomDetails(b.page); await zeroRow.locator('button[data-dl]').click(); })(),
         ]);
         const zeroChunks = [];
         for await (const chunk of await zeroDownload.createReadStream()) zeroChunks.push(Buffer.from(chunk));
@@ -800,6 +828,8 @@ async function main() {
       const b = await createParticipant();
       await enterRoom(a.page, `${baseUrl}#push=${encodeURIComponent(room)}&signal=mqtt`);
       await a.page.selectOption('#selBitrate', '20000');
+      await showRoomMedia(a.page);
+      await ensureVoiceActionsOpen(a.page);
       await a.page.click('#btnStartCam');
       await waitFor(() => a.page.locator('#tile_local video').evaluate((v) => v.readyState >= 2 && v.videoWidth > 0), { label: 'A local camera live' });
       await enterRoom(b.page, `${baseUrl}#view=${encodeURIComponent(room)}&signal=mqtt`);
@@ -856,11 +886,13 @@ async function main() {
           });
         }
       });
+      await showRoomMedia(a.page);
       await a.page.click('#btnStartCam');
       await waitFor(() => a.page.evaluate((id) => {
         const video = document.querySelector('#tile_local video');
         return video?.srcObject?.getVideoTracks()[0]?.id === id && !document.querySelector('#btnStopMedia').disabled;
       }, activeTrackId), { label: 'canceled camera prompt kept the active stream', timeout: 10000 });
+      await showRoomMedia(a.page);
       await a.page.click('#btnStartScreen');
       await waitFor(() => a.page.evaluate((id) => {
         const video = document.querySelector('#tile_local video');
@@ -906,6 +938,7 @@ async function main() {
           return true;
         };
       });
+      await showRoomMedia(a.page);
       await a.page.click('#btnStartCam');
       await a.page.click('#btnStartCam');
       await waitFor(() => a.page.evaluate(() => window.__capPending.length >= 2),
@@ -958,6 +991,7 @@ async function main() {
       // A starts its camera (meeting media, which includes a mic track) BEFORE
       // joining voice, so the two audio senders are genuinely separate tracks
       // on separate PCs.
+      await showRoomMedia(a.page);
       await a.page.click('#btnStartCam');
       await waitFor(() => a.page.locator('#tile_local video').evaluate((v) => v.readyState >= 2 && v.videoWidth > 0), { label: 'A camera preview live' });
       const mainAudioState = () => a.page.evaluate(() => {
@@ -972,9 +1006,11 @@ async function main() {
         return out;
       });
       await waitFor(() => mainAudioState().then((l) => l.length >= 1), { label: 'meeting mic sender live on A', timeout: 20000 });
+      await ensureVoiceActionsOpen(a.page);
       await waitFor(() => a.page.locator('#btnVoiceJoin').isVisible(), { label: 'voice join visible on A' });
       await a.page.click('#btnVoiceJoin');
       await waitFor(() => a.page.locator('#btnVoiceMute').isVisible(), { label: 'voice mute visible (joined)', timeout: 20000 });
+      await ensureVoiceActionsOpen(b.page);
       await waitFor(() => b.page.locator('#btnVoiceJoin').isVisible(), { label: 'voice join visible on B' });
       await b.page.click('#btnVoiceJoin');
       await waitFor(() => b.page.locator('#btnVoiceMute').isVisible(), { label: 'B joined voice', timeout: 20000 });
@@ -1004,9 +1040,11 @@ async function main() {
       // Voice mute (#btnVoiceMute) affects ONLY the voice track; the meeting
       // mic (#btnToggleMute) affects only the meeting track. No mutual
       // exclusion is imposed: both can be live at once.
+      await ensureVoiceActionsOpen(a.page);
       await a.page.click('#btnVoiceMute');
       await waitFor(() => micEnabled().then((list) => list.length >= 1 && list.every((e) => e === false)), { label: 'voice mute disables only the voice mic track' });
       await waitFor(() => mainAudioState().then((list) => list.length >= 1 && list.every((e) => e === true)), { label: 'meeting mic stays enabled after voice mute' });
+      await ensureVoiceActionsOpen(a.page);
       await a.page.click('#btnVoiceMute');
       await waitFor(() => micEnabled().then((list) => list.length >= 1 && list.every((e) => e === true)), { label: 'voice unmute re-enables the voice track' });
       // Meeting mute then leaves voice untouched.
@@ -1061,6 +1099,7 @@ async function main() {
       }), { label: 'stale voicePc replaced by a fresh answered connection', timeout: 20000 });
       // Leave voice: the audio-only voice PC goes, the media peer stays, chat works.
       const audioOnlyWhileJoined = await countAudioOnlyPcs();
+      await ensureVoiceActionsOpen(a.page);
       await a.page.click('#btnVoiceLeave');
       await waitFor(() => a.page.locator('#btnVoiceJoin').isVisible(), { label: 'voice left (join visible again)' });
       await waitFor(() => countAudioOnlyPcs().then((n) => n === 0), { label: 'voice PC removed on leave', timeout: 15000 });
@@ -1416,13 +1455,53 @@ async function main() {
           console.log('GLARE-DIAG', JSON.stringify({ a: da, b: db }));
           throw e;
         }
-        const frames = await Promise.all([a.page, b.page].map(async (page) => {
-          const read = () => page.evaluate(() =>
-            document.querySelector('#videoGrid .video-tile:not(#tile_local) video')?.currentTime ?? -1);
-          const t1 = await read();
-          await page.waitForTimeout(900);
-          return { t1, t2: await read() };
-        }));
+        // The remote tile must be the actual on-screen tile: the side
+        // controls can be scrolled, so scroll it into view and keep the
+        // viewport/foreground check inside every sample. A legitimate
+        // renegotiation may RESET currentTime (receiver recreated); that
+        // re-baselines on the next probe instead of failing, but each peer
+        // must still show bounded forward progress. No any-peer shortcut.
+        const remoteSample = (page) => page.evaluate(() => {
+          const video = document.querySelector('#videoGrid .video-tile:not(#tile_local) video');
+          if (!video) return null;
+          const r = video.getBoundingClientRect();
+          return {
+            onScreen: r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0
+              && r.top < innerHeight && r.left < innerWidth,
+            foreground: document.visibilityState === 'visible',
+            readyState: video.readyState, width: video.videoWidth,
+            paused: video.paused, t: video.currentTime,
+          };
+        });
+        const waitRemoteAdvance = async (page, label) => {
+          await page.locator('#videoGrid .video-tile:not(#tile_local)').first().scrollIntoViewIfNeeded();
+          // Converge before taking a baseline: the receiver is live and its
+          // playback time is not moving backwards.
+          await waitFor(async () => {
+            const s1 = await remoteSample(page);
+            await sleep(600);
+            const s2 = await remoteSample(page);
+            if (!s1 || !s2 || !s2.onScreen || !s2.foreground || s2.readyState < 2 || !(s2.width > 0)) return null;
+            return s2.t >= s1.t ? s2 : null;
+          }, { label: `${label} receiver converged before glare baseline`, timeout: 30000 });
+          return waitFor(async () => {
+            const s1 = await remoteSample(page);
+            if (!s1 || !s1.onScreen || !s1.foreground || s1.readyState < 2 || !(s1.width > 0)) return null;
+            await sleep(900);
+            const s2 = await remoteSample(page);
+            if (!s2 || !s2.onScreen || !s2.foreground) return null;
+            if (s2.t < s1.t) return null; // renegotiation reset: next probe re-baselines
+            return s2.t > s1.t ? { t1: s1.t, t2: s2.t } : null;
+          }, { label: `${label} remote video advances after glare`, timeout: 40000 });
+        };
+        let frames;
+        try {
+          frames = await Promise.all([waitRemoteAdvance(a.page, 'A'), waitRemoteAdvance(b.page, 'B')]);
+        } catch (e) {
+          const [da, db] = await Promise.all([glareDiag(a.page), glareDiag(b.page)]);
+          console.log('GLARE-DIAG', JSON.stringify({ a: da, b: db }));
+          throw e;
+        }
         ok(frames.every(({ t1, t2 }) => t2 > t1), `remote video did not advance after glare: ${JSON.stringify(frames)}`);
         const liveTracks = await Promise.all([a.page, b.page].map((page) => page.evaluate(() => {
           let live = 0;

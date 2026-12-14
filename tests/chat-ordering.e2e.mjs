@@ -585,10 +585,24 @@ const waitNumber = (page, sel, n, label, timeout = 30000) => until(async () => {
   const m = (String(await page.textContent(sel)) || '').match(/\d+/);
   return (m && Number(m[0]) === n) || null;
 }, label, timeout);
+async function openRoomDetails(page) {
+  const panel = page.locator('#roomDetailsPanel');
+  if (await panel.isVisible().catch(() => false)) return;
+  await page.click('#roomDetailsBtn');
+  await panel.waitFor({ state: 'visible', timeout: 20000 });
+}
+async function showRoomMedia(page) {
+  const panel = page.locator('#roomMediaPanel');
+  // Media auto-opens for push/view and is only hidden in file mode; toggle
+  // only when genuinely hidden, never strand controls by closing it.
+  if (await panel.isVisible().catch(() => false)) return;
+  await page.click('#roomMediaBtn');
+  await panel.waitFor({ state: 'visible', timeout: 20000 });
+}
 const enter = async (page, url, name) => {
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
   await page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
-  if (name) { await page.fill('#displayNameInput', name); await page.click('#displayNameSaveBtn'); }
+  if (name) { await openRoomDetails(page); await page.fill('#displayNameInput', name); await page.click('#displayNameSaveBtn'); }
 };
 const send = async (page, text) => { await page.fill('#chatInput', text); await page.click('#chatSendBtn'); };
 const texts = (page) => page.evaluate(() =>
@@ -2638,6 +2652,9 @@ try {
     await enter(r.page, url('file', room), `R15-${TOK}`);
     await waitNumber(d.page, '#peerCountLabel', 2, 'O15 sender sees two peers');
     await waitNumber(r.page, '#peerCountLabel', 2, 'O15 requester sees two peers');
+    // Same readiness gate: with two peers the sender needs eight open lanes
+    // before the fixture send will actually fan out to both.
+    await waitNumber(d.page, '#fileChannelStatus', 8, 'O15 sender has eight ready lanes');
     await d.page.fill('#chatInput', cap);
     await d.page.setInputFiles('#chatFileInput', { name, mimeType: 'application/octet-stream', buffer: fixture });
     const live = await until(() => r.page.evaluate(() => (window.__ordHL && window.__ordHL.liveMeta) || null),
@@ -2727,6 +2744,7 @@ try {
     await enter(r.page, url('file', room), `R16-${TOK}`);
     await waitNumber(d.page, '#peerCountLabel', 2, 'O16 sender sees two peers');
     await waitNumber(r.page, '#peerCountLabel', 2, 'O16 requester sees two peers');
+    await waitNumber(d.page, '#fileChannelStatus', 8, 'O16 sender has eight ready lanes');
     await d.page.fill('#chatInput', cap);
     await d.page.setInputFiles('#chatFileInput', { name, mimeType: 'application/octet-stream', buffer: fixture });
     const live = await until(() => r.page.evaluate(() => (window.__ordHL && window.__ordHL.liveMeta) || null),
@@ -3372,6 +3390,10 @@ try {
     await enter(d.page, url('push', room), `D19-${TOK}`);
     await enter(l.page, url('view', room), `L19-${TOK}`);
     await waitNumber(d.page, '#peerCountLabel', 1, 'O19 live donor paired');
+    // A bound session is not a sendable one: chat sends need open file lanes
+    // (and chat capability), so wait for the real readiness gate the app uses
+    // instead of racing it and silently dropping the send.
+    await waitNumber(d.page, '#fileChannelStatus', 4, 'O19 donor has four ready lanes');
     await d.page.fill('#chatInput', cap);
     await d.page.setInputFiles('#chatFileInput', { name, mimeType: 'application/octet-stream', buffer: fixture });
     await until(async () => {
@@ -3619,6 +3641,7 @@ try {
     log('O19b-pending', JSON.stringify({ first, card: pendingCard }));
     // Public end: clear this room's chat (deterministic replay end, no timer).
     r.page.once('dialog', (dlg) => dlg.accept());
+    await openRoomDetails(r.page);
     await r.page.click('#chatClearBtn');
     const cleared = await until(() => r.page.evaluate((fname) => {
       const cards = Array.from(document.querySelectorAll('#chatList .chat-msg')).filter((el) =>
@@ -3684,6 +3707,7 @@ try {
     await enter(d.page, url('push', room), `D18-${TOK}`);
     await enter(l.page, url('view', room), `L18-${TOK}`);
     await waitNumber(d.page, '#peerCountLabel', 1, 'O18 old donor paired');
+    await waitNumber(d.page, '#fileChannelStatus', 4, 'O18 old donor has four ready lanes');
     await d.page.fill('#chatInput', cap);
     await d.page.setInputFiles('#chatFileInput', { name, mimeType: 'application/octet-stream', buffer: fixture });
     await until(async () => {
