@@ -1181,6 +1181,10 @@ import {
         }
       }
 
+      function applyTileMutePolicy(tile, video) {
+        if (video) video.muted = tile.id === 'tile_local' || (embedMode && !state.roomUi.shellVisible) || tile.dataset.userMuted === '1';
+      }
+
       function upsertVideoTile(tileId, stream, label, isLocal = false) {
         let tile = document.getElementById('tile_' + tileId);
         let video;
@@ -1217,9 +1221,7 @@ import {
         if (video.srcObject !== stream) {
           video.srcObject = stream;
         }
-        // Hidden shell rooms stay connected but silent: a background frame
-        // never plays remote media, including tracks arriving after switch.
-        video.muted = isLocal || (embedMode && !state.roomUi.shellVisible);
+        applyTileMutePolicy(tile, video);
         video.play().catch(() => {
           if (!isLocal) {
             video.muted = true;
@@ -2555,8 +2557,9 @@ import {
           const pinBtn = tile.querySelector('[data-pin]');
           if (pinBtn) pinBtn.textContent = tile.classList.contains('pinned') ? t('tile.unpin') : t('tile.pin');
           const muteBtn = tile.querySelector('[data-mute]');
-          const v = tile.querySelector('video');
-          if (muteBtn && v) muteBtn.textContent = v.muted ? t('tile.unmute') : t('tile.mute');
+          // Label reflects only the stored user choice, never the forced
+          // background mute a hidden room applies to the <video>.
+          if (muteBtn) muteBtn.textContent = tile.dataset.userMuted === '1' ? t('tile.unmute') : t('tile.mute');
         });
         state.peers.forEach((session) => updateRemoteTileLabel(session));
       }
@@ -9939,13 +9942,10 @@ import {
       // policy holds for tracks that arrive later, not only at switch time.
       function applyEmbedVisibility() {
         const visible = state.roomUi.shellVisible;
-        els.videoGrid.querySelectorAll('video').forEach((v) => {
-          if (visible) {
-            v.muted = v.id === 'tile_local';
-            v.play().catch(() => {});
-          } else {
-            v.muted = true;
-          }
+        els.videoGrid.querySelectorAll('.video-tile').forEach((tile) => {
+          const v = tile.querySelector('video');
+          applyTileMutePolicy(tile, v);
+          if (visible && v) v.play().catch(() => {});
         });
         document.querySelectorAll('#voiceAudioWrap audio').forEach((a) => {
           a.muted = !visible;
@@ -10807,9 +10807,17 @@ import {
         if (muteBtn) {
           const tile = document.getElementById('tile_' + muteBtn.getAttribute('data-mute'));
           const v = tile && tile.querySelector('video');
-          if (v) {
-            v.muted = !v.muted;
-            muteBtn.textContent = v.muted ? t('tile.unmute') : t('tile.mute');
+          if (v && tile) {
+            // A visible click toggles the audible state itself, so an
+            // autoplay-blocked remote muted outside the stored choice can
+            // be unmuted; hidden clicks only flip the stored choice.
+            const hidden = embedMode && !state.roomUi.shellVisible;
+            tile.dataset.userMuted = hidden
+              ? (tile.dataset.userMuted === '1' ? '0' : '1')
+              : (v.muted ? '0' : '1');
+            applyTileMutePolicy(tile, v);
+            muteBtn.textContent = tile.dataset.userMuted === '1' ? t('tile.unmute') : t('tile.mute');
+            if (!v.muted) v.play().catch(() => {});
           }
         }
       });
@@ -10818,9 +10826,13 @@ import {
       els.btnUnmuteView.addEventListener('click', () => {
         // A hidden shell room never unmutes: its audio is policy-controlled.
         if (embedMode && !state.roomUi.shellVisible) return;
-        els.videoGrid.querySelectorAll('.video-tile:not(#tile_local) video').forEach((v) => {
-          v.muted = false;
-          v.play().catch(() => {});
+        els.videoGrid.querySelectorAll('.video-tile:not(#tile_local)').forEach((tile) => {
+          tile.dataset.userMuted = '0';
+          const v = tile.querySelector('video');
+          applyTileMutePolicy(tile, v);
+          if (v) v.play().catch(() => {});
+          const b = tile.querySelector('[data-mute]');
+          if (b) b.textContent = t('tile.mute');
         });
         showToast(t('view.unmuted.toast'), 'ok');
       });

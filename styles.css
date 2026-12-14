@@ -165,6 +165,17 @@
       background: var(--panel);
       border-bottom: 1px solid var(--rule-strong);
       flex-wrap: wrap;
+      flex: none;
+    }
+
+    /* In a room the page is one fixed column (topbar + studio) sized by the
+       studio layout's flex, never by hardcoded viewport-minus-chrome math. */
+    body:has(#studioView:not(.hidden)):not(.obs-clean) {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      height: 100dvh;
+      overflow: hidden;
     }
 
     .brand {
@@ -595,8 +606,8 @@
       width: 100%;
       max-width: none;
       margin: 0 auto;
-      height: calc(100vh - 57px);
-      min-height: 480px;
+      flex: 1 1 auto;
+      min-height: 0;
       border-top: 1px solid var(--rule);
       background: var(--wall);
     }
@@ -681,6 +692,7 @@
     .studio-layout.shell-active #roomMediaPanel,
     .studio-layout.shell-active #chatCard,
     .studio-layout.shell-active #roomDetailsPanel,
+    .studio-layout.shell-active .room-header,
     .studio-layout.shell-active .room-header-actions { display: none; }
 
     .room-frame {
@@ -958,7 +970,6 @@
     }
 
     @media (max-width: 1024px) {
-      .studio-layout { height: calc(100vh - 57px); }
       .conversation-nav { flex-basis: 210px; }
       .room-details { flex-basis: 300px; }
     }
@@ -970,7 +981,6 @@
     @media (max-width: 720px) {
       .studio-layout {
         position: relative;
-        height: calc(100vh - 54px);
         min-height: 0;
         display: block;
         overflow: hidden;
@@ -1006,6 +1016,34 @@
       .room-header-name { font-size: 15px; }
 
       .room-header-actions .btn { padding: 5px 8px; font-size: 11px; }
+
+      /* Shell on mobile: no header strip. Only the back button floats over
+         the frame's top-left (z-index below the nav/details drawers);
+         the framed room's header gets matching left padding to clear it. */
+      .studio-layout.shell-active .room-header {
+        position: absolute;
+        top: 0;
+        left: 0;
+        right: 0;
+        height: 0;
+        padding: 0;
+        border-bottom: none;
+        background: transparent;
+        display: block;
+        z-index: 20;
+        pointer-events: none;
+      }
+
+      .studio-layout.shell-active .room-header-id { display: none; }
+
+      .studio-layout.shell-active .room-back-btn {
+        position: absolute;
+        top: 8px;
+        left: 10px;
+        pointer-events: auto;
+      }
+
+      body.embed-framed .room-header { padding-left: 54px; }
 
       .room-media {
         max-height: 46vh;
@@ -1647,11 +1685,19 @@
     body.obs-clean #chatCard { display: none !important; }
 
     body.obs-clean .stage-hud { opacity: 0; transition: opacity 0.2s; }
-    body.obs-clean .video-stage:hover .stage-hud,
+    /* Hidden HUD must not capture hits: chips opt back in via .hud-chip,
+       so gate them off until a reveal state; only the exit is restored. */
+    body.obs-clean .hud-chip { pointer-events: none; }
     body.obs-clean .stage-hud:focus-within { opacity: 1; }
-    @media (hover: none) {
+    body.obs-clean .stage-hud:focus-within #exitCleanBtn { pointer-events: auto; }
+    @media (hover: hover) {
+      body.obs-clean .video-stage:hover .stage-hud { opacity: 1; }
+      body.obs-clean .video-stage:hover #exitCleanBtn { pointer-events: auto; }
+    }
+    @media (hover: none) and (pointer: coarse) {
       /* Touch has no hover: reveal only the explicit exit, not the full HUD. */
       body.obs-clean .stage-hud { opacity: 1; }
+      body.obs-clean #exitCleanBtn { pointer-events: auto; }
       body.obs-clean #hudRoleChip,
       body.obs-clean #hudStreamChip { display: none; }
     }
