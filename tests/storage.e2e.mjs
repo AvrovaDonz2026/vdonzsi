@@ -518,12 +518,14 @@ try {
       }, { tok: gateTok, recs: gateRecs, aid: gateAid });
       await page.evaluate(() => sessionStorage.setItem('vds-gate-pending', '1'));
       // A hash-only goto would reuse the current document and never rerun
-      // the init script. Reload first (armed but still on home), then enter
-      // the room via the hash so the entry load runs under the gate.
-      await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
+      // the init script, and the embed route is a DIFFERENT document from
+      // the plain home page (the marker is consumed by the first navigation).
+      // Load the embed route armed, then enter the room via the hash so the
+      // entry load runs under the gate in this same document.
+      await page.goto(`${baseUrl}?embed=1`, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
       const gateUrl = `${baseUrl}?embed=1#push=${encodeURIComponent(gateTok)}&signal=nostr`;
-      await page.goto(gateUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.evaluate((u) => { window.location.hash = new URL(u).hash; }, gateUrl);
       await poll(() => page.evaluate(() => !!(window.__vdsGate && window.__vdsGate.hits >= 1)),
         `${name} chat entry decrypt gated`, 30000);
       // A pagehide during loading asks for a flush synchronously. It must be
@@ -646,10 +648,12 @@ try {
         await h.writeFileRowV4(t.tok, t.oldAid, [1024], { seed: 61 });
       }, { tok: clearTok, oldId, oldFileId, oldAid, oldText, oldName });
       await page.evaluate(() => sessionStorage.setItem('vds-gate-pending', '1'));
-      await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
+      // Same arming rule as the gate block above: the marker arms only the
+      // NEXT document, so load the embed route armed and enter by hash.
+      await page.goto(`${baseUrl}?embed=1`, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
       const clearUrl = `${baseUrl}?embed=1#push=${encodeURIComponent(clearTok)}&signal=nostr`;
-      await page.goto(clearUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.evaluate((u) => { window.location.hash = new URL(u).hash; }, clearUrl);
       await poll(() => page.evaluate(() => !!(window.__vdsGate && window.__vdsGate.hits >= 1)),
         `${name} clear-arm entry decrypt suspended`, 30000);
       page.once('dialog', (dialog) => dialog.accept().catch(() => {}));

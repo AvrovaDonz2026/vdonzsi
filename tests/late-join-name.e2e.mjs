@@ -220,7 +220,10 @@ try {
   log('setup', 'A browser launched');
 
   // A enters the room first (nostr so the local relay carries signaling).
-  await pageA.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  // Multi-room shell: drive the embedded engine route directly (?embed=1,
+  // top-level = plain fully-visible engine page) so #startPushBtn and the
+  // in-room controls are on ONE document instead of the shell parent.
+  await pageA.goto(`${baseUrl}?embed=1`, { waitUntil: 'domcontentloaded', timeout: 30000 });
   await pageA.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
   await pageA.selectOption('#signalSelect', 'nostr');
   await pageA.click('#startPushBtn');

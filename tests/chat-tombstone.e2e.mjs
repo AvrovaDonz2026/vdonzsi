@@ -691,7 +691,11 @@ try {
       });
       db.close();
     }, `${seed.fp}|${excludedAid}`);
-    await legacy.page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    // The room URL below is an embedded engine URL (?embed=1) and embedMode
+    // is fixed at load: boot the app on that route so the hashchange enters
+    // the room directly instead of joining a shell iframe this page cannot
+    // drive. The v1 DB seeded above is same-origin either way.
+    await legacy.page.goto(`${baseUrl}?embed=1`, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await legacy.page.locator('#chatInput').waitFor({ state: 'attached', timeout: 30000 });
     legacy.page.once('dialog', async (dialog) => { await dialog.accept(); });
     const { temporaryId, postClearId } = await legacy.page.evaluate(({ roomUrl, temporaryText, postClearText }) => {

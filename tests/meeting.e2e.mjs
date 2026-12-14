@@ -1160,7 +1160,11 @@ function identitySnapshotOk(reads) {
       throw new Error('trackerStage timeout: ' + label + ' last=' + JSON.stringify(last));
     };
     // Fresh navigations into a new tracker room (persistent contexts/pages).
-    await receiver.page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    // Multi-room shell: drive the embedded engine route directly (?embed=1,
+    // top-level = plain fully-visible engine page) so #startPushBtn and the
+    // in-room controls stay on ONE document; the shell parent would host the
+    // room in an iframe this page-level test cannot drive.
+    await receiver.page.goto(`${baseUrl}?embed=1`, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await receiver.page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
     try { await receiver.page.evaluate((url) => { try { localStorage.setItem('v_donz_si_trackers_v2', JSON.stringify([url])); } catch {} }, relayUrl); } catch {}
     await receiver.page.selectOption('#signalSelect', 'tracker');
@@ -1519,7 +1523,11 @@ try {
   } else {
   phase = 'entry';
   const p1 = parts[0];
-  await p1.page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  // Multi-room shell: the creator drives the embedded engine route directly
+  // (?embed=1, top-level = plain fully-visible engine page) so #startPushBtn
+  // and every in-room control stay on ONE document; the shell parent would
+  // host this room in an iframe that page-level helpers cannot reach.
+  await p1.page.goto(`${baseUrl}?embed=1`, { waitUntil: 'domcontentloaded', timeout: 30000 });
   await p1.page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
   // Home-mode signal-link regression: while still on the landing page,
   // setting a fixed room token and changing the method must refresh ALL
