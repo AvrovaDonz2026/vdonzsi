@@ -2657,6 +2657,7 @@ import {
         broadcastDisplayName();
         state.peers.forEach((session) => scheduleDisplayNameSync(session));
         renderSelfInfoLine();
+        renderRoomMembers();
       }
       function renderSelfInfoLine() {
         const el = els.selfInfoLine;
@@ -11117,6 +11118,24 @@ import {
         window.addEventListener('message', embedOnMessage);
         // A closing frame announces its leave so shell peers see it at once.
         window.addEventListener('pagehide', () => embedPost(SHELL_MSG.LEAVE));
+        // The floating back button belongs to a narrow shell PARENT, not to
+        // this (usually narrower) iframe: only a real same-origin shell room
+        // frame reserves its corner, following the parent's width. This is
+        // layout only and never touches visibility, unread or playback.
+        try {
+          const shellFrame = window.frameElement && window.frameElement.matches('iframe[data-room-frame]');
+          const parentMql = shellFrame ? window.parent.matchMedia('(max-width: 720px)') : null;
+          if (parentMql) {
+            const applyShellNarrow = () => { document.body.dataset.shellNarrow = parentMql.matches ? '1' : '0'; };
+            applyShellNarrow();
+            if (parentMql.addEventListener) parentMql.addEventListener('change', applyShellNarrow);
+            else if (parentMql.addListener) parentMql.addListener(applyShellNarrow);
+            window.addEventListener('pagehide', () => {
+              if (parentMql.removeEventListener) parentMql.removeEventListener('change', applyShellNarrow);
+              else if (parentMql.removeListener) parentMql.removeListener(applyShellNarrow);
+            });
+          }
+        } catch (_) {}
       }
       // Cross-tab saved-room sync: another tab's write/removal updates this
       // tab's lists; the active room session keeps running untouched.

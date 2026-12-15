@@ -51,6 +51,10 @@
 //      exercised by the peer chat suites.)
 //  20. File-mode chat invitation resolves to the same #file room through
 //      its actual read-only link input.
+//  21. Same shell push page resized 375 -> 720 -> 721 -> 768x1024 -> 930 ->
+//      1440x900 and back: floating back never overlaps the details title,
+//      no unnecessary tablet inset, desktop actions/voice + composer stay
+//      wholly in frame/page, nickname save updates the own row immediately.
 //
 // Local only: 127.0.0.1 static server, offsite requests blocked, no signaling
 // endpoint is contacted (manual rooms are used where a room is needed).
@@ -1187,6 +1191,91 @@ async function testFileChatInvitation() {
   await context.close();
 }
 
+async function testShellResizeRegression() {
+  const room = 'ui-shell-resize-room';
+  const { context, page } = await openPage({
+    viewport: { width: 375, height: 812 },
+    hash: `#push=${encodeURIComponent(room)}&signal=manual`,
+  });
+  await page.waitForFunction(() => document.querySelectorAll('#conversationList .conversation-row').length >= 1);
+  await roomFrameOf(page, room); // wait for frame chat input
+  // FrameLocator has no evaluate(); resolve the real Frame for evaluate calls.
+  const iframeHandle = await page.locator(`iframe[data-room-frame][data-room-id="${room}"]`).elementHandle();
+  const frame = iframeHandle ? await iframeHandle.contentFrame() : null;
+  assert(frame, 'shell push frame has no content frame');
+  await frame.locator('#roomDetailsPanel').waitFor({ state: 'visible', timeout: 15000 }); // manual auto-open
+  const settled = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  const overlaps = (a, b) => a && b && a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+  const box = async (loc) => { await settled(); return loc.boundingBox(); }; // global incl. iframe offset
+  // Mobile (<=720): floating parent back must not overlap the actual details
+  // title (#roomDetailsTitle, h2 in index.html) — head padding is allowed.
+  for (const vp of [{ width: 375, height: 812 }, { width: 720, height: 900 }]) {
+    await page.setViewportSize(vp);
+    const back = await box(page.locator('#conversationBackBtn'));
+    const title = await box(frame.locator('#roomDetailsTitle'));
+    assert(back, `mobile back has no box at ${vp.width}`);
+    assert(await frame.locator('#roomDetailsTitle').isVisible(), `details title hidden at ${vp.width}`);
+    assert(title && !overlaps(back, title), `floating back overlaps details title at ${vp.width}: back=${JSON.stringify(back)} title=${JSON.stringify(title)}`);
+  }
+  // Tablet (>720): no unnecessary left inset — #roomHeader left padding must
+  // match its own right padding and be <=24px (not the <=720 back clearance).
+  for (const vp of [{ width: 721, height: 900 }, { width: 768, height: 1024 }, { width: 930, height: 900 }]) {
+    await page.setViewportSize(vp);
+    await settled();
+    const pad = await frame.evaluate(() => {
+      const cs = getComputedStyle(document.getElementById('roomHeader'));
+      return { left: parseFloat(cs.paddingLeft), right: parseFloat(cs.paddingRight) };
+    });
+    assert(pad.left <= 24 && Math.abs(pad.left - pad.right) <= 1, `tablet inset at ${vp.width}: left=${pad.left} right=${pad.right}`);
+    assert(!(await page.locator('#conversationBackBtn').isVisible()), `shell back visible above 720 at ${vp.width}`);
+  }
+  // Desktop 1440: close drawer first (overlay/sidebar must not cover/hide
+  // voice), media open, actions expanded; voice/actions + composer in frame/page.
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await frame.locator('#roomDetailsCloseBtn').click();
+  await frame.locator('#roomDetailsPanel').waitFor({ state: 'hidden', timeout: 5000 });
+  await frame.locator('#roomMediaPanel').waitFor({ state: 'visible', timeout: 15000 });
+  await frame.evaluate(() => {
+    const d = document.getElementById('chatActionsDetails');
+    if (d && !d.open) d.querySelector('summary').click();
+  });
+  assert(await frame.evaluate(() => document.getElementById('chatActionsDetails').open), 'desktop chat actions not expanded');
+  const host = await box(page.locator('iframe[data-room-frame].is-visible'));
+  for (const sel of ['#btnVoiceJoin', '#chatActionsDetails', '#chatInput', '#chatSendBtn']) {
+    const b = await box(frame.locator(sel));
+    assert(b, `desktop ${sel} has no box at 1440`);
+    assert(b.x >= host.x - 1 && b.y >= host.y - 1 && b.x + b.width <= host.x + host.width + 1 && b.y + b.height <= host.y + host.height + 1,
+      `desktop ${sel} escapes frame: ${JSON.stringify(b)} host=${JSON.stringify(host)}`);
+    assert(b.x >= 0 && b.y >= 0 && b.x + b.width <= 1440 && b.y + b.height <= 900,
+      `desktop ${sel} escapes page: ${JSON.stringify(b)}`);
+  }
+  // Reopen drawer for nickname: save updates own member row immediately.
+  await frame.locator('#roomDetailsBtn').click();
+  await frame.locator('#roomDetailsPanel').waitFor({ state: 'visible', timeout: 5000 });
+  const nick = 'ResizeNick42';
+  await frame.locator('#displayNameInput').fill(nick);
+  await frame.locator('#displayNameSaveBtn').click();
+  await frame.locator('#roomMemberList .room-member-name').first().waitFor({ state: 'visible', timeout: 5000 });
+  const ownRow = await frame.evaluate(() => document.querySelector('#roomMemberList .room-member .room-member-name')?.textContent.trim() || '');
+  assert(ownRow === nick, `own member row not updated immediately: "${ownRow}", expected "${nick}"`);
+  // Back through every stop: tablet inset stays normal above 720, back only <=720.
+  for (const [vp, mobile] of [[{ width: 930, height: 900 }, false], [{ width: 768, height: 1024 }, false],
+    [{ width: 721, height: 900 }, false], [{ width: 720, height: 900 }, true], [{ width: 375, height: 812 }, true]]) {
+    await page.setViewportSize(vp);
+    await settled();
+    const backVisible = await page.locator('#conversationBackBtn').isVisible();
+    assert(backVisible === mobile, `shell back mismatch at ${vp.width}: visible=${backVisible}`);
+    if (!mobile) {
+      const pad = await frame.evaluate(() => {
+        const cs = getComputedStyle(document.getElementById('roomHeader'));
+        return { left: parseFloat(cs.paddingLeft), right: parseFloat(cs.paddingRight) };
+      });
+      assert(pad.left <= 24 && Math.abs(pad.left - pad.right) <= 1, `inset mismatch at ${vp.width}: left=${pad.left} right=${pad.right}`);
+    }
+  }
+  await context.close();
+}
+
 async function testRoomMediaToggle() {
   for (const [hash, defaultOpen] of [[ROOM_HASH, false], ['?embed=1#view=ui-media-room&signal=manual', true]]) {
     const { context, page } = await openPage({ hash });
@@ -1243,6 +1332,7 @@ async function main() {
     ['conversation navigation', () => testConversationNavigation()],
     ['saved rooms persist/reopen/switch', () => testSavedRoomsPersistReopenSwitch()],
     ['room details panel', () => testRoomDetailsPanel()],
+    ['shell resize regression', () => testShellResizeRegression()],
     ['room media toggle', () => testRoomMediaToggle()],
     ['same-room mode switch + locale', () => testSameRoomModeSwitchAndLocale()],
     ['scroll position preserved', () => testScrollPositionPreserved()],

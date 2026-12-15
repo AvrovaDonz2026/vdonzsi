@@ -708,12 +708,17 @@
     .room-frame.is-visible { visibility: visible; }
 
     /* Embed frames: the room engine fills the frame; shell chrome (sidebar,
-       topbar, landing, details duplicates) is the parent's job. */
+       topbar, landing, details duplicates) is the parent's job. The parent's
+       floating back button is not part of the engine UI, but a narrow shell
+       parent reserves its corner (data-shell-narrow, set from the parent's
+       width) so the frame's header and details head clear it. */
     body.embed-framed .topbar,
     body.embed-framed .conversation-nav,
     body.embed-framed .landing-wrap,
     body.embed-framed .conversation-nav-close,
     body.embed-framed .room-back-btn { display: none; }
+    body.embed-framed[data-shell-narrow="1"] .room-header { padding-left: 54px; }
+    body.embed-framed[data-shell-narrow="1"] .room-details-head { padding-left: 54px; }
     body.embed-framed .studio-layout { height: 100vh; min-height: 0; border-top: 0; }
     body.embed-framed .chat-col { height: 100%; }
 
@@ -1042,8 +1047,6 @@
         left: 10px;
         pointer-events: auto;
       }
-
-      body.embed-framed .room-header { padding-left: 54px; }
 
       .room-media {
         max-height: 46vh;
@@ -1733,6 +1736,7 @@
     .chat-card.conversation-chat {
       flex: 1 1 auto;
       min-height: 0;
+      overflow: hidden;
       display: flex;
       flex-direction: column;
       border: none;
@@ -1741,9 +1745,12 @@
       padding: 0;
       position: relative;
     }
+    /* The timeline is the one shrinking row of the chat card: the composer and
+       the (expandable) actions keep their full height, so an expanded actions
+       panel can never be pushed below the viewport edge. */
     .chat-list {
       flex: 1 1 auto;
-      min-height: 120px;
+      min-height: 0;
       display: flex;
       flex-direction: column;
       gap: 8px;
