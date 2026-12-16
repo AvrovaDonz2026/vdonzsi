@@ -80,6 +80,8 @@ import {
       const SHELL_MSG = {
         READY: 'vds-room-ready',     // frame -> parent: engine booted in a room
         UNREAD: 'vds-room-unread',   // frame -> parent: { count } unread records
+        PREVIEW: 'vds-room-preview', // frame -> parent: { text, ts } latest message summary
+        DRAFT: 'vds-room-draft',     // frame -> parent: { draft } boolean only, never draft text
         LEAVE: 'vds-room-leave',     // frame -> parent: room session ended itself
         VISIBLE: 'vds-room-visible', // parent -> frame: { visible }
       };
@@ -165,7 +167,10 @@ import {
         // only the ACTIVE entry feeds signaling/media/chat state).
         roomUi: {
           mediaVisible: false, mediaUserChoice: false, detailsOpen: false,
-          mobilePane: 'chat', recentRooms: [], unread: 0,
+          mobilePane: 'chat', recentRooms: [], unread: 0, searchQuery: '',
+        // In-room chat find: purely local and never persisted. mediaHidden
+        // remembers a media pane this search hid so closing restores it.
+        chatSearch: { open: false, query: '', matches: [], index: -1, mediaHidden: false },
         // Embed frames only: visibility handed over by the shell parent and
         // unread records accumulated while hidden (posted to the parent).
         // A fresh framed instance starts hidden; the parent's VISIBLE message
@@ -390,6 +395,8 @@ import {
         conversationNavCloseBtn: $('conversationNavCloseBtn'),
         conversationList: $('conversationList'),
         conversationLeaveBtn: $('conversationLeaveBtn'),
+        conversationSearchInput: $('conversationSearchInput'),
+        conversationSearchClearBtn: $('conversationSearchClearBtn'),
         conversationTitle: $('conversationTitle'),
         conversationSubtitle: $('conversationSubtitle'),
         conversationBackBtn: $('conversationBackBtn'),
@@ -402,6 +409,13 @@ import {
         roomMemberList: $('roomMemberList'),
         roomVoiceSummary: $('roomVoiceSummary'),
         chatJumpLatestBtn: $('chatJumpLatestBtn'),
+        chatSearchBtn: $('chatSearchBtn'),
+        chatSearchBar: $('chatSearchBar'),
+        chatSearchInput: $('chatSearchInput'),
+        chatSearchPrev: $('chatSearchPrev'),
+        chatSearchNext: $('chatSearchNext'),
+        chatSearchCount: $('chatSearchCount'),
+        chatSearchClose: $('chatSearchClose'),
         chatUrlInput: $('chatUrlInput'),
         copyChatUrlBtn: $('copyChatUrlBtn')
       };
@@ -3929,9 +3943,130 @@ import {
         updateChatEmptyState();
         refreshChatFileCards();
       }
+      // Latest-message summary for the shell sidebar: the latest record's text
+      // (or file name), truncated, never the full record. It READS current
+      // state, so every path that re-renders the timeline (append, history
+      // load, delete, clear) republishes it through updateChatEmptyState.
+      let embedPreviewKey = '';
+      // Draft state is frame-local (the textarea itself is never cleared by
+      // a switch, so text survives A->B->A and cannot leak across rooms).
+      // Only the nonempty/empty boolean crosses the bridge, on transitions.
+      let embedDraft = false;
+      function embedSyncDraft() {
+        if (!embedFramed) return;
+        const draft = !!(els.chatInput && els.chatInput.value);
+        if (draft === embedDraft) return;
+        embedDraft = draft;
+        embedPost(SHELL_MSG.DRAFT, { draft });
+      }
+      function embedSyncPreview() {
+        if (!embedFramed) return;
+        const last = state.chatRecords.length ? state.chatRecords[state.chatRecords.length - 1] : null;
+        let text = '';
+        let ts = 0;
+        if (last) {
+          ts = Number.isFinite(last.ts) ? last.ts : 0;
+          text = last.kind === 'file' && last.file
+            ? t('conversation.preview.file', { name: String(last.file.name || '') })
+            : sanitizeChatText(last.text || '');
+          text = truncateText(text, 80);
+        }
+        const key = text + '\u0000' + ts;
+        if (key === embedPreviewKey) return;
+        embedPreviewKey = key;
+        embedPost(SHELL_MSG.PREVIEW, { text, ts });
+      }
       function updateChatEmptyState() {
         const e = ensureChatEmptyElement();
         if (e) e.classList.toggle('hidden', state.chatRecords.length > 0);
+        embedSyncPreview();
+        // Every append/delete/clear/history render funnels through here, so
+        // the find results track the current room's records without hooks.
+        refreshChatSearch();
+      }
+      // ---------- in-room chat find (local only, no persistence) ----------
+      function chatSearchState() { return state.roomUi.chatSearch; }
+      function chatSearchHaystack(rec) {
+        const parts = [rec && rec.text, rec && rec.file && rec.file.name];
+        return parts.filter((p) => typeof p === 'string' && p).join('\n').toLowerCase();
+      }
+      function chatSearchSelectedNode() {
+        const ui = chatSearchState();
+        const id = ui.matches[ui.index];
+        return id && els.chatList ? els.chatList.querySelector('[data-chat-id="' + CSS.escape(id) + '"]') : null;
+      }
+      function renderChatSearchStatus() {
+        const ui = chatSearchState();
+        const has = ui.matches.length > 0;
+        if (els.chatSearchPrev) els.chatSearchPrev.disabled = !has;
+        if (els.chatSearchNext) els.chatSearchNext.disabled = !has;
+        if (!els.chatSearchCount) return;
+        if (!ui.query.trim()) { els.chatSearchCount.textContent = ''; els.chatSearchCount.removeAttribute('aria-label'); return; }
+        if (!has) { els.chatSearchCount.textContent = t('chat.search.none'); els.chatSearchCount.removeAttribute('aria-label'); return; }
+        els.chatSearchCount.textContent = `${ui.index + 1}/${ui.matches.length}`;
+        els.chatSearchCount.setAttribute('aria-label', t('chat.search.count.aria', { current: ui.index + 1, total: ui.matches.length }));
+      }
+      function applyChatSearchCurrent(scroll) {
+        const list = els.chatList;
+        if (!list) return;
+        list.querySelectorAll('.chat-msg.search-current').forEach((node) => node.classList.remove('search-current'));
+        const node = chatSearchSelectedNode();
+        renderChatSearchStatus();
+        if (!node) return;
+        node.classList.add('search-current');
+        if (!scroll) return;
+        // Keep the hit inside the timeline only; never scroll the page.
+        const listRect = list.getBoundingClientRect();
+        const nodeRect = node.getBoundingClientRect();
+        if (nodeRect.top < listRect.top) list.scrollTop -= listRect.top - nodeRect.top + 8;
+        else if (nodeRect.bottom > listRect.bottom) list.scrollTop += nodeRect.bottom - listRect.bottom + 8;
+      }
+      function refreshChatSearch(scroll = false) {
+        const ui = chatSearchState();
+        if (!ui.open) return;
+        const query = ui.query.trim().toLowerCase();
+        const selectedId = ui.matches[ui.index] || null;
+        ui.matches = !query ? [] : state.chatRecords
+          .filter((rec) => rec && typeof rec.id === 'string' && chatSearchHaystack(rec).includes(query))
+          .map((rec) => rec.id);
+        if (!ui.matches.length) ui.index = -1;
+        else {
+          const kept = selectedId ? ui.matches.indexOf(selectedId) : -1;
+          ui.index = kept >= 0 ? kept : ui.matches.length - 1;
+        }
+        applyChatSearchCurrent(scroll);
+      }
+      function chatSearchStep(delta) {
+        const ui = chatSearchState();
+        if (!ui.matches.length) return;
+        ui.index = (ui.index + delta + ui.matches.length) % ui.matches.length;
+        applyChatSearchCurrent(true);
+      }
+      function setChatSearchOpen(open, { restoreMedia = true, focus = true } = {}) {
+        const ui = chatSearchState();
+        const next = !!open;
+        if (els.chatSearchBar) els.chatSearchBar.classList.toggle('hidden', !next);
+        if (els.chatSearchBtn) els.chatSearchBtn.setAttribute('aria-expanded', next ? 'true' : 'false');
+        if (next) {
+          ui.open = true;
+          // The find bar shares the column with media + timeline: give it the
+          // room by hiding media while it is open, and restore it on close.
+          if (!ui.mediaHidden && state.roomUi.mediaVisible) { ui.mediaHidden = true; setMediaVisible(false); }
+          refreshChatSearch(true);
+          if (focus && els.chatSearchInput) { els.chatSearchInput.focus(); els.chatSearchInput.select(); }
+          return;
+        }
+        ui.open = false;
+        ui.query = '';
+        ui.matches = [];
+        ui.index = -1;
+        if (els.chatSearchInput) els.chatSearchInput.value = '';
+        applyChatSearchCurrent(false);
+        if (ui.mediaHidden) {
+          if (restoreMedia && !state.roomUi.mediaVisible) setMediaVisible(true);
+          ui.mediaHidden = false;
+        }
+        if (focus && els.chatSearchBtn) els.chatSearchBtn.focus();
       }
       function chatRecordElement(rec) {
         const wrap = document.createElement('div');
@@ -3943,6 +4078,7 @@ import {
         nameEl.className = 'chat-name';
         nameEl.textContent = rec.mine ? t('chat.you') : (rec.name || ('…' + rec.fromShort));
         const timeEl = document.createElement('span');
+        timeEl.className = 'chat-time';
         const d = new Date(rec.ts || Date.now());
         timeEl.textContent = Number.isFinite(d.getTime()) ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
         head.appendChild(nameEl); head.appendChild(timeEl);
@@ -5383,6 +5519,23 @@ import {
         }
         return sentTo;
       }
+      // Telegram-style growth: the textarea starts single-line, grows with
+      // content (native field-sizing, JS fallback), caps with scroll, and
+      // resets after send/clear. Enter/Shift-Enter/IME handling is untouched.
+      function autoGrowChatInput() {
+        const ta = els.chatInput;
+        if (!ta) return;
+        if (window.CSS && CSS.supports && CSS.supports('field-sizing: content')) return;
+        ta.style.height = 'auto';
+        ta.style.height = Math.min(ta.scrollHeight, 120) + 'px';
+      }
+      function resetChatInput() {
+        if (!els.chatInput) return;
+        els.chatInput.value = '';
+        els.chatInput.style.height = '';
+        autoGrowChatInput();
+        embedSyncDraft();
+      }
       function sendChatText() {
         const raw = els.chatInput ? els.chatInput.value : '';
         const text = sanitizeChatText(raw);
@@ -5390,7 +5543,7 @@ import {
         if (Array.from(raw).length > CHAT_TEXT_MAX_CODEPOINTS) { setChatStatus('chat.too.long', { max: CHAT_TEXT_MAX_CODEPOINTS }); return; }
         const rec = buildChatRecord(text, 'text', null);
         if (!appendChatRecord(rec)) return;
-        if (els.chatInput) els.chatInput.value = '';
+        resetChatInput();
         persistChatRecordForSend();
         const n = fanOutChatRecord(rec);
         setChatStatus(n > 0 ? null : 'chat.no.peers');
@@ -5414,7 +5567,7 @@ import {
         const ready = getFileSendTargets(true);
         if (!ready.length) { setChatStatus('chat.file.unavailable'); showToast(t('file.not.ready'), 'err'); return; }
         const caption = sanitizeChatText(els.chatInput ? els.chatInput.value : '');
-        if (els.chatInput) els.chatInput.value = '';
+        resetChatInput();
         createChatFileTransfers(sendable, caption);
       }
       function createChatFileTransfers(files, caption) {
@@ -9651,7 +9804,7 @@ import {
         if (!data || typeof data !== 'object' || typeof data.type !== 'string') return null;
         // Frames may only report their own state upward; parent-only types
         // (VISIBLE) are rejected.
-        if (![SHELL_MSG.READY, SHELL_MSG.UNREAD, SHELL_MSG.LEAVE].includes(data.type)) return null;
+        if (![SHELL_MSG.READY, SHELL_MSG.UNREAD, SHELL_MSG.PREVIEW, SHELL_MSG.DRAFT, SHELL_MSG.LEAVE].includes(data.type)) return null;
         // Only messages from a registered room frame are trusted, and only
         // from this origin. Room identity comes from OUR registry, never from
         // the payload, so a frame can only speak for its own room.
@@ -9690,6 +9843,23 @@ import {
         if (data.type === SHELL_MSG.UNREAD) {
           const n = Number.isSafeInteger(data.count) && data.count > 0 ? data.count : 0;
           room.unread = room.roomId === state.shell.visibleRoom ? 0 : n;
+          renderConversationList();
+          return;
+        }
+        if (data.type === SHELL_MSG.PREVIEW) {
+          // Only a short summary of the latest message, never the record.
+          const text = typeof data.text === 'string' ? truncateText(String(data.text).replace(/[\u0000-\u001f\u007f]/g, ' ').trim(), 80) : '';
+          const ts = Number.isFinite(data.ts) && data.ts > 0 ? data.ts : 0;
+          room.preview = text ? { text, ts } : null;
+          renderConversationList();
+          return;
+        }
+        if (data.type === SHELL_MSG.DRAFT) {
+          // Boolean only: a non-boolean payload is malformed and ignored.
+          // Drafts never touch unread, and the preview is preserved as-is.
+          if (typeof data.draft !== 'boolean') return;
+          if (room.draft === data.draft) return;
+          room.draft = data.draft;
           renderConversationList();
           return;
         }
@@ -9777,7 +9947,7 @@ import {
         iframe.title = shortRoomLabel(id);
         iframe.setAttribute('allow', 'camera; microphone; display-capture; autoplay; fullscreen');
         iframe.src = `${base}?${SHELL_EMBED_PARAM}=1#${savedRoomHash(saved)}`;
-        const room = { roomId: id, mode: saved.mode, signal: saved.signal, iframe, live: false, unread: 0, leaving: false, leaveFinish: null };
+        const room = { roomId: id, mode: saved.mode, signal: saved.signal, iframe, live: false, unread: 0, preview: null, draft: false, leaving: false, leaveFinish: null };
         iframe.addEventListener('load', () => {
           // Theme/language live in localStorage per origin; frames read them
           // at boot, and the storage event keeps later switches in sync.
@@ -9802,6 +9972,8 @@ import {
           clearTimeout(room.leaveTimer);
           room.leaveTimer = null;
           state.shell.rooms.delete(room.roomId);
+          room.preview = null;
+          room.draft = false;
           try { room.iframe.remove(); } catch (_) {}
           if (state.shell.visibleRoom === room.roomId) {
             const next = Array.from(state.shell.rooms.values()).find((r) => r.live && !r.leaving) || null;
@@ -9973,25 +10145,79 @@ import {
         try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch (_) {}
       }
 
+      // Compact sidebar row helpers. Avatars are one initial plus a theme-aware
+      // tone; times stay short (today: HH:MM, otherwise month/day).
+      function conversationAvatarTone(roomId) {
+        let sum = 0;
+        for (const ch of String(roomId || '')) sum = (sum + ch.codePointAt(0)) % 6;
+        return sum;
+      }
+      function formatConversationTime(ts) {
+        if (!ts) return '';
+        const d = new Date(ts);
+        if (!Number.isFinite(d.getTime())) return '';
+        try {
+          const now = new Date();
+          const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+          return new Intl.DateTimeFormat(window.VDonzI18n.getLanguage(),
+            sameDay ? { hour: '2-digit', minute: '2-digit' } : { month: 'numeric', day: 'numeric' }).format(d);
+        } catch (_) { return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); }
+      }
+      function conversationPreviewText(room) {
+        return room && room.preview && room.preview.text ? room.preview.text : '';
+      }
+      // Saved rows PLUS every running frame, even one no longer in saved
+      // storage (removed elsewhere or beyond the cap): live rooms stay
+      // reachable from the sidebar.
+      function conversationEntries() {
+        const entries = state.roomUi.recentRooms.slice();
+        if (!shellActive()) return entries;
+        const seen = new Set(entries.map((r) => r.roomId));
+        state.shell.rooms.forEach((room, id) => {
+          if (room.leaving || seen.has(id)) return;
+          entries.push({ roomId: id, mode: room.mode || 'file', signal: room.signal || '', ts: 0 });
+        });
+        return entries;
+      }
+      // Matches the FULL room id (not the shortened label) and the preview.
+      function matchesConversationSearch(entry, query) {
+        if (!query) return true;
+        if (String(entry.roomId).includes(query)) return true;
+        const room = shellActive() ? shellRoomOf(entry.roomId) : null;
+        const preview = conversationPreviewText(room).toLowerCase();
+        return !!preview && preview.includes(query);
+      }
       function renderConversationList() {
         const list = els.conversationList;
         if (!list) return;
         // Status refreshes rebuild this list; never drop the user's focus.
+        // Capture the row id + exact action before the rebuild; restore by
+        // matching dataset values, never by interpolating a raw id into CSS.
         const focused = document.activeElement && list.contains(document.activeElement)
           ? document.activeElement : null;
-        const focusKey = focused
-          ? [focused.getAttribute('data-room-id'), focused.getAttribute('data-mode'),
-            focused.hasAttribute('data-leave-room-id') ? 'leave'
-              : focused.hasAttribute('data-remove-room-id') ? 'remove' : 'open'].join('|') : '';
+        const focusRowId = focused ? (focused.closest('.conversation-row')?.dataset.roomId || '') : '';
+        const focusAction = !focused ? '' : focused.hasAttribute('data-leave-room-id') ? 'leave'
+          : focused.hasAttribute('data-remove-room-id') ? 'remove'
+          : focused.classList.contains('conversation-item') ? 'open' : '';
         list.replaceChildren();
-        if (!state.roomUi.recentRooms.length) {
+        const entries = conversationEntries();
+        const query = String(state.roomUi.searchQuery || '').trim().toLowerCase();
+        if (!entries.length) {
           const empty = document.createElement('div');
           empty.className = 'conversation-empty';
           empty.textContent = t('conversation.empty');
           list.appendChild(empty);
           return;
         }
-        state.roomUi.recentRooms.forEach((entry) => {
+        const shown = entries.filter((entry) => matchesConversationSearch(entry, query));
+        if (!shown.length) {
+          const none = document.createElement('div');
+          none.className = 'conversation-empty';
+          none.textContent = t('conversation.search.empty');
+          list.appendChild(none);
+          return;
+        }
+        shown.forEach((entry) => {
           // One row per SAVED room. data-live reflects a running frame; the
           // inner button is aria-current only for the VISIBLE room. Clicking a
           // row joins it (if offline) and switches; live rooms keep running.
@@ -10006,6 +10232,9 @@ import {
           row.dataset.mode = entry.mode;
           row.dataset.signal = entry.signal || '';
           row.dataset.live = live ? 'true' : 'false';
+          row.dataset.unread = room && room.unread > 0 ? String(room.unread) : '';
+          row.dataset.draft = room && room.draft ? 'true' : 'false';
+          row.dataset.preview = conversationPreviewText(room);
           const item = document.createElement('button');
           item.type = 'button';
           item.className = 'conversation-item';
@@ -10013,15 +10242,29 @@ import {
           item.dataset.roomId = entry.roomId;
           item.dataset.mode = entry.mode;
           item.dataset.signal = entry.signal || '';
+          const avatar = document.createElement('span');
+          avatar.className = 'conversation-avatar';
+          avatar.dataset.tone = String(conversationAvatarTone(entry.roomId));
+          avatar.setAttribute('aria-hidden', 'true');
+          avatar.textContent = Array.from(shortRoomLabel(entry.roomId))[0] || '·';
+          const body = document.createElement('span');
+          body.className = 'conversation-item-body';
           const top = document.createElement('span');
           top.className = 'conversation-item-top';
           const label = document.createElement('span');
           label.className = 'conversation-item-label';
           label.textContent = shortRoomLabel(entry.roomId);
+          const meta = document.createElement('span');
+          meta.className = 'conversation-item-meta';
           const modeEl = document.createElement('span');
           modeEl.className = 'conversation-item-mode';
           modeEl.textContent = modeLabel(entry.mode);
-          top.appendChild(label); top.appendChild(modeEl);
+          meta.appendChild(modeEl);
+          const timeEl = document.createElement('span');
+          timeEl.className = 'conversation-item-time';
+          timeEl.textContent = formatConversationTime((room && room.preview && room.preview.ts) || entry.ts);
+          if (timeEl.textContent) meta.appendChild(timeEl);
+          top.appendChild(label); top.appendChild(meta);
           if (room && room.unread > 0) {
             const badge = document.createElement('span');
             badge.className = 'conversation-unread';
@@ -10031,13 +10274,26 @@ import {
           }
           const sub = document.createElement('span');
           sub.className = 'conversation-item-sub';
-          // Short real identity only in the tight label; the full key lives in
-          // title (and the room identity block), so nothing overflows.
-          sub.textContent = current
-            ? t('conversation.current')
-            : live ? t('conversation.live') : t('conversation.offline');
+          // Latest running frame preview first; else the short real identity.
+          // The full key lives in title (and the room identity block).
+          const preview = conversationPreviewText(room);
+          // A live draft marker replaces the preview line only; the stored
+          // preview itself is untouched and returns when the draft clears.
+          if (room && room.draft && live) {
+            const draftEl = document.createElement('span');
+            draftEl.className = 'conversation-draft';
+            draftEl.textContent = t('conversation.draft');
+            sub.textContent = '';
+            sub.appendChild(draftEl);
+            if (preview) sub.appendChild(document.createTextNode(' · ' + preview));
+          } else {
+            sub.textContent = preview || (current
+              ? t('conversation.current')
+              : live ? t('conversation.live') : t('conversation.offline'));
+          }
           item.title = entry.roomId;
-          item.appendChild(top); item.appendChild(sub);
+          body.appendChild(top); body.appendChild(sub);
+          item.appendChild(avatar); item.appendChild(body);
           const actions = document.createElement('div');
           actions.className = 'conversation-row-actions';
           if (live || (room && !room.leaving)) {
@@ -10064,14 +10320,15 @@ import {
           if (shellActive()) row.appendChild(actions);
           list.appendChild(row);
         });
-        if (focusKey) {
-          const again = Array.from(list.querySelectorAll('.conversation-row')).find((el) => {
-            const open = el.querySelector('.conversation-item');
-            const action = el.querySelector('[data-leave-room-id]') || el.querySelector('[data-remove-room-id]');
-            return [open.getAttribute('data-room-id'), open.getAttribute('data-mode'),
-              action ? (action.hasAttribute('data-leave-room-id') ? 'leave' : 'remove') : 'open'].join('|') === focusKey;
-          });
-          if (again) (again.querySelector('.conversation-item') || again).focus();
+        if (focusRowId && focusAction) {
+          const row = Array.from(list.querySelectorAll('.conversation-row'))
+            .find((el) => el.dataset.roomId === focusRowId);
+          const target = row && (focusAction === 'leave'
+            ? row.querySelector('[data-leave-room-id]')
+            : focusAction === 'remove'
+              ? row.querySelector('[data-remove-room-id]')
+              : row.querySelector('.conversation-item'));
+          if (target) target.focus({ preventScroll: true });
         }
       }
       function renderConversationIdentity() {
@@ -10228,6 +10485,10 @@ import {
         // Auto-open keeps the user's entry focus; explicit opens move focus.
         setDetailsOpen(mode !== 'home' && state.signalMethod === 'manual', false);
         setMobilePane('chat');
+        // Find state belongs to one room: a room change closes it (no
+        // persistence) and drops any media it hid.
+        if (chatSearchState().open) setChatSearchOpen(false, { focus: false });
+        else chatSearchState().mediaHidden = false;
         renderConversationIdentity();
         renderRoomMembers();
       }
@@ -10416,6 +10677,8 @@ import {
         state.chatPersistTimer = null;
         state.chatRoomCtx = null;
         for (const key of Array.from(state.chatSyncOut.keys())) state.chatSyncOut.delete(key);
+        embedDraft = false;
+        if (els.chatInput) els.chatInput.value = '';
         state.chatRecords = [];
         state.chatSeen = new Set();
         state.chatExclusions = null;
@@ -11024,6 +11287,34 @@ import {
         leaveCurrentRoom(true);
         enterMode('home', '');
       });
+      // Search filters the sidebar by the full room id (or preview); clearing
+      // restores every row and never switches the visible room.
+      const syncSearchClear = () => {
+        if (!els.conversationSearchClearBtn) return;
+        els.conversationSearchClearBtn.classList.toggle('hidden', !(els.conversationSearchInput && els.conversationSearchInput.value));
+      };
+      const applySearch = (value) => {
+        state.roomUi.searchQuery = String(value || '');
+        syncSearchClear();
+        renderConversationList();
+      };
+      if (els.conversationSearchInput) {
+        els.conversationSearchInput.addEventListener('input', () => applySearch(els.conversationSearchInput.value));
+        els.conversationSearchInput.addEventListener('search', () => applySearch(els.conversationSearchInput.value));
+        // Escape clears like the native clear affordance, keeping focus.
+        els.conversationSearchInput.addEventListener('keydown', (ev) => {
+          if (ev.key !== 'Escape' || !els.conversationSearchInput.value) return;
+          ev.preventDefault();
+          els.conversationSearchInput.value = '';
+          applySearch('');
+        });
+      }
+      if (els.conversationSearchClearBtn) {
+        els.conversationSearchClearBtn.addEventListener('click', () => {
+          if (els.conversationSearchInput) { els.conversationSearchInput.value = ''; els.conversationSearchInput.focus(); }
+          applySearch('');
+        });
+      }
       els.conversationList.addEventListener('click', (ev) => {
         const leave = ev.target.closest('[data-leave-room-id]');
         if (leave) {
@@ -11055,6 +11346,31 @@ import {
         window.location.hash = `${mode}=${encodeURIComponent(roomId)}&signal=${encodeURIComponent(signal)}`;
       });
       els.chatJumpLatestBtn.addEventListener('click', scrollChatToLatest);
+      // Chat find: header magnifier opens the bar above the timeline; Enter
+      // goes forward, Shift+Enter back, Escape closes. Composition (IME) keys
+      // are ignored so confirming a candidate never jumps the result.
+      els.chatSearchBtn.addEventListener('click', () => {
+        setChatSearchOpen(!chatSearchState().open);
+      });
+      els.chatSearchClose.addEventListener('click', () => setChatSearchOpen(false));
+      els.chatSearchPrev.addEventListener('click', () => chatSearchStep(-1));
+      els.chatSearchNext.addEventListener('click', () => chatSearchStep(1));
+      els.chatSearchInput.addEventListener('input', () => {
+        chatSearchState().query = els.chatSearchInput.value;
+        refreshChatSearch(true);
+      });
+      els.chatSearchInput.addEventListener('keydown', (ev) => {
+        if (ev.isComposing || ev.keyCode === 229) return;
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          setChatSearchOpen(false);
+          return;
+        }
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          chatSearchStep(ev.shiftKey ? -1 : 1);
+        }
+      });
       document.addEventListener('keydown', onConversationEscape);
       // Crossing the 720px breakpoint changes which panes are overlays: keep
       // inert/focus rules in sync (desktop clears every inert flag).
@@ -11075,6 +11391,9 @@ import {
           sendChatText();
         }
       });
+      // Only the JS fallback path listens for growth; the draft bridge
+      // listens separately and posts only on nonempty/empty transitions.
+      els.chatInput.addEventListener('input', () => { autoGrowChatInput(); embedSyncDraft(); });
       els.chatAttachBtn.addEventListener('click', () => els.chatFileInput.click());
       els.chatFileInput.addEventListener('change', (ev) => {
         if (ev.target.files && ev.target.files.length) sendChatFiles(ev.target.files);

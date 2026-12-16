@@ -55,6 +55,16 @@
 //      1440x900 and back: floating back never overlaps the details title,
 //      no unnecessary tablet inset, desktop actions/voice + composer stay
 //      wholly in frame/page, nickname save updates the own row immediately.
+//  22. Telegram-like shell behaviour: sidebar search filters rows by the
+//      full (hidden-suffix) room id and clearing restores them without
+//      switching visible room; the visible frame's latest text previews in
+//      the parent .conversation-item-sub and vanishes on delete; multiline
+//      composer grows and resets on send.
+//  23. Room-local behaviour in the real shell: a multiline draft marks its
+//      sidebar row, survives switching (other room's input differs), and
+//      clears on send; in-room search (#chatSearch*) highlights 2 hits,
+//      next/prev/Enter/Shift+Enter/Escape, no-results = 0 highlights, and
+//      highlights follow deletes.
 //
 // Local only: 127.0.0.1 static server, offsite requests blocked, no signaling
 // endpoint is contacted (manual rooms are used where a room is needed).
@@ -1276,6 +1286,197 @@ async function testShellResizeRegression() {
   await context.close();
 }
 
+
+async function testShellSearchPreviewComposer() {
+  const roomPush = 'ui-beh-push-aa-hiddenneedle';
+  const roomFile = 'ui-beh-file-bb-otherroom';
+  const { context, page } = await openPage({
+    hash: `#push=${encodeURIComponent(roomPush)}&signal=manual`,
+  });
+  page.on('dialog', (d) => d.accept());
+  const frameOf = async (room) => {
+    await roomFrameOf(page, room);
+    const handle = await page.locator(`iframe[data-room-frame][data-room-id="${room}"]`).elementHandle();
+    const frame = handle ? await handle.contentFrame() : null;
+    assert(frame, `no content frame for ${room}`);
+    return frame;
+  };
+  const switchTo = async (room) => {
+    await page.locator(`.conversation-row[data-room-id="${room}"] .conversation-item`).click();
+    await page.waitForFunction((r) => document.querySelector('.conversation-item[aria-current="true"]')?.getAttribute('data-room-id') === r, room, { timeout: 15000 });
+  };
+  await page.waitForFunction(() => document.querySelectorAll('#conversationList .conversation-row').length >= 1);
+  const push = await frameOf(roomPush);
+  // Join file while it is visible, then switch back before any interaction.
+  await page.evaluate((h) => { location.hash = h; }, `#file=${encodeURIComponent(roomFile)}&signal=manual`);
+  const file = await frameOf(roomFile);
+  await switchTo(roomPush);
+
+  // Search: hidden suffix still matches; filtering never switches visible.
+  const search = page.locator('.conversation-nav input[type="search"]').first();
+  await search.waitFor({ state: 'visible', timeout: 15000 });
+  await search.fill('hiddenneedle');
+  await page.waitForFunction((r) => {
+    const rows = Array.from(document.querySelectorAll('#conversationList .conversation-row'));
+    return rows.length === 1 && rows[0].getAttribute('data-room-id') === r
+      && document.querySelector('.conversation-item[aria-current="true"]')?.getAttribute('data-room-id') === r;
+  }, roomPush, { timeout: 15000 });
+  await search.fill('');
+  await page.waitForFunction((rs) => rs.every((r) => !!document.querySelector(`.conversation-row[data-room-id="${r}"]`))
+    && document.querySelector('.conversation-item[aria-current="true"]')?.getAttribute('data-room-id') === rs[0],
+    [roomPush, roomFile], { timeout: 15000 });
+
+  // Preview: send in the visible push frame; parent sub shows latest text.
+  const msg = 'beh-preview-unique-42';
+  await push.locator('#chatInput').fill(msg);
+  await push.locator('#chatSendBtn').click();
+  await page.waitForFunction(({ r, t }) => {
+    const sub = document.querySelector(`.conversation-row[data-room-id="${r}"] .conversation-item-sub`);
+    return !!sub && (sub.textContent || '').includes(t);
+  }, { r: roomPush, t: msg }, { timeout: 15000 });
+
+  // Multiline composer: switch to file first, then it grows and resets on send.
+  await switchTo(roomFile);
+  const input = file.locator('#chatInput');
+  const baseH = (await input.boundingBox()).height;
+  await input.fill('beh-line-one\nbeh-line-two\nbeh-line-three');
+  await file.waitForFunction((h0) => document.getElementById('chatInput').getBoundingClientRect().height > h0 + 8,
+    baseH, { timeout: 15000 });
+  await file.locator('#chatSendBtn').click();
+  await file.waitForFunction(() => {
+    const ta = document.getElementById('chatInput');
+    return ta.value === '' && ta.getBoundingClientRect().height <= 60
+      && Array.from(document.querySelectorAll('#chatList .chat-msg .chat-text')).some((el) => (el.textContent || '').includes('beh-line-three'));
+  }, null, { timeout: 15000 });
+
+  // Back to push: deleting its only message removes the preview.
+  await switchTo(roomPush);
+  await push.locator('[data-chat-del]').first().click();
+  await push.waitForFunction((t) =>
+    !Array.from(document.querySelectorAll('#chatList .chat-msg .chat-text')).some((el) => (el.textContent || '').includes(t)),
+    msg, { timeout: 15000 });
+  await page.waitForFunction((t) =>
+    !Array.from(document.querySelectorAll('.conversation-item-sub')).some((el) => (el.textContent || '').includes(t)),
+    msg, { timeout: 15000 });
+  await context.close();
+}
+
+
+async function testShellDraftAndRoomSearch() {
+  const roomPush = 'ui-draft-push-aa-roomone';
+  const roomFile = 'ui-draft-file-bb-roomtwo';
+  const { context, page } = await openPage({
+    hash: `#push=${encodeURIComponent(roomPush)}&signal=manual`,
+  });
+  page.on('dialog', (d) => d.accept());
+  const frameOf = async (room) => {
+    await roomFrameOf(page, room);
+    const handle = await page.locator(`iframe[data-room-frame][data-room-id="${room}"]`).elementHandle();
+    const frame = handle ? await handle.contentFrame() : null;
+    assert(frame, `no content frame for ${room}`);
+    return frame;
+  };
+  const switchTo = async (room) => {
+    await page.locator(`.conversation-row[data-room-id="${room}"] .conversation-item`).click();
+    await page.waitForFunction((r) => document.querySelector('.conversation-item[aria-current="true"]')?.getAttribute('data-room-id') === r, room, { timeout: 15000 });
+  };
+  const draftActive = (room, want) => page.waitForFunction(({ r, w }) => {
+    const row = document.querySelector(`.conversation-row[data-room-id="${r}"]`);
+    return !!row && row.dataset.draft === String(w)
+      && !!row.querySelector('.conversation-item-sub .conversation-draft') === w;
+  }, { r: room, w: want }, { timeout: 15000 });
+  await page.waitForFunction(() => document.querySelectorAll('#conversationList .conversation-row').length >= 1);
+  const push = await frameOf(roomPush);
+  await page.evaluate((h) => { location.hash = h; }, `#file=${encodeURIComponent(roomFile)}&signal=manual`);
+  const file = await frameOf(roomFile);
+  await switchTo(roomPush);
+
+  // Draft: fill multiline in push, marker on push row; file input differs.
+  const draft = 'draft-line-one\ndraft-line-two';
+  await push.locator('#chatInput').fill(draft);
+  await draftActive(roomPush, true);
+  await switchTo(roomFile);
+  assert((await file.locator('#chatInput').inputValue()) !== draft, 'draft leaked into the other room input');
+  await draftActive(roomPush, true);
+  await switchTo(roomPush);
+  assert((await push.locator('#chatInput').inputValue()) === draft, 'draft did not survive switching back');
+  await push.locator('#chatSendBtn').click();
+  await push.waitForFunction((t) =>
+    Array.from(document.querySelectorAll('#chatList .chat-msg .chat-text')).some((el) => (el.textContent || '').includes(t)),
+    'draft-line-two', { timeout: 15000 });
+  await draftActive(roomPush, false);
+
+  // Room search: two hits, next/prev + Enter/Shift+Enter cycle, Escape closes.
+  const needle = 'roomsearchmark';
+  const send = async (text) => {
+    await push.locator('#chatInput').fill(text);
+    await push.locator('#chatSendBtn').click();
+    await push.waitForFunction((t) =>
+      Array.from(document.querySelectorAll('#chatList .chat-msg .chat-text')).some((el) => (el.textContent || '').includes(t)),
+      text, { timeout: 15000 });
+  };
+  await send(`${needle} first`);
+  await send(`${needle} second`);
+  const hits = () => push.evaluate(() =>
+    Array.from(document.querySelectorAll('#chatList .chat-msg.search-current')).map((el) => el.querySelector('.chat-text')?.textContent || ''));
+  const currentIdx = () => push.evaluate(() => {
+    const msgs = Array.from(document.querySelectorAll('#chatList .chat-msg'));
+    return msgs.findIndex((el) => el.classList.contains('search-current'));
+  });
+  const searchInput = push.locator('#chatSearchInput');
+  await push.locator('#chatSearchBtn').click();
+  await searchInput.waitFor({ state: 'visible', timeout: 15000 });
+  await searchInput.fill(needle);
+  await push.waitForFunction(() => document.querySelectorAll('#chatList .chat-msg.search-current').length === 1, null, { timeout: 15000 });
+  assert((await push.locator('#chatSearchCount').innerText()).includes('2'), 'search count does not show 2 hits');
+  const firstHit = await currentIdx();
+  assert(firstHit >= 0, 'no current search hit after query');
+  await push.locator('#chatSearchNext').click();
+  await push.waitForFunction((i) => {
+    const msgs = Array.from(document.querySelectorAll('#chatList .chat-msg'));
+    return msgs.findIndex((el) => el.classList.contains('search-current')) !== i;
+  }, firstHit, { timeout: 15000 });
+  const secondHit = await currentIdx();
+  await push.locator('#chatSearchPrev').click();
+  await push.waitForFunction((i) => {
+    const msgs = Array.from(document.querySelectorAll('#chatList .chat-msg'));
+    return msgs.findIndex((el) => el.classList.contains('search-current')) === i;
+  }, firstHit, { timeout: 15000 });
+  await searchInput.press('Enter');
+  await push.waitForFunction((i) => {
+    const msgs = Array.from(document.querySelectorAll('#chatList .chat-msg'));
+    return msgs.findIndex((el) => el.classList.contains('search-current')) === i;
+  }, secondHit, { timeout: 15000 });
+  await searchInput.press('Shift+Enter');
+  await push.waitForFunction((i) => {
+    const msgs = Array.from(document.querySelectorAll('#chatList .chat-msg'));
+    return msgs.findIndex((el) => el.classList.contains('search-current')) === i;
+  }, firstHit, { timeout: 15000 });
+  await searchInput.press('Escape');
+  await searchInput.waitFor({ state: 'hidden', timeout: 15000 });
+  assert((await hits()).length === 0, 'Escape did not clear search highlights');
+
+  // No results: zero highlighted items (locale-independent).
+  await push.locator('#chatSearchBtn').click();
+  await searchInput.waitFor({ state: 'visible', timeout: 15000 });
+  await searchInput.fill('roomsearch-absent-zzz');
+  await push.waitForFunction(() => document.querySelectorAll('#chatList .chat-msg.search-current').length === 0, null, { timeout: 15000 });
+  await searchInput.press('Escape');
+  await searchInput.waitFor({ state: 'hidden', timeout: 15000 });
+
+  // Delete a hit: highlights/count follow without stale current.
+  await push.locator('#chatSearchBtn').click();
+  await searchInput.waitFor({ state: 'visible', timeout: 15000 });
+  await searchInput.fill(needle);
+  await push.waitForFunction(() => document.querySelectorAll('#chatList .chat-msg.search-current').length === 1, null, { timeout: 15000 });
+  await push.locator('#chatList .chat-msg').filter({ hasText: `${needle} first` }).locator('[data-chat-del]').click();
+  await push.waitForFunction((t) =>
+    !Array.from(document.querySelectorAll('#chatList .chat-msg .chat-text')).some((el) => (el.textContent || '').includes(t)),
+    `${needle} first`, { timeout: 15000 });
+  await push.waitForFunction(() => document.querySelectorAll('#chatList .chat-msg.search-current').length === 1, null, { timeout: 15000 });
+  await context.close();
+}
+
 async function testRoomMediaToggle() {
   for (const [hash, defaultOpen] of [[ROOM_HASH, false], ['?embed=1#view=ui-media-room&signal=manual', true]]) {
     const { context, page } = await openPage({ hash });
@@ -1333,6 +1534,8 @@ async function main() {
     ['saved rooms persist/reopen/switch', () => testSavedRoomsPersistReopenSwitch()],
     ['room details panel', () => testRoomDetailsPanel()],
     ['shell resize regression', () => testShellResizeRegression()],
+    ['shell search/preview/composer', () => testShellSearchPreviewComposer()],
+    ['shell draft + room search', () => testShellDraftAndRoomSearch()],
     ['room media toggle', () => testRoomMediaToggle()],
     ['same-room mode switch + locale', () => testSameRoomModeSwitchAndLocale()],
     ['scroll position preserved', () => testScrollPositionPreserved()],

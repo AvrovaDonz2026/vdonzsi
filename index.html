@@ -116,6 +116,14 @@
           <span class="room-identity-value" id="roomIdentityValue"></span>
         </div>
       </div>
+      <div class="conversation-search">
+        <input type="search" class="conversation-search-input" id="conversationSearchInput"
+          data-i18n-placeholder="conversation.search.placeholder" placeholder="搜索房间"
+          data-i18n-aria-label="conversation.search.aria" aria-label="搜索房间"
+          autocomplete="off" spellcheck="false" enterkeyhint="search">
+        <button type="button" class="conversation-search-clear hidden" id="conversationSearchClearBtn"
+          data-i18n-aria-label="conversation.search.clear" aria-label="清除搜索">×</button>
+      </div>
       <div class="conversation-list" id="conversationList"></div>
       <button type="button" class="conversation-leave btn btn-sm" id="conversationLeaveBtn" data-i18n="leave.room">退出房间</button>
     </aside>
@@ -131,6 +139,7 @@
         </div>
         <div class="room-header-actions">
           <button type="button" class="btn btn-sm" id="roomMediaBtn" aria-pressed="true" aria-controls="roomMediaPanel" data-i18n-title="conversation.media.show" title="显示媒体区域" data-i18n="conversation.media">媒体</button>
+          <button type="button" class="btn btn-sm" id="chatSearchBtn" aria-expanded="false" aria-controls="chatSearchBar" data-i18n-title="chat.search.open" title="在聊天记录中查找" data-i18n-aria-label="chat.search.open" aria-label="在聊天记录中查找"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>
           <button type="button" class="btn btn-sm" id="roomDetailsBtn" aria-expanded="false" aria-controls="roomDetailsPanel" data-i18n-title="conversation.details.open" title="打开房间详情" data-i18n="conversation.details">房间详情</button>
         </div>
       </header>
@@ -297,6 +306,16 @@
       </div>
 
       <div class="chat-card conversation-chat" id="chatCard">
+        <div class="chat-search-bar hidden" id="chatSearchBar" role="search">
+          <input type="search" class="chat-search-input" id="chatSearchInput"
+            data-i18n-placeholder="chat.search.placeholder" placeholder="在聊天记录中查找"
+            data-i18n-aria-label="chat.search.aria" aria-label="在聊天记录中查找"
+            autocomplete="off" spellcheck="false" enterkeyhint="search">
+          <span class="chat-search-count" id="chatSearchCount" role="status" aria-live="polite"></span>
+          <button type="button" class="btn btn-sm chat-search-step" id="chatSearchPrev" data-i18n-title="chat.search.prev" title="上一个匹配" data-i18n-aria-label="chat.search.prev" aria-label="上一个匹配" disabled>↑</button>
+          <button type="button" class="btn btn-sm chat-search-step" id="chatSearchNext" data-i18n-title="chat.search.next" title="下一个匹配" data-i18n-aria-label="chat.search.next" aria-label="下一个匹配" disabled>↓</button>
+          <button type="button" class="btn btn-sm chat-search-step" id="chatSearchClose" data-i18n-title="chat.search.close" title="关闭查找" data-i18n-aria-label="chat.search.close" aria-label="关闭查找">×</button>
+        </div>
         <div class="chat-list" id="chatList" role="log" aria-live="polite" data-i18n-aria-label="chat.title" aria-label="房间聊天">
           <div class="chat-empty" id="chatEmpty" data-i18n="chat.empty">暂无消息。发送一条开始聊天。</div>
         </div>
@@ -305,13 +324,11 @@
         </button>
 
         <form class="chat-composer" id="chatComposer">
-          <div class="chat-composer-box">
-            <textarea class="chat-input" id="chatInput" rows="2" maxlength="2000" data-i18n-placeholder="chat.placeholder" data-i18n-aria-label="chat.input.aria" aria-label="消息输入，Enter 发送" placeholder="输入消息，Enter 发送" spellcheck="false" autocomplete="off"></textarea>
-            <div class="chat-composer-row">
-              <button class="btn btn-sm btn-icon" type="button" id="chatAttachBtn" data-i18n-title="chat.attach" title="附加文件" data-i18n-aria-label="chat.attach" aria-label="附加文件">＋</button>
-              <input type="file" id="chatFileInput" multiple class="hidden">
-              <button class="btn btn-sm btn-primary" type="submit" id="chatSendBtn" data-i18n="chat.send">发送</button>
-            </div>
+          <div class="chat-composer-box chat-composer-row">
+            <button class="btn btn-sm btn-icon" type="button" id="chatAttachBtn" data-i18n-title="chat.attach" title="附加文件" data-i18n-aria-label="chat.attach" aria-label="附加文件"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
+            <input type="file" id="chatFileInput" multiple class="hidden">
+            <textarea class="chat-input" id="chatInput" rows="1" maxlength="2000" data-i18n-placeholder="chat.placeholder" data-i18n-aria-label="chat.input.aria" aria-label="消息输入，Enter 发送" placeholder="输入消息，Enter 发送" spellcheck="false" autocomplete="off"></textarea>
+            <button class="btn btn-sm btn-primary" type="submit" id="chatSendBtn" data-i18n="chat.send" data-i18n-aria-label="chat.send" aria-label="发送">发送</button>
           </div>
           <div class="chat-meta" id="chatStatus" role="status" aria-live="polite"></div>
         </form>
