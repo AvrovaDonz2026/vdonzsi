@@ -533,7 +533,62 @@ try {
   await waitForUnread(local, ROOM_A, 1, 'background unread on A row');
   await assertChatAbsent(viewB, MSG.aBgWhileViewingB, 'B view while A receives in background');
   console.log(`[unread] A row unread=${await unreadOf(local, ROOM_A)} while viewing B; B timeline clean`);
-  await switchVisible(local, ROOM_A, 'switch to A to read background message');
+  // Sidebar filter (real peer unread): the Unread tab counts unread ROOMS
+  // (here exactly A) and narrowing to it shows only A; reading A clears
+  // both the row badge and the tab (asserted after the switch below).
+  const unreadTab = local.locator('[data-room-filter="unread"]');
+  await unreadTab.waitFor({ state: 'visible', timeout: 30000 });
+  await local.waitForFunction((room) => {
+    const tab = document.querySelector('[data-room-filter="unread"]');
+    const count = tab?.querySelector('[data-filter-count="unread"]');
+    return !!tab && tab.getAttribute('aria-pressed') === 'false' && !!count
+      && !count.classList.contains('hidden') && count.textContent.trim() === '1'
+      && (tab.getAttribute('aria-label') || '').length > 0;
+  }, ROOM_A, { timeout: 30000 }).catch(async () => {
+    const state = await local.evaluate(() => ({
+      count: document.querySelector('[data-filter-count="unread"]')?.textContent.trim() || '',
+      pressed: document.querySelector('[data-room-filter="unread"]')?.getAttribute('aria-pressed') || '',
+    })).catch(() => ({}));
+    throw new Error(`unread filter tab did not show count 1 for background A: ${JSON.stringify(state)}`);
+  });
+  await unreadTab.click();
+  await local.waitForFunction((rooms) => {
+    const ids = Array.from(document.querySelectorAll('#conversationList .conversation-row'))
+      .map((el) => el.getAttribute('data-room-id'));
+    return ids.length === 1 && ids[0] === rooms[0]
+      && document.querySelector('[data-room-filter="unread"]')?.getAttribute('aria-pressed') === 'true';
+  }, [ROOM_A], { timeout: 30000 }).catch(async () => {
+    const ids = await local.evaluate(() =>
+      Array.from(document.querySelectorAll('#conversationList .conversation-row')).map((el) => el.getAttribute('data-room-id'))).catch(() => []);
+    throw new Error(`unread filter did not narrow to A only: rows=${JSON.stringify(ids)}`);
+  });
+  console.log('[unread-filter] tab count=1 and filter narrows to A only while viewing B');
+  // Open A via its (only) filtered row. Do NOT use switchVisible here: once
+  // A is read its unread clears and the row DISAPPEARS under the still-
+  // active Unread filter, so waitForVisibleRoom (which expects A's row
+  // with aria-current) can never pass. Click the row, then wait for the
+  // VISIBLE frame + cleared count + row gone; reset to All, and only then
+  // is waitForVisibleRoom meaningful again.
+  await rowOf(local, ROOM_A).locator('.conversation-item').click();
+  await local.waitForFunction((room) => {
+    const frame = document.querySelector(`iframe[data-room-frame][data-room-id="${room}"]`);
+    const count = document.querySelector('[data-filter-count="unread"]');
+    const rowGone = !document.querySelector(`.conversation-row[data-room-id="${room}"]`);
+    return !!frame && frame.classList.contains('is-visible')
+      && !!count && (count.classList.contains('hidden') || !(count.textContent.trim() > '0'))
+      && rowGone;
+  }, ROOM_A, { timeout: 30000 }).catch(async () => {
+    const state = await local.evaluate((room) => ({
+      visibleFrame: document.querySelector(`iframe[data-room-frame][data-room-id="${room}"].is-visible`) !== null,
+      count: document.querySelector('[data-filter-count="unread"]')?.textContent.trim() || '',
+      rowPresent: !!document.querySelector(`.conversation-row[data-room-id="${room}"]`),
+      hash: decodeURIComponent(window.location.hash),
+    }), ROOM_A).catch(() => ({}));
+    throw new Error(`opening A under Unread filter did not clear count+row: ${JSON.stringify(state)}`);
+  });
+  await local.locator('[data-room-filter="all"]').click();
+  await waitForVisibleRoom(local, ROOM_A, 'A visible after All reset');
+  console.log('[unread-filter] opened A under filter: frame visible, count cleared, row gone; All reset');
   {
     const viewA4 = await roomView(local, ROOM_A, 'frame A');
     await viewA4.waitForSelector('.chat-unread-divider', { timeout: 30000 });

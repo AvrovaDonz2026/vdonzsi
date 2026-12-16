@@ -1336,6 +1336,50 @@ async function testShellSearchPreviewComposer() {
     && document.querySelector('.conversation-item[aria-current="true"]')?.getAttribute('data-room-id') === rs[0],
     [roomPush, roomFile], { timeout: 15000 });
 
+  // Room filters combine with search; reset restores all rows.
+  const filterPressed = async (value) =>
+    page.locator(`[data-room-filter="${value}"]`).getAttribute('aria-pressed');
+  const rowsNow = () => page.evaluate(() =>
+    Array.from(document.querySelectorAll('#conversationList .conversation-row')).map((el) => el.getAttribute('data-room-id')));
+  for (const f of ['all', 'unread', 'pinned', 'drafts'])
+    assert(await filterPressed(f) !== null, `missing room filter ${f}`);
+  assert(await filterPressed('all') === 'true', 'all filter should start pressed');
+  await page.locator('[data-room-filter="pinned"]').click();
+  await page.waitForFunction(() => document.querySelector('[data-room-filter="pinned"]')?.getAttribute('aria-pressed') === 'true'
+    && document.querySelector('[data-room-filter="all"]')?.getAttribute('aria-pressed') === 'false', null, { timeout: 15000 });
+  assert(!(await rowsNow()).includes(roomPush), 'pinned filter kept unpinned push row');
+  await page.locator('[data-room-filter="unread"]').click();
+  await page.waitForFunction(() => document.querySelector('[data-room-filter="unread"]')?.getAttribute('aria-pressed') === 'true', null, { timeout: 15000 });
+  assert(!(await rowsNow()).includes(roomPush), 'unread filter kept read push row');
+  // Search narrows within the active filter; clearing search keeps the filter.
+  await page.locator('[data-room-filter="all"]').click();
+  await search.fill('hiddenneedle');
+  await page.waitForFunction((r) => {
+    const rows = Array.from(document.querySelectorAll('#conversationList .conversation-row'));
+    return rows.length === 1 && rows[0].getAttribute('data-room-id') === r;
+  }, roomPush, { timeout: 15000 });
+  await page.locator('[data-room-filter="pinned"]').click();
+  await page.waitForFunction(() => document.querySelectorAll('#conversationList .conversation-row').length === 0, null, { timeout: 15000 });
+  // Reset independently: search clear alone keeps the pinned filter...
+  await page.locator('#conversationSearchClearBtn').click();
+  await page.waitForFunction(() => document.querySelector('[data-room-filter="pinned"]')?.getAttribute('aria-pressed') === 'true'
+    && !(document.getElementById('conversationSearchInput')?.value), null, { timeout: 15000 });
+  // ...and [data-room-filter=all] alone restores every row.
+  await page.locator('[data-room-filter="all"]').click();
+  await page.waitForFunction((rs) => rs.every((r) => !!document.querySelector(`.conversation-row[data-room-id="${r}"]`))
+    && document.querySelector('[data-room-filter="all"]')?.getAttribute('aria-pressed') === 'true',
+    [roomPush, roomFile], { timeout: 15000 });
+  // Nonempty pinned filter: pin push, filter shows exactly it.
+  await page.locator(`[data-pin-room-id="${roomPush}"]`).click();
+  await page.waitForFunction((r) => document.querySelector(`[data-pin-room-id="${r}"]`)?.getAttribute('aria-pressed') === 'true', roomPush, { timeout: 15000 });
+  await page.locator('[data-room-filter="pinned"]').click();
+  await page.waitForFunction((r) => {
+    const rows = Array.from(document.querySelectorAll('#conversationList .conversation-row'));
+    return rows.length === 1 && rows[0].getAttribute('data-room-id') === r
+      && document.querySelector('[data-room-filter="pinned"]')?.getAttribute('aria-pressed') === 'true';
+  }, roomPush, { timeout: 15000 });
+  await page.locator('[data-room-filter="all"]').click();
+
   // Preview: send in the visible push frame; parent sub shows latest text.
   const msg = 'beh-preview-unique-42';
   await push.locator('#chatInput').fill(msg);
@@ -1406,6 +1450,15 @@ async function testShellDraftAndRoomSearch() {
   await push.locator('#chatInput').fill(draft);
   await draftActive(roomPush, true);
   await switchTo(roomFile);
+  // Drafts filter keeps only the draft row; reset to all restores both.
+  await page.locator('[data-room-filter="drafts"]').click();
+  await page.waitForFunction((r) => {
+    const rows = Array.from(document.querySelectorAll('#conversationList .conversation-row'));
+    return document.querySelector('[data-room-filter="drafts"]')?.getAttribute('aria-pressed') === 'true'
+      && rows.length === 1 && rows[0].getAttribute('data-room-id') === r;
+  }, roomPush, { timeout: 15000 });
+  await page.locator('[data-room-filter="all"]').click();
+  await page.waitForFunction(() => document.querySelectorAll('#conversationList .conversation-row').length >= 2, null, { timeout: 15000 });
   assert((await file.locator('#chatInput').inputValue()) !== draft, 'draft leaked into the other room input');
   await draftActive(roomPush, true);
   await switchTo(roomPush);
@@ -1555,6 +1608,38 @@ async function testShellPinContextReplyDividers() {
   };
   await sendA('ctl-original-one');
   await sendA('ctl-second-msg');
+  // Consecutive same-author messages group: second carries .chat-grouped.
+  await viewA2.waitForFunction(() => {
+    const msgs = Array.from(document.querySelectorAll('#chatList .chat-msg'));
+    const second = msgs.find((el) => (el.querySelector('.chat-text')?.textContent || '') === 'ctl-second-msg');
+    const first = msgs.find((el) => (el.querySelector('.chat-text')?.textContent || '') === 'ctl-original-one');
+    return !!first && !!second && second.classList.contains('chat-grouped') && !first.classList.contains('chat-grouped');
+  }, null, { timeout: 15000 });
+  // Swipe on bubble body opens reply; vertical movement does not.
+  const swipeOn = async (dx, dy) => viewA2.evaluate(({ dx, dy }) => {
+    const msg = Array.from(document.querySelectorAll('#chatList .chat-msg'))
+      .find((el) => (el.querySelector('.chat-text')?.textContent || '') === 'ctl-second-msg');
+    msg.scrollIntoView({ block: 'center' });
+    const body = msg.querySelector('.chat-text') || msg;
+    const r = body.getBoundingClientRect();
+    const mk = (x, y) => ({ identifier: 7, target: body, clientX: x, clientY: y });
+    const fire = (type, t) => {
+      const ev = new Event(type, { bubbles: true, cancelable: true });
+      ev.touches = t; ev.targetTouches = t; ev.changedTouches = t;
+      body.dispatchEvent(ev);
+    };
+    const x0 = r.left + r.width / 2, y0 = r.top + r.height / 2;
+    fire('touchstart', [mk(x0, y0)]);
+    fire('touchmove', [mk(x0 + dx, y0 + dy)]);
+    fire('touchend', []);
+  }, { dx, dy });
+  await swipeOn(0, 140);
+  assert(await viewA2.locator('#chatReplyBar').isHidden(), 'vertical swipe opened reply bar');
+  await swipeOn(-140, 0);
+  await viewA2.locator('#chatReplyBar').waitFor({ state: 'visible', timeout: 15000 });
+  assert((await viewA2.locator('#chatReplyExcerpt').innerText()).includes('ctl-second-msg'), 'swipe reply bar excerpt mismatch');
+  await viewA2.locator('#chatReplyCancel').click();
+  await viewA2.locator('#chatReplyBar').waitFor({ state: 'hidden', timeout: 15000 });
   await viewA2.waitForSelector('.chat-date-divider', { timeout: 15000 });
   const msgOf = (text) => viewA2.locator('#chatList .chat-msg').filter({ hasText: text });
 

@@ -167,7 +167,7 @@ import {
         // only the ACTIVE entry feeds signaling/media/chat state).
         roomUi: {
           mediaVisible: false, mediaUserChoice: false, detailsOpen: false, chatReply: null,
-          mobilePane: 'chat', recentRooms: [], unread: 0, searchQuery: '',
+          mobilePane: 'chat', recentRooms: [], unread: 0, searchQuery: '', roomFilter: 'all',
         // In-room chat find: purely local and never persisted. mediaHidden
         // remembers a media pane this search hid so closing restores it.
         chatSearch: { open: false, query: '', matches: [], index: -1, mediaHidden: false },
@@ -405,6 +405,7 @@ import {
         conversationLeaveBtn: $('conversationLeaveBtn'),
         conversationSearchInput: $('conversationSearchInput'),
         conversationSearchClearBtn: $('conversationSearchClearBtn'),
+        conversationFilterBar: $('conversationFilterBar'),
         conversationTitle: $('conversationTitle'),
         conversationSubtitle: $('conversationSubtitle'),
         conversationBackBtn: $('conversationBackBtn'),
@@ -3974,6 +3975,22 @@ import {
         el.textContent = t('chat.unread.divider');
         return el;
       }
+      // Group only consecutive messages from the SAME stable sender identity
+      // (peer id, or self) within five minutes on the SAME day. Display names
+      // can change and must never decide grouping; dividers break a group.
+      function chatSenderKey(rec) {
+        if (!rec) return '';
+        if (rec.mine || (rec.from && rec.from === state.peerId)) return 'self';
+        // No short-id fallback: an identity-less record never groups.
+        return typeof rec.from === 'string' ? rec.from : '';
+      }
+      function chatCanGroup(prev, rec) {
+        if (!prev || !rec) return false;
+        if (chatDateKey(prev.ts) !== chatDateKey(rec.ts)) return false;
+        const a = Number(prev.ts) || 0, b = Number(rec.ts) || 0;
+        if (!a || !b || b < a || b - a > 5 * 60 * 1000) return false;
+        return !!chatSenderKey(prev) && chatSenderKey(prev) === chatSenderKey(rec);
+      }
       function chatUnreadBoundaryRecord() {
         const b = state.roomUi.chatUnreadShown || state.roomUi.chatUnreadPending;
         if (!b) return null;
@@ -3982,6 +3999,14 @@ import {
         return state.chatRecords.find((r) => r && r.id === b.id)
           || state.chatRecords.find((r) => r && (Number(r.ts) || 0) >= b.ts) || null;
       }
+      // Swipe-left-to-reply gesture state, kept with the timeline it belongs to.
+      let chatSwipe = null;
+      const resetChatSwipe = () => {
+        if (!chatSwipe) return;
+        const node = chatSwipe.node;
+        if (node && node.isConnected) { node.style.transform = ''; node.classList.remove('chat-swiping'); }
+        chatSwipe = null;
+      };
       function renderChatMessages() {
         const list = els.chatList;
         if (!list) return;
@@ -3992,13 +4017,16 @@ import {
         const nearBottom = chatNearBottom();
         const fromBottom = list.scrollHeight - list.scrollTop - list.clientHeight;
         list.replaceChildren();
+        resetChatSwipe();
         ensureChatEmptyElement();
         const unreadBoundaryRec = chatUnreadBoundaryRecord();
         let prevRec = null;
         for (const rec of state.chatRecords) {
-          if (!prevRec || chatDateKey(prevRec.ts) !== chatDateKey(rec.ts)) list.appendChild(chatDateDividerElement(rec.ts));
-          if (unreadBoundaryRec && rec === unreadBoundaryRec) list.appendChild(chatUnreadDividerElement());
-          list.appendChild(chatRecordElement(rec));
+          const newDay = !prevRec || chatDateKey(prevRec.ts) !== chatDateKey(rec.ts);
+          const unread = unreadBoundaryRec && rec === unreadBoundaryRec;
+          if (newDay) list.appendChild(chatDateDividerElement(rec.ts));
+          if (unread) list.appendChild(chatUnreadDividerElement());
+          list.appendChild(chatRecordElement(rec, !newDay && !unread && chatCanGroup(prevRec, rec)));
           prevRec = rec;
         }
         if (nearBottom) list.scrollTop = list.scrollHeight;
@@ -4131,15 +4159,18 @@ import {
         }
         if (focus && els.chatSearchBtn) els.chatSearchBtn.focus();
       }
-      function chatRecordElement(rec) {
+      function chatRecordElement(rec, grouped = false) {
         const wrap = document.createElement('div');
-        wrap.className = 'chat-msg' + (rec.mine ? ' chat-self' : '');
+        wrap.className = 'chat-msg' + (grouped ? ' chat-grouped' : '') + (rec.mine ? ' chat-self' : '');
         wrap.dataset.chatId = rec.id;
         const head = document.createElement('div');
         head.className = 'chat-head';
         const nameEl = document.createElement('span');
         nameEl.className = 'chat-name';
         nameEl.textContent = rec.mine ? t('chat.you') : (rec.name || ('…' + rec.fromShort));
+        // Continuations hide the repeated author visually; the name stays in
+        // the DOM (and accessible tree) so tests/screen readers keep it.
+        if (grouped) nameEl.classList.add('chat-name-hidden');
         const timeEl = document.createElement('span');
         timeEl.className = 'chat-time';
         const d = new Date(rec.ts || Date.now());
@@ -4429,9 +4460,10 @@ import {
           // Keep the reusable placeholder attached; updateChatEmptyState()
           // only hides it while records exist.
           const nearBottom = chatNearBottom();
-          if (!prevRec || chatDateKey(prevRec.ts) !== chatDateKey(rec.ts)) list.appendChild(chatDateDividerElement(rec.ts));
+          const newDay = !prevRec || chatDateKey(prevRec.ts) !== chatDateKey(rec.ts);
+          if (newDay) list.appendChild(chatDateDividerElement(rec.ts));
           if (unreadDividerNew) list.appendChild(chatUnreadDividerElement());
-          list.appendChild(chatRecordElement(rec));
+          list.appendChild(chatRecordElement(rec, !newDay && !unreadDividerNew && chatCanGroup(prevRec, rec)));
           if (nearBottom) {
             list.scrollTop = list.scrollHeight;
           } else if (!rec.mine) {
@@ -4458,6 +4490,10 @@ import {
               firstMsg.before(chatDateDividerElement(firstRec.ts));
             }
           }
+          // Only the first survivor changes: it can no longer be a
+          // continuation of the evicted record.
+          const firstSurvivor = list ? list.querySelector('.chat-msg') : null;
+          if (firstSurvivor) firstSurvivor.classList.remove('chat-grouped');
           // The record is gone and its card is gone; if its attachment bytes
           // are already durable, the transient Blob/transfer is no longer a
           // download source. Only an exactly-matching durable historical
@@ -10266,6 +10302,7 @@ import {
           // Visibility only changes what this room SHOWS/PLAYS. The room stays
           // connected either way: no leave, no signaling restart.
           state.roomUi.shellVisible = visible;
+          if (!visible) resetChatSwipe();
           if (visible) {
             // Read on switch: the badge is the parent's, the count is ours.
             state.roomUi.shellUnread = 0;
@@ -10371,6 +10408,43 @@ import {
         // unsaved rooms (never pinned) stay after unpinned saved rooms.
         return orderPinnedFirst(entries);
       }
+      const ROOM_FILTERS = ['all', 'unread', 'pinned', 'drafts'];
+      function roomFilterValue() {
+        return ROOM_FILTERS.includes(state.roomUi.roomFilter) ? state.roomUi.roomFilter : 'all';
+      }
+      // One predicate per tab, reading the same shell records the rows render
+      // from (unread count posted by the frame, live draft boolean). Drafts
+      // require a live frame, matching the row's draft marker rule.
+      function matchesRoomFilter(entry, filter) {
+        if (!filter || filter === 'all') return true;
+        if (filter === 'pinned') return entry.pinned === true;
+        const room = shellActive() ? shellRoomOf(entry.roomId) : null;
+        if (!room) return false;
+        if (filter === 'unread') return (room.unread || 0) > 0;
+        if (filter === 'drafts') return room.draft === true && !room.leaving;
+        return true;
+      }
+      // Tabs mirror the filter + derive the Unread count (rooms, not
+      // messages) from the same entries the list renders, so panel and
+      // rows can never disagree. Called from every list render, which is
+      // also where unread/draft/pin changes land — live updates for free.
+      function syncConversationFilterBar(entries) {
+        const bar = els.conversationFilterBar;
+        if (!bar) return;
+        const active = roomFilterValue();
+        bar.querySelectorAll('[data-room-filter]').forEach((tab) => {
+          tab.setAttribute('aria-pressed', tab.dataset.roomFilter === active ? 'true' : 'false');
+        });
+        const countEl = bar.querySelector('[data-filter-count="unread"]');
+        if (countEl) {
+          let n = 0;
+          for (const e of entries || []) { if (matchesRoomFilter(e, 'unread')) n++; }
+          countEl.textContent = n > 0 ? String(n) : '';
+          countEl.classList.toggle('hidden', n <= 0);
+          const tab = bar.querySelector('[data-room-filter="unread"]');
+          if (tab) tab.setAttribute('aria-label', t('conversation.filter.unread.aria', { n }));
+        }
+      }
       // Matches the FULL room id (not the shortened label) and the preview.
       function matchesConversationSearch(entry, query) {
         if (!query) return true;
@@ -10394,7 +10468,9 @@ import {
           : focused.classList.contains('conversation-item') ? 'open' : '';
         list.replaceChildren();
         const entries = conversationEntries();
+        syncConversationFilterBar(entries);
         const query = String(state.roomUi.searchQuery || '').trim().toLowerCase();
+        const filter = roomFilterValue();
         if (!entries.length) {
           const empty = document.createElement('div');
           empty.className = 'conversation-empty';
@@ -10402,11 +10478,22 @@ import {
           list.appendChild(empty);
           return;
         }
-        const shown = entries.filter((entry) => matchesConversationSearch(entry, query));
+        // Filter narrows the pinned-first order; it never reorders.
+        const shown = entries.filter((entry) =>
+          matchesRoomFilter(entry, filter) && matchesConversationSearch(entry, query));
         if (!shown.length) {
           const none = document.createElement('div');
-          none.className = 'conversation-empty';
-          none.textContent = t('conversation.search.empty');
+          none.className = 'conversation-empty conversation-filter-empty';
+          const label = document.createElement('span');
+          label.textContent = t('conversation.search.empty');
+          const clear = document.createElement('button');
+          clear.type = 'button';
+          clear.className = 'conversation-filter-clear';
+          clear.dataset.clearRoomFilter = '';
+          clear.textContent = t('conversation.filter.clear');
+          none.appendChild(label);
+          none.appendChild(document.createTextNode(' '));
+          none.appendChild(clear);
           list.appendChild(none);
           return;
         }
@@ -11580,7 +11667,33 @@ import {
           applySearch('');
         });
       }
+      // Filter tabs + the empty-state clear shortcut share one setter: any
+      // tab click re-renders with the new filter (search still applies);
+      // clearing resets filter AND search text like the × affordance.
+      const applyRoomFilter = (value) => {
+        state.roomUi.roomFilter = ROOM_FILTERS.includes(value) ? value : 'all';
+        renderConversationList();
+      };
+      const clearRoomFilterAndSearch = () => {
+        state.roomUi.roomFilter = 'all';
+        state.roomUi.searchQuery = '';
+        if (els.conversationSearchInput) els.conversationSearchInput.value = '';
+        syncSearchClear();
+        renderConversationList();
+      };
+      if (els.conversationFilterBar) {
+        els.conversationFilterBar.addEventListener('click', (ev) => {
+          const tab = ev.target.closest('[data-room-filter]');
+          if (!tab) return;
+          applyRoomFilter(tab.dataset.roomFilter);
+        });
+      }
       els.conversationList.addEventListener('click', (ev) => {
+        const clearFilter = ev.target.closest('[data-clear-room-filter]');
+        if (clearFilter) {
+          clearRoomFilterAndSearch();
+          return;
+        }
         const pin = ev.target.closest('[data-pin-room-id]');
         if (pin) {
           toggleSavedRoomPinned(pin.getAttribute('data-pin-room-id'));
@@ -11720,6 +11833,7 @@ import {
         // A menu shown from a long press must survive the touchend that
         // follows: swallow the synthetic click for a beat.
         chatSuppressClickUntil = Date.now() + 700;
+        resetChatSwipe();
         chatMenuId = id;
         chatMenuReturnFocus = document.activeElement && els.chatList.contains(document.activeElement)
           ? document.activeElement : null;
@@ -11846,6 +11960,41 @@ import {
           }
         });
       }
+      // Swipe LEFT on a bubble body replies to that message. Horizontal
+      // intent only, one pointer; vertical scroll, long-press and taps stay
+      // native. The list's own click delegation handles the reply button.
+      els.chatList.addEventListener('touchstart', (ev) => {
+        if (!ev.touches || ev.touches.length !== 1 || (ev.targetTouches && ev.targetTouches.length !== 1)) return resetChatSwipe();
+        const touch = ev.touches[0];
+        if (!touch || (ev.target.closest('button, input, textarea, select, a, [data-chat-dl], [data-chat-del], [data-chat-reply], [data-chat-quote]'))) return resetChatSwipe();
+        const node = ev.target.closest('.chat-msg');
+        if (!node) return resetChatSwipe();
+        resetChatSwipe();
+        chatSwipe = { id: node.dataset.chatId, node, x: touch.clientX, y: touch.clientY, dx: 0, armed: false };
+      }, { passive: true });
+      els.chatList.addEventListener('touchmove', (ev) => {
+        if (!chatSwipe) return;
+        if (!ev.touches || ev.touches.length !== 1 || (ev.targetTouches && ev.targetTouches.length !== 1) || !ev.touches[0]) return resetChatSwipe();
+        const dx = ev.touches[0].clientX - chatSwipe.x;
+        const dy = ev.touches[0].clientY - chatSwipe.y;
+        if (Math.abs(dy) > Math.abs(dx)) return resetChatSwipe();
+        chatSwipe.dx = dx;
+        if (dx < -12) {
+          chatSwipe.armed = true;
+          chatSwipe.node.classList.add('chat-swiping');
+          chatSwipe.node.style.transform = `translateX(${Math.max(dx, -56)}px)`;
+        }
+      }, { passive: true });
+      const finishChatSwipe = (ev, fire) => {
+        if (!chatSwipe) return;
+        const { id, armed, dx } = chatSwipe;
+        resetChatSwipe();
+        if (fire && armed && dx <= -24) beginChatReply(id);
+      };
+      els.chatList.addEventListener('touchend', (ev) => finishChatSwipe(ev, true), { passive: true });
+      els.chatList.addEventListener('touchcancel', (ev) => finishChatSwipe(ev, false), { passive: true });
+      document.addEventListener('visibilitychange', () => { if (document.hidden) resetChatSwipe(); });
+      window.addEventListener('pagehide', resetChatSwipe);
       // Chat-card download delegation (receiver-local transfer ids only)
       els.chatList.addEventListener('click', async (ev) => {
         if (Date.now() < chatSuppressClickUntil) return;

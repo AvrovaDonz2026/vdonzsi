@@ -124,6 +124,14 @@
         <button type="button" class="conversation-search-clear hidden" id="conversationSearchClearBtn"
           data-i18n-aria-label="conversation.search.clear" aria-label="清除搜索">×</button>
       </div>
+      <!-- Room filters (session-only): All / Unread / Pinned / Drafts.
+           Underline tabs; the Unread tab carries the unread-room count. -->
+      <div class="conversation-filters" id="conversationFilterBar" role="group" aria-label="筛选房间" data-i18n-aria-label="conversation.filter.aria">
+        <button type="button" class="conversation-filter-tab" data-room-filter="all" aria-pressed="true" data-i18n="conversation.filter.all">全部</button>
+        <button type="button" class="conversation-filter-tab" data-room-filter="unread" aria-pressed="false"><span data-i18n="conversation.filter.unread">未读</span><span class="conversation-filter-count hidden" data-filter-count="unread" aria-hidden="true"></span></button>
+        <button type="button" class="conversation-filter-tab" data-room-filter="pinned" aria-pressed="false" data-i18n="conversation.filter.pinned">置顶</button>
+        <button type="button" class="conversation-filter-tab" data-room-filter="drafts" aria-pressed="false" data-i18n="conversation.filter.drafts">草稿</button>
+      </div>
       <div class="conversation-list" id="conversationList"></div>
       <button type="button" class="conversation-leave btn btn-sm" id="conversationLeaveBtn" data-i18n="leave.room">退出房间</button>
     </aside>

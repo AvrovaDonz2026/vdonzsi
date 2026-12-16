@@ -677,6 +677,78 @@
 
     .conversation-search-clear:hover { color: var(--danger); }
 
+    /* Room filter tabs below search: compact underline tabs in the warm
+       paper palette. The row wraps instead of overflowing on narrow
+       sidebars (incl. the mobile full-width pane). */
+    .conversation-filters {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: stretch;
+      /* Spread tabs across the sidebar width (space-between on the first
+         line); wrapped lines pack from the start with the same gap. */
+      justify-content: space-between;
+      column-gap: 10px;
+      row-gap: 2px;
+      min-width: 0;
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .conversation-filter-tab {
+      appearance: none;
+      background: none;
+      border: 0;
+      border-bottom: 2px solid transparent;
+      margin-bottom: -1px;
+      padding: 5px 1px 6px;
+      font-family: var(--font-ui);
+      font-size: 12px;
+      line-height: 1.2;
+      color: var(--muted);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      white-space: nowrap;
+    }
+
+    @media (pointer: coarse) {
+      /* Touch tabs keep a >=36px target like the other small controls. */
+      .conversation-filter-tab { min-height: 36px; }
+    }
+
+    .conversation-filter-tab:hover { color: var(--ink-2); }
+    .conversation-filter-tab[aria-pressed="true"] {
+      color: var(--seal);
+      border-bottom-color: var(--seal);
+      font-weight: 600;
+    }
+
+    .conversation-filter-count {
+      min-width: 16px;
+      padding: 0 4px;
+      font-family: var(--font-mono);
+      font-size: 9px;
+      font-weight: 700;
+      line-height: 16px;
+      text-align: center;
+      color: var(--panel);
+      background: var(--seal);
+      border-radius: 999px;
+    }
+
+    .conversation-filter-empty { display: flex; align-items: baseline; gap: 4px; flex-wrap: wrap; }
+
+    .conversation-filter-clear {
+      appearance: none;
+      background: none;
+      border: 0;
+      padding: 0;
+      font: inherit;
+      color: var(--seal);
+      text-decoration: underline;
+      cursor: pointer;
+    }
+
     .room-identity {
       display: flex;
       flex-direction: column;
@@ -1939,6 +2011,41 @@
       border-color: var(--seal);
       border-radius: 14px 14px 4px 14px;
       background: var(--panel-3);
+    }
+    /* Telegram-style continuations: same sender/day within 5 minutes share
+       tighter spacing and squared meeting corners; the author line is hidden
+       visually only (the .chat-name text stays in the DOM). */
+    .chat-msg + .chat-msg.chat-grouped { margin-top: -4px; }
+    .chat-msg.chat-grouped { border-top-left-radius: 4px; border-top-right-radius: 4px; padding-top: 4px; }
+    .chat-msg.chat-self.chat-grouped { border-top-left-radius: 14px; border-top-right-radius: 4px; }
+    .chat-msg.chat-grouped:not(.chat-self) { border-top-right-radius: 14px; }
+    .chat-msg.chat-grouped .chat-name-hidden {
+      position: absolute !important;
+      width: 1px; height: 1px;
+      padding: 0; margin: -1px;
+      overflow: hidden; clip: rect(0 0 0 0);
+      white-space: nowrap; border: 0;
+    }
+    .chat-msg.chat-grouped .chat-head { min-height: 12px; margin-bottom: 0; }
+    /* Real touch intent: vertical panning and pinch stay native; only a
+       horizontal drag is ours. No transition while dragging (it would lag
+       the finger); the reset animates because the class is gone by then. */
+    .chat-msg { touch-action: pan-y pinch-zoom; }
+    .chat-msg.chat-swiping { position: relative; z-index: 1; transition: none; }
+    .chat-msg.chat-swiping::after {
+      content: '↩';
+      position: absolute;
+      right: -18px;
+      top: 50%;
+      transform: translateY(-50%);
+      color: var(--seal);
+      font-size: 13px;
+      opacity: 0.8;
+      pointer-events: none;
+    }
+    .chat-msg { transition: transform 160ms var(--ease); }
+    @media (prefers-reduced-motion: reduce) {
+      .chat-msg { transition: none; }
     }
     .chat-jump-latest {
       position: absolute;
