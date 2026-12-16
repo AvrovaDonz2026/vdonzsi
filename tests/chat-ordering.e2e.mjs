@@ -278,6 +278,25 @@ async function createPage(relayUrl, peerSeed) {
     if (!location.hash.includes('chatord-')) return;
     const Orig = window.RTCPeerConnection;
     if (!Orig || Orig.__vdsOrdTag) return;
+    // Shared ctrl capture for both push sites. In O20's push room only,
+    // witness the peer's chat-hello passively on the real channel, record
+    // that open channel and stop listening (readiness signal, not a proxy).
+    const trackCtrl = (dc) => {
+      window.__vdsO2CtrlChannels = window.__vdsO2CtrlChannels || [];
+      window.__vdsO2CtrlChannels.push(dc);
+      if (!location.hash.startsWith('#push=chatord-20-')) return;
+      const st = window.__ordO20Cap = window.__ordO20Cap || { hello: 0, dc: null };
+      const onHello = (ev) => {
+        try {
+          if (st.dc || typeof ev.data !== 'string') return;
+          if (JSON.parse(ev.data)?.type !== 'chat-hello') return;
+          st.hello++;
+          st.dc = dc;
+          dc.removeEventListener('message', onHello);
+        } catch {}
+      };
+      dc.addEventListener('message', onHello);
+    };
     function Tagged(...args) {
       const pc = new Orig(...args);
       const create = pc.createDataChannel.bind(pc);
@@ -287,8 +306,7 @@ async function createPage(relayUrl, peerSeed) {
           window.__vdsO2Channels = window.__vdsO2Channels || [];
           window.__vdsO2Channels.push(dc);
         } else if (dc.label === 'ctrl') {
-          window.__vdsO2CtrlChannels = window.__vdsO2CtrlChannels || [];
-          window.__vdsO2CtrlChannels.push(dc);
+          trackCtrl(dc);
         }
         return dc;
       };
@@ -302,8 +320,7 @@ async function createPage(relayUrl, peerSeed) {
               window.__vdsO2Channels = window.__vdsO2Channels || [];
               window.__vdsO2Channels.push(ev.channel);
             } else if (lbl === 'ctrl') {
-              window.__vdsO2CtrlChannels = window.__vdsO2CtrlChannels || [];
-              window.__vdsO2CtrlChannels.push(ev.channel);
+              trackCtrl(ev.channel);
             }
           } catch {}
           fn(ev);
@@ -4013,6 +4030,13 @@ try {
     await enter(d.page, url('push', room), `D20-${TOK}`);
     await enter(l.page, url('view', room), `L20-${TOK}`);
     await waitNumber(d.page, '#peerCountLabel', 1, 'O20 old donor paired');
+    // Seed only once the donor is sendable: four open lanes and the peer's
+    // chat-hello on the captured ctrl channel (peer count is just the bind).
+    await waitNumber(d.page, '#fileChannelStatus', 4, 'O20 old donor has four ready lanes');
+    await until(() => d.page.evaluate(() => {
+      const st = window.__ordO20Cap;
+      return st && st.hello && st.dc && st.dc.readyState === 'open' ? true : null;
+    }), 'O20 old donor received chat capability', 30000);
     await d.page.fill('#chatInput', cap);
     await d.page.setInputFiles('#chatFileInput', { name, mimeType: 'application/octet-stream', buffer: fixture });
     await until(async () => {

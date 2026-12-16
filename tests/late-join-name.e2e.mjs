@@ -207,6 +207,50 @@ async function remoteTileTitles(page) {
   } catch { return null; }
 }
 
+// Compact state snapshot for failure messages: signaling/devices/ctrl/tiles.
+// No room token or meeting URL is ever included.
+async function pairDiag(page) {
+  return page.evaluate(() => ({
+    signal: Array.from(document.querySelectorAll('#nostrStatusList .badge')).map((b) => (b.className || '').replace(/^badge\s*/, '')),
+    peers: (document.getElementById('peerCountLabel') || {}).textContent || '',
+    status: (document.getElementById('globalStatusText') || {}).textContent || '',
+    ctrl: (window.__vdsCtrlChannels || []).map((c) => c.readyState),
+    tiles: document.querySelectorAll('#videoGrid .video-tile:not(#tile_local)').length,
+    labels: Array.from(document.querySelectorAll('#videoGrid .video-tile:not(#tile_local) .tile-label')).map((el) => el.textContent || ''),
+    localCam: (() => {
+      const v = document.querySelector('#tile_local video');
+      return v ? { readyState: v.readyState, w: v.videoWidth, tracks: v.srcObject ? v.srcObject.getVideoTracks().length : 0 } : null;
+    })(),
+    remoteMedia: Array.from(document.querySelectorAll('#videoGrid .video-tile:not(#tile_local) video'))
+      .map((v) => ({ readyState: v.readyState, w: v.videoWidth, tracks: v.srcObject ? v.srcObject.getVideoTracks().length : 0 })),
+  })).catch((e) => ({ error: String((e && e.message) || e) }));
+}
+async function waitWithDiag(page, fn, label, timeout) {
+  try {
+    await page.waitForFunction(fn, null, { timeout });
+  } catch (e) {
+    throw new Error(`${label} not ready in ${timeout}ms: ${JSON.stringify(await pairDiag(page))}`);
+  }
+}
+// Relay subscription is usable before a peer enters: entry status becomes
+// 'ok' only when the socket's onReady fires, which openNostr does on EOSE
+// after its REQ (signaling.js) — the subscription is live, not merely
+// connected. renderSignalList draws it as `<span class="badge ok">`.
+const waitRelayReady = (page, who) => waitWithDiag(page,
+  () => !!document.querySelector('#nostrStatusList .badge.ok'), `${who} relay ready`, 30000);
+// The camera really produces a local frame (not merely a visible button).
+const waitLocalCamera = (page, who) => waitWithDiag(page, () => {
+  const v = document.querySelector('#tile_local video');
+  return !!v && v.readyState >= 2 && v.videoWidth > 0;
+}, `${who} local camera frame`, 30000);
+// The pair's ctrl data channel is open (the transport the loss test targets).
+const waitCtrlOpen = (page, who) => waitWithDiag(page,
+  () => (window.__vdsCtrlChannels || []).some((c) => c.readyState === 'open'), `${who} ctrl open`, 30000);
+// Remote media arrived: B's tile for A carries A's video track.
+const waitRemoteMedia = (page, who) => waitWithDiag(page,
+  () => Array.from(document.querySelectorAll('#videoGrid .video-tile:not(#tile_local) video'))
+    .some((v) => v.srcObject && v.srcObject.getVideoTracks().length > 0), `${who} remote media`, 30000);
+
 let ok = false;
 try {
   const stat = await startStaticServer();
@@ -231,6 +275,9 @@ try {
     const el = document.querySelector('#meetingUrlInput');
     return el && el.value && el.value.length > 10;
   }, null, { timeout: 20000 });
+  // Real readiness before B is allowed in: the local relay subscription is
+  // usable, so B's opening hello cannot be published into a void.
+  await waitRelayReady(pageA, 'A');
   const meetingUrl = (await pageA.inputValue('#meetingUrlInput')).replace(/([^?#]+)#/, '$1?embed=1#');
   if (!meetingUrl) throw new Error('A: meetingUrlInput empty after #startPushBtn');
   log('setup', 'A entered room; meeting link obtained');
@@ -239,6 +286,9 @@ try {
   await showRoomMedia(pageA);
   await pageA.waitForSelector('#btnStartCam', { state: 'visible', timeout: 30000 });
   await pageA.click('#btnStartCam');
+  // Capture readiness: the camera must deliver a frame BEFORE B joins; a
+  // merely clicked button would let the later loss assertions race capture.
+  await waitLocalCamera(pageA, 'A');
   await openRoomDetails(pageA);
   await pageA.fill('#displayNameInput', A_NAME);
   await pageA.click('#displayNameSaveBtn');
@@ -280,7 +330,17 @@ try {
   await showRoomMedia(pageB);
   await pageB.waitForSelector('#btnStartCam', { state: 'visible', timeout: 30000 });
   await pageB.click('#btnStartCam');
-  log('join', 'B opened meeting link after A saved ID; B camera on');
+  // The dropped display-name/device-info only proves the retry path once the
+  // pair's real ctrl channel is open; gate on that (and A's remote media)
+  // instead of asserting into a never-established session. All four are
+  // independent once B's camera starts, so they run concurrently.
+  await Promise.all([
+    waitLocalCamera(pageB, 'B'),
+    waitCtrlOpen(pageA, 'A'),
+    waitCtrlOpen(pageB, 'B'),
+    waitRemoteMedia(pageB, 'B'),
+  ]);
+  log('join', 'B opened meeting link after A saved ID; B camera on; ctrl pair and remote media ready');
 
   // B's remote tile for A must show A's ID promptly — A never re-saves and
   // no ICE reconnect is forced; recovery must come from ctrl sync alone.
@@ -297,7 +357,10 @@ try {
   const first = await waitLabel(pageB, A_NAME);
   const dropState = await pageA.evaluate(() => ({ sends: window.__dnSends || 0, dropped: window.__dnDropped || 0 })).catch(() => null);
   log('assert', `B remote labels include A ID: ${first.ok}; A display-name sends=${dropState ? dropState.sends : '?'} dropped=${dropState ? dropState.dropped : '?'}`);
-  if (!first.ok) throw new Error('late-join: B never saw A saved custom ID on remote tile; last labels=' + JSON.stringify(first.labels));
+  if (!first.ok) {
+    const diag = { A: await pairDiag(pageA), B: await pairDiag(pageB) };
+    throw new Error('late-join: B never saw A saved custom ID on remote tile; last labels=' + JSON.stringify(first.labels) + ' diag=' + JSON.stringify(diag));
+  }
   if (!dropState || dropState.dropped !== 1) throw new Error('late-join: expected exactly 1 dropped initial display-name, got ' + JSON.stringify(dropState));
   if (dropState.sends < 2) throw new Error('late-join: expected a retry/request-driven resend after the drop, sends=' + dropState.sends);
   log('PASS', 'late joiner B shows A pre-saved ID despite dropped first send (ctrl request/retry sync)');
