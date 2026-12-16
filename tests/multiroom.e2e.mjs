@@ -12,7 +12,8 @@
 //      for the visible room), chat timelines do not cross.
 //   4. While viewing B, remote A sends: the A sidebar row shows unread,
 //      the message is NOT rendered in B's timeline; switching to A clears
-//      the unread badge and shows the message exactly once.
+//      the unread badge, shows the message exactly once, marks it with
+//      .chat-unread-divider, and a [data-chat-reply] reply arrives quoted.
 //   5. Independent leave: leave B only (per-room control). Peer B sees the
 //      leave, B's row REMAINS saved with data-live="false" (rejoin by
 //      clicking it), A is unaffected and still exchanges chat both
@@ -170,6 +171,30 @@ async function sendChat(view, text, label) {
   await view.locator('#chatInput').fill(text);
   await view.locator('#chatSendBtn').click();
   await waitForChatText(view, text, `${label} (own render)`);
+}
+
+async function waitForQuoteContaining(view, needle, label) {
+  await view.waitForFunction((n) =>
+    Array.from(document.querySelectorAll('#chatList .chat-msg .chat-quote'))
+      .some((el) => (el.textContent || '').includes(n)), needle, { timeout: 30000 })
+    .catch(() => { throw new Error(`${label}: peer reply quote containing "${needle}" never arrived`); });
+}
+
+async function assertUnreadDividerBefore(view, text, label) {
+  const placed = await view.evaluate((needle) => {
+    const msgs = Array.from(document.querySelectorAll('#chatList .chat-msg'));
+    const shallow = (el) => ({ top: el.getBoundingClientRect().top, bottom: el.getBoundingClientRect().bottom });
+    for (const d of document.querySelectorAll('#chatList .chat-unread-divider')) {
+      const db = shallow(d);
+      if (db.bottom <= 0) continue;
+      // First unread message after the divider must be `text`, divider on/above it.
+      const after = msgs.find((m) => shallow(m).top >= db.bottom - 1
+        && (m.querySelector('.chat-text')?.textContent || '') === needle);
+      if (after) return true;
+    }
+    return false;
+  }, text);
+  assert(placed, `${label}: .chat-unread-divider not placed before first unread "${text}"`);
 }
 
 async function waitForLive(view, label) {
@@ -389,6 +414,7 @@ const MSG = {
   aLocal: `mroom-A-from-local-${TOKEN}`,
   aRemote: `mroom-A-from-remote-${TOKEN}`,
   aBgWhileViewingB: `mroom-A-bg-while-viewing-B-${TOKEN}`,
+  aReply: `mroom-A-reply-to-bg-${TOKEN}`,
   aAfterLeaveB: `mroom-A-after-leave-B-${TOKEN}`,
   bLocal: `mroom-B-from-local-${TOKEN}`,
   bRemote: `mroom-B-from-remote-${TOKEN}`,
@@ -508,6 +534,24 @@ try {
   await assertChatAbsent(viewB, MSG.aBgWhileViewingB, 'B view while A receives in background');
   console.log(`[unread] A row unread=${await unreadOf(local, ROOM_A)} while viewing B; B timeline clean`);
   await switchVisible(local, ROOM_A, 'switch to A to read background message');
+  {
+    const viewA4 = await roomView(local, ROOM_A, 'frame A');
+    await viewA4.waitForSelector('.chat-unread-divider', { timeout: 30000 });
+    await assertUnreadDividerBefore(viewA4, MSG.aBgWhileViewingB, 'unread divider on return');
+    console.log('[unread-divider] divider before first unread on return');
+    // Reply via the per-bubble button to the background message; peer gets it quoted.
+    await viewA4.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+    await sendChat(remoteAView, MSG.aBgWhileViewingB + '-peerping', 'A peer ping for reply');
+    await waitForChatText(viewA4, MSG.aBgWhileViewingB + '-peerping', 'peer ping in A');
+    await viewA4.locator('#chatList .chat-msg').filter({ hasText: MSG.aBgWhileViewingB + '-peerping' }).locator('[data-chat-reply]').click();
+    await viewA4.locator('#chatReplyBar').waitFor({ state: 'visible', timeout: 30000 });
+    await viewA4.locator('#chatInput').fill(MSG.aReply);
+    await viewA4.locator('#chatSendBtn').click();
+    await waitForChatText(viewA4, MSG.aReply, 'A reply own render');
+    await waitForChatText(remoteAView, MSG.aReply, 'A reply received by peer');
+    await waitForQuoteContaining(remoteAView, MSG.aBgWhileViewingB + '-peerping', 'peer reply quote');
+    console.log('[reply] peer received quoted reply via [data-chat-reply]');
+  }
   await waitForChatText(await roomView(local, ROOM_A, 'frame A'), MSG.aBgWhileViewingB, 'A background message shown on switch');
   const aTexts = await chatTextsOf(await roomView(local, ROOM_A, 'frame A'));
   assert(aTexts.filter((t) => t === MSG.aBgWhileViewingB).length === 1,

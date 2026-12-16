@@ -65,6 +65,12 @@
 //      clears on send; in-room search (#chatSearch*) highlights 2 hits,
 //      next/prev/Enter/Shift+Enter/Escape, no-results = 0 highlights, and
 //      highlights follow deletes.
+//  24. New chat controls in the real shell: [data-pin-room-id] pin persists
+//      + pinned-first reorder and unpin restores order; right-click /
+//      long-press / Escape #chatContextMenu (reply|copy|delete); reply via
+//      [data-chat-reply] + #chatReplyBar/#chatReplyCancel, .chat-quote
+//      survives reload and goes missing after source deletion;
+//      .chat-date-divider separates days, .chat-unread-divider marks return.
 //
 // Local only: 127.0.0.1 static server, offsite requests blocked, no signaling
 // endpoint is contacted (manual rooms are used where a room is needed).
@@ -490,7 +496,11 @@ async function testHoverReveals() {
     return { focused: document.activeElement === exit, clean: document.body.classList.contains('obs-clean') };
   });
   assert(hud.clean && hud.focused, 'OBS clean exit not focusable');
-  await page.waitForTimeout(250); // opacity transition is 0.2s
+  // Wait for the 0.2s fade to actually reach visible opacity, not a fixed sample.
+  await page.bringToFront();
+  await page.waitForFunction(() =>
+    Number.parseFloat(getComputedStyle(document.querySelector('.stage-hud')).opacity) > 0.5,
+    null, { timeout: 5000 }).catch(() => {});
   const opacity = await page.evaluate(() => getComputedStyle(document.querySelector('.stage-hud')).opacity);
   assert(Number.parseFloat(opacity) > 0.5, `OBS HUD stayed hidden on focus (opacity ${opacity})`);
 
@@ -1477,6 +1487,194 @@ async function testShellDraftAndRoomSearch() {
   await context.close();
 }
 
+
+async function testShellPinContextReplyDividers() {
+  const roomA = 'ui-ctl-push-aa-firstroom';
+  const roomB = 'ui-ctl-file-bb-secondroom';
+  const { context, page } = await openPage({
+    hash: `#file=${encodeURIComponent(roomA)}&signal=manual`,
+  });
+  context.on('dialog', (d) => d.accept()); // delete confirms fire inside room frames
+  const stubClip = (view) => view.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+      writeText: async (t) => { window.__clip = String(t); },
+      readText: async () => window.__clip || '',
+    } });
+  });
+  const frameOf = async (room) => {
+    await roomFrameOf(page, room);
+    const handle = await page.locator(`iframe[data-room-frame][data-room-id="${room}"]`).elementHandle();
+    const frame = handle ? await handle.contentFrame() : null;
+    assert(frame, `no content frame for ${room}`);
+    return frame;
+  };
+  const switchTo = async (room) => {
+    await page.locator(`.conversation-row[data-room-id="${room}"] .conversation-item`).click();
+    await page.waitForFunction((r) => document.querySelector('.conversation-item[aria-current="true"]')?.getAttribute('data-room-id') === r, room, { timeout: 15000 });
+  };
+  const rowOrder = () => page.evaluate(() =>
+    Array.from(document.querySelectorAll('#conversationList .conversation-row')).map((el) => el.getAttribute('data-room-id')));
+  await page.waitForFunction(() => document.querySelectorAll('#conversationList .conversation-row').length >= 1);
+  await frameOf(roomA);
+  await page.evaluate((h) => { location.hash = h; }, `#push=${encodeURIComponent(roomB)}&signal=manual`);
+  await page.waitForFunction((r) => !!document.querySelector(`.conversation-row[data-room-id="${r}"]`), roomB, { timeout: 15000 });
+  await frameOf(roomB);
+  await switchTo(roomA);
+
+  // Pin: pin B (non-first) -> pinned-first, aria-pressed, persists reload;
+  // unpin -> stored (time) order restored, still no switch of visible room.
+  const beforeOrder = await rowOrder();
+  assert(beforeOrder.includes(roomA) && beforeOrder[beforeOrder.length - 1] === roomA,
+    `setup: roomA should start last (pin target): ${beforeOrder.join(',')}`);
+  await page.locator(`[data-pin-room-id="${roomA}"]`).click();
+  await page.waitForFunction((r) => {
+    const rows = Array.from(document.querySelectorAll('#conversationList .conversation-row'));
+    return rows[0]?.getAttribute('data-room-id') === r
+      && document.querySelector(`[data-pin-room-id="${r}"]`)?.getAttribute('aria-pressed') === 'true';
+  }, roomA, { timeout: 15000 });
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForFunction(() => document.querySelectorAll('#conversationList .conversation-row').length >= 2);
+  await page.waitForFunction((r) => document.querySelector(`[data-pin-room-id="${r}"]`)?.getAttribute('aria-pressed') === 'true', roomA, { timeout: 15000 });
+  const pinnedFirst = await page.evaluate(() =>
+    Array.from(document.querySelectorAll('#conversationList .conversation-row')).map((el) => el.getAttribute('data-room-id')));
+  assert(pinnedFirst[0] === roomA, `pinned room not first after reload: ${pinnedFirst.join(',')}`);
+  await page.locator(`[data-pin-room-id="${roomA}"]`).click();
+  await page.waitForFunction((r) => document.querySelector(`[data-pin-room-id="${r}"]`)?.getAttribute('aria-pressed') === 'false', roomA, { timeout: 15000 });
+  assert((await rowOrder())[0] === roomB, 'unpin did not restore stored order');
+  const viewA2 = await frameOf(roomA);
+  await stubClip(viewA2);
+  await switchTo(roomA);
+
+  // Seed messages in A (visible), then exercise menu/reply/quote/dividers there.
+  const sendA = async (text) => {
+    await viewA2.locator('#chatInput').fill(text);
+    await viewA2.locator('#chatSendBtn').click();
+    await viewA2.waitForFunction((t) =>
+      Array.from(document.querySelectorAll('#chatList .chat-msg .chat-text')).some((el) => (el.textContent || '') === t),
+      text, { timeout: 15000 });
+  };
+  await sendA('ctl-original-one');
+  await sendA('ctl-second-msg');
+  await viewA2.waitForSelector('.chat-date-divider', { timeout: 15000 });
+  const msgOf = (text) => viewA2.locator('#chatList .chat-msg').filter({ hasText: text });
+
+  // Right-click menu: copy writes the message text; Escape closes.
+  await msgOf('ctl-original-one').click({ button: 'right' });
+  await viewA2.locator('#chatContextMenu').waitFor({ state: 'visible', timeout: 15000 });
+  await viewA2.locator('#chatContextMenu [data-chat-action="copy"]').click();
+  await viewA2.waitForFunction(() => window.__clip === 'ctl-original-one', null, { timeout: 15000 });
+  const clipboard = await viewA2.evaluate(() => window.__clip || '');
+  assert(clipboard === 'ctl-original-one', `copy did not write message text: "${clipboard}"`);
+  await msgOf('ctl-original-one').click({ button: 'right' });
+  await viewA2.locator('#chatContextMenu').waitFor({ state: 'visible', timeout: 15000 });
+  await page.keyboard.press('Escape');
+  await viewA2.locator('#chatContextMenu').waitFor({ state: 'hidden', timeout: 15000 });
+
+  // Reply via menu, cancel via bar, then reply again and send: quote shown.
+  await msgOf('ctl-original-one').click({ button: 'right' });
+  await viewA2.locator('#chatContextMenu [data-chat-action="reply"]').click();
+  await viewA2.locator('#chatReplyBar').waitFor({ state: 'visible', timeout: 15000 });
+  assert((await viewA2.locator('#chatReplyExcerpt').innerText()).includes('ctl-original-one'), 'reply bar excerpt missing original');
+  await viewA2.locator('#chatReplyCancel').click();
+  await viewA2.locator('#chatReplyBar').waitFor({ state: 'hidden', timeout: 15000 });
+  await msgOf('ctl-original-one').locator('[data-chat-reply]').click();
+  await viewA2.locator('#chatReplyBar').waitFor({ state: 'visible', timeout: 15000 });
+  await viewA2.locator('#chatInput').fill('ctl-reply-body');
+  await viewA2.locator('#chatSendBtn').click();
+  await viewA2.waitForFunction(() => {
+    const reply = Array.from(document.querySelectorAll('#chatList .chat-msg'))
+      .find((el) => (el.querySelector('.chat-text')?.textContent || '') === 'ctl-reply-body');
+    return !!reply && !!reply.querySelector('.chat-quote')
+      && (reply.querySelector('.chat-quote-excerpt')?.textContent || '').includes('ctl-original-one');
+  }, null, { timeout: 15000 });
+  await viewA2.locator('#chatReplyBar').waitFor({ state: 'hidden', timeout: 15000 });
+
+  // Touch long-press: dispatched touchstart held past the 500ms timer. The
+  // listener only reads touches[0].clientX/Y + target.closest, so a plain
+  // bubbling Event with assigned touches works (Touch ctor/createTouch gone).
+  await viewA2.evaluate(() => {
+    const msg = Array.from(document.querySelectorAll('#chatList .chat-msg'))
+      .find((el) => (el.querySelector('.chat-text')?.textContent || '') === 'ctl-second-msg');
+    msg.scrollIntoView({ block: 'center' });
+    const r = msg.getBoundingClientRect();
+    const touch = { identifier: 1, target: msg, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+    const fire = (type, touches) => {
+      const ev = new Event(type, { bubbles: true, cancelable: true });
+      ev.touches = touches; ev.targetTouches = touches; ev.changedTouches = touches;
+      msg.dispatchEvent(ev);
+    };
+    fire('touchstart', [touch]);
+    window.__ctlTouch = { msg, touch, fire };
+  });
+  await viewA2.locator('#chatContextMenu').waitFor({ state: 'visible', timeout: 15000 });
+  await viewA2.evaluate(() => { window.__ctlTouch.fire('touchend', []); });
+  await viewA2.locator('#chatContextMenu [data-chat-action="copy"]').click();
+  await viewA2.waitForFunction(() => window.__clip === 'ctl-second-msg', null, { timeout: 15000 });
+
+  // Quote persists reload; deleting the source flips it to missing.
+  await page.reload({ waitUntil: 'load' });
+  const viewA3 = await frameOf(roomA);
+  await stubClip(viewA3);
+  await viewA3.waitForFunction(() => {
+    const reply = Array.from(document.querySelectorAll('#chatList .chat-msg'))
+      .find((el) => (el.querySelector('.chat-text')?.textContent || '') === 'ctl-reply-body');
+    return !!reply && !!reply.querySelector('.chat-quote:not(.is-missing)')
+      && (reply.querySelector('.chat-quote-excerpt')?.textContent || '').includes('ctl-original-one');
+  }, null, { timeout: 15000 });
+  await viewA3.locator('#chatList .chat-msg').filter({ has: viewA3.locator('.chat-text', { hasText: /^ctl-original-one$/ }) }).locator('[data-chat-del]').click();
+  await viewA3.waitForFunction(() => {
+    const reply = Array.from(document.querySelectorAll('#chatList .chat-msg'))
+      .find((el) => (el.querySelector('.chat-text')?.textContent || '') === 'ctl-reply-body');
+    return !!reply && !!reply.querySelector('.chat-quote.is-missing');
+  }, null, { timeout: 15000 });
+  await viewA3.waitForSelector('.chat-date-divider', { timeout: 15000 });
+
+  // Hidden self-send must NOT mark an unread divider on return (peer traffic
+  // is the positive case, covered in multiroom). After reload only the
+  // outer-URL room (A) auto-joins; B joins on row click.
+  await page.waitForFunction((r) => !!document.querySelector(`.conversation-row[data-room-id="${r}"]`), roomB, { timeout: 15000 });
+  await switchTo(roomB);
+  const viewB3 = await frameOf(roomB);
+  await viewB3.locator('#chatInput').fill('ctl-bg-seed-b');
+  await viewB3.locator('#chatSendBtn').click();
+  await viewB3.waitForFunction(() =>
+    Array.from(document.querySelectorAll('#chatList .chat-msg .chat-text')).some((el) => (el.textContent || '') === 'ctl-bg-seed-b'),
+    null, { timeout: 15000 });
+  await switchTo(roomA);
+  await page.waitForFunction((r) =>
+    document.querySelector(`iframe[data-room-frame][data-room-id="${r}"]`)?.getAttribute('aria-hidden') === 'true',
+    roomB, { timeout: 15000 });
+  // Background traffic into B's hidden frame (own send still appends there).
+  await viewB3.evaluate(() => {
+    const ta = document.getElementById('chatInput');
+    ta.value = 'ctl-bg-for-b';
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    document.getElementById('chatSendBtn').click();
+  });
+  await viewB3.waitForFunction(() =>
+  Array.from(document.querySelectorAll('#chatList .chat-msg .chat-text')).some((el) => (el.textContent || '') === 'ctl-bg-for-b'),
+    null, { timeout: 15000 });
+  await switchTo(roomB);
+  // Message is present and the frame is the visible one before asserting absence.
+  await viewB3.waitForFunction(() =>
+    Array.from(document.querySelectorAll('#chatList .chat-msg .chat-text')).some((el) => (el.textContent || '') === 'ctl-bg-for-b'),
+    null, { timeout: 15000 });
+  await page.waitForFunction((r) =>
+    document.querySelector(`iframe[data-room-frame][data-room-id="${r}"]`)?.getAttribute('aria-hidden') === 'false'
+    && document.querySelector('.conversation-item[aria-current="true"]')?.getAttribute('data-room-id') === r,
+    roomB, { timeout: 15000 });
+  assert(await viewB3.locator('.chat-unread-divider').count() === 0, 'hidden self-send caused an unread divider on return to B');
+  await switchTo(roomA);
+  // Menu delete: right-click -> delete removes the message.
+  await viewA3.locator('#chatList .chat-msg').filter({ hasText: 'ctl-second-msg' }).click({ button: 'right' });
+  await viewA3.locator('#chatContextMenu').waitFor({ state: 'visible', timeout: 15000 });
+  await viewA3.locator('#chatContextMenu [data-chat-action="delete"]').click();
+  await viewA3.waitForFunction(() =>
+    !Array.from(document.querySelectorAll('#chatList .chat-msg .chat-text')).some((el) => (el.textContent || '') === 'ctl-second-msg'),
+    null, { timeout: 15000 });
+  await context.close();
+}
+
 async function testRoomMediaToggle() {
   for (const [hash, defaultOpen] of [[ROOM_HASH, false], ['?embed=1#view=ui-media-room&signal=manual', true]]) {
     const { context, page } = await openPage({ hash });
@@ -1536,6 +1734,7 @@ async function main() {
     ['shell resize regression', () => testShellResizeRegression()],
     ['shell search/preview/composer', () => testShellSearchPreviewComposer()],
     ['shell draft + room search', () => testShellDraftAndRoomSearch()],
+    ['shell pin/context/reply/dividers', () => testShellPinContextReplyDividers()],
     ['room media toggle', () => testRoomMediaToggle()],
     ['same-room mode switch + locale', () => testSameRoomModeSwitchAndLocale()],
     ['scroll position preserved', () => testScrollPositionPreserved()],

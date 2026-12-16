@@ -323,6 +323,14 @@
           <span data-i18n="conversation.jump.latest">有新消息 · 回到底部</span>
         </button>
 
+        <div class="chat-reply-bar hidden" id="chatReplyBar" role="status" aria-live="polite">
+          <div class="chat-reply-info">
+            <span class="chat-reply-author" id="chatReplyAuthor"></span>
+            <span class="chat-reply-excerpt" id="chatReplyExcerpt"></span>
+          </div>
+          <button type="button" class="btn btn-sm chat-reply-cancel" id="chatReplyCancel" data-i18n-title="chat.reply.cancel" title="取消回复" data-i18n-aria-label="chat.reply.cancel" aria-label="取消回复">×</button>
+        </div>
+
         <form class="chat-composer" id="chatComposer">
           <div class="chat-composer-box chat-composer-row">
             <button class="btn btn-sm btn-icon" type="button" id="chatAttachBtn" data-i18n-title="chat.attach" title="附加文件" data-i18n-aria-label="chat.attach" aria-label="附加文件"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
@@ -345,6 +353,11 @@
           </div>
         </details>
         <div id="voiceAudioWrap" class="hidden" aria-hidden="true"></div>
+      </div>
+      <div class="chat-context-menu hidden" id="chatContextMenu" role="menu" aria-label="消息菜单">
+        <button type="button" role="menuitem" class="chat-context-item" data-chat-action="reply" data-i18n="chat.reply">回复</button>
+        <button type="button" role="menuitem" class="chat-context-item" data-chat-action="copy" data-i18n="chat.copy">复制</button>
+        <button type="button" role="menuitem" class="chat-context-item chat-context-danger" data-chat-action="delete" data-i18n="chat.delete.menu">删除</button>
       </div>
     </section>
 

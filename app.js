@@ -166,7 +166,7 @@ import {
         // details drawer, mobile pane and the saved-room list (localStorage;
         // only the ACTIVE entry feeds signaling/media/chat state).
         roomUi: {
-          mediaVisible: false, mediaUserChoice: false, detailsOpen: false,
+          mediaVisible: false, mediaUserChoice: false, detailsOpen: false, chatReply: null,
           mobilePane: 'chat', recentRooms: [], unread: 0, searchQuery: '',
         // In-room chat find: purely local and never persisted. mediaHidden
         // remembers a media pane this search hid so closing restores it.
@@ -176,6 +176,9 @@ import {
         // A fresh framed instance starts hidden; the parent's VISIBLE message
         // wins. A top-level ?embed=1 page is visible.
         shellVisible: !embedFramed, shellUnread: 0,
+        // Unread divider boundary for this frame's timeline: the first
+        // record appended while hidden (pending), moved to shown on return.
+        chatUnreadPending: null, chatUnreadShown: null,
         },
         // Multi-room shell (parent tab only): roomId -> { iframe, mode,
         // signal, live, ready, unread }, plus the visible room. Never used
@@ -357,9 +360,14 @@ import {
         chatComposer: $('chatComposer'),
         chatInput: $('chatInput'),
         chatSendBtn: $('chatSendBtn'),
+        chatReplyBar: $('chatReplyBar'),
+        chatReplyAuthor: $('chatReplyAuthor'),
+        chatReplyExcerpt: $('chatReplyExcerpt'),
+        chatReplyCancel: $('chatReplyCancel'),
         chatAttachBtn: $('chatAttachBtn'),
         chatFileInput: $('chatFileInput'),
         chatClearBtn: $('chatClearBtn'),
+        chatContextMenu: $('chatContextMenu'),
         chatStatus: $('chatStatus'),
         chatPeerStatus: $('chatPeerStatus'),
         btnVoiceJoin: $('btnVoiceJoin'),
@@ -3139,6 +3147,7 @@ import {
           if (!name || session.incomingFiles.has(seq)) return false;
           const senderName = sanitizeChatName(msg.senderName);
           const ts = Number.isSafeInteger(msg.ts) && msg.ts > 0 ? msg.ts : Date.now();
+          const replyTo = sanitizeChatReplyTo(msg.replyTo);
           const isHistoryReplay = msg.hist === true;
           // Validated durable attachment id, computed once: chatAid feeds
           // the live-card linkage; histAid makes the SAME id visible to the
@@ -3237,6 +3246,7 @@ import {
               ts,
               kind: 'file',
               file: { transferId: tObj.id, aid: tObj.chatAid || '', name: tObj.name, size: tObj.size, mime: tObj.mime },
+              replyTo,
               mine: false,
               read: false,
             });
@@ -3491,7 +3501,7 @@ import {
             file,
             chatCtx: opts?.chat ? state.chatRoomCtx : null,
             epoch: state.roomEpoch,
-            ...(opts && opts.chat ? { chat: true, chatAid: (opts.aidList && opts.aidList[fi]) || '', chatCaption: opts.caption || '', chatSenderName: opts.senderName || '', chatTs: Date.now() } : {})
+            ...(opts && opts.chat ? { chat: true, chatAid: (opts.aidList && opts.aidList[fi]) || '', chatCaption: opts.caption || '', chatSenderName: opts.senderName || '', chatTs: Date.now(), chatReplyTo: sanitizeChatReplyTo(opts.replyTo) } : {})
           };
           state.transfers.set(id, tObj);
           state.sendQueue.push(tObj);
@@ -3559,7 +3569,7 @@ import {
           size: tObj.size,
           mime: tObj.mime,
           totalChunks: tObj.totalChunks,
-          ...(tObj.chat ? { chat: true, aid: tObj.chatAid || '', caption: tObj.chatCaption, senderName: tObj.chatSenderName || '', ts: tObj.chatTs || Date.now() } : {})
+          ...(tObj.chat ? { chat: true, aid: tObj.chatAid || '', caption: tObj.chatCaption, senderName: tObj.chatSenderName || '', ts: tObj.chatTs || Date.now(), ...(tObj.chatReplyTo ? { replyTo: tObj.chatReplyTo } : {}) } : {})
         });
         const abortMsg = JSON.stringify({ type: 'file-abort', seq: tObj.seq, id: tObj.id });
 
@@ -3797,7 +3807,9 @@ import {
       // Protocol (ctrl JSON, per-pair):
       //   chat-hello     {type, voice:true, voiceState:'live'|'muted'|'off'}
       //   chat-message   {type, v:1, id, from, name, text, ts, kind:'text'|'file',
-      //                   file:{name,size,mime}|null}   (transferId is receiver-local, never sent)
+      //                   file:{name,size,mime}|null, replyTo:id}
+      //                   (transferId is receiver-local, never sent; replyTo is the
+      //                   original stable record id, never quoted text)
       //   voice-state    {type, state:'live'|'muted'|'off'}
       //   voice-offer/-answer/-ice {type, sdp|candidate}  (voicePc negotiation)
       //   voice-stop     {type}  (peer left voice; receiver tears down its voicePc)
@@ -3819,6 +3831,12 @@ import {
       // chat record keyed by the receiver-local transfer id (never remote id)
       // and suppresses auto-download for it.
       const CHAT_COOKIE_NAME = 'v_donz_si_chat_v2';
+
+      // Optional reply reference: the ORIGINAL stable record id only, never
+      // quoted text, so a deleted source stays a reference, not content.
+      function sanitizeChatReplyTo(raw) {
+        return typeof raw === 'string' && raw && raw.length <= 80 && /^[A-Za-z0-9_.:-]+$/.test(raw) ? raw : null;
+      }
 
       function sanitizeChatText(raw) {
         if (typeof raw !== 'string') return '';
@@ -3926,6 +3944,44 @@ import {
         els.chatEmpty = empty;
         return empty;
       }
+      // ---------- timeline dividers (derived from visible records) ----------
+      function chatDateKey(ts) {
+        const d = new Date(ts || Date.now());
+        return Number.isFinite(d.getTime()) ? d.getFullYear() + '-' + d.getMonth() + '-' + d.getDate() : '';
+      }
+      function chatDateDividerLabel(ts) {
+        const d = new Date(ts || Date.now());
+        if (!Number.isFinite(d.getTime())) return '';
+        const startOfDay = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+        const dayDiff = Math.round((startOfDay(new Date()) - startOfDay(d)) / 86400000);
+        if (dayDiff === 0) return t('chat.date.today');
+        if (dayDiff === 1) return t('chat.date.yesterday');
+        try {
+          const opts = { month: 'numeric', day: 'numeric' };
+          if (d.getFullYear() !== new Date().getFullYear()) opts.year = 'numeric';
+          return new Intl.DateTimeFormat(window.VDonzI18n.getLanguage(), opts).format(d);
+        } catch (_) { return d.toLocaleDateString(); }
+      }
+      function chatDateDividerElement(ts) {
+        const el = document.createElement('div');
+        el.className = 'chat-date-divider';
+        el.textContent = chatDateDividerLabel(ts);
+        return el;
+      }
+      function chatUnreadDividerElement() {
+        const el = document.createElement('div');
+        el.className = 'chat-unread-divider';
+        el.textContent = t('chat.unread.divider');
+        return el;
+      }
+      function chatUnreadBoundaryRecord() {
+        const b = state.roomUi.chatUnreadShown || state.roomUi.chatUnreadPending;
+        if (!b) return null;
+        // By id first; if that record was deleted/evicted, the next record
+        // at/after its timestamp becomes the first unread.
+        return state.chatRecords.find((r) => r && r.id === b.id)
+          || state.chatRecords.find((r) => r && (Number(r.ts) || 0) >= b.ts) || null;
+      }
       function renderChatMessages() {
         const list = els.chatList;
         if (!list) return;
@@ -3937,7 +3993,14 @@ import {
         const fromBottom = list.scrollHeight - list.scrollTop - list.clientHeight;
         list.replaceChildren();
         ensureChatEmptyElement();
-        for (const rec of state.chatRecords) list.appendChild(chatRecordElement(rec));
+        const unreadBoundaryRec = chatUnreadBoundaryRecord();
+        let prevRec = null;
+        for (const rec of state.chatRecords) {
+          if (!prevRec || chatDateKey(prevRec.ts) !== chatDateKey(rec.ts)) list.appendChild(chatDateDividerElement(rec.ts));
+          if (unreadBoundaryRec && rec === unreadBoundaryRec) list.appendChild(chatUnreadDividerElement());
+          list.appendChild(chatRecordElement(rec));
+          prevRec = rec;
+        }
         if (nearBottom) list.scrollTop = list.scrollHeight;
         else list.scrollTop = Math.max(0, list.scrollHeight - list.clientHeight - fromBottom);
         updateChatEmptyState();
@@ -4090,6 +4153,31 @@ import {
         del.textContent = '×';
         head.appendChild(del);
         wrap.appendChild(head);
+        // Reply reference: the target is resolved locally from the id, so a
+        // deleted/missing original shows a fallback label instead of stale
+        // quoted text (nothing is ever copied into the record).
+        if (rec.replyTo) {
+          const original = state.chatRecords.find((r) => r && r.id === rec.replyTo) || null;
+          const quote = document.createElement('button');
+          quote.type = 'button';
+          quote.className = 'chat-quote' + (original ? '' : ' is-missing');
+          quote.dataset.chatQuote = rec.replyTo;
+          const qAuthor = document.createElement('span');
+          qAuthor.className = 'chat-quote-author';
+          qAuthor.textContent = original
+            ? (original.mine ? t('chat.you') : (original.name || ('…' + original.fromShort)))
+            : t('chat.reply.missing');
+          const qExcerpt = document.createElement('span');
+          qExcerpt.className = 'chat-quote-excerpt';
+          qExcerpt.textContent = original
+            ? truncateText(original.kind === 'file' && original.file
+              ? t('conversation.preview.file', { name: original.file.name })
+              : (original.text || ''), 60)
+            : '';
+          quote.appendChild(qAuthor);
+          if (qExcerpt.textContent) quote.appendChild(qExcerpt);
+          wrap.appendChild(quote);
+        }
         const textEl = document.createElement('div');
         textEl.className = 'chat-text';
         textEl.textContent = rec.text || '';
@@ -4112,6 +4200,16 @@ import {
           row.appendChild(meta); row.appendChild(status); row.appendChild(btn);
           wrap.appendChild(row);
         }
+        // Per-bubble reply entry point (the hover/context menu owns its own UI
+        // and only calls beginChatReply with this record id).
+        const replyBtn = document.createElement('button');
+        replyBtn.type = 'button';
+        replyBtn.className = 'chat-reply-btn';
+        replyBtn.dataset.chatReply = rec.id;
+        replyBtn.setAttribute('aria-label', t('chat.reply.aria'));
+        replyBtn.title = t('chat.reply');
+        replyBtn.textContent = '↩';
+        head.insertBefore(replyBtn, del);
         return wrap;
       }
       // Chat-file card state. Two independent truths:
@@ -4310,20 +4408,29 @@ import {
         if (chatRecordExcluded(rec)) return false;
         if (state.chatSeen.has(rec.id)) return false;
         state.chatSeen.add(rec.id);
+        const prevRec = state.chatRecords[state.chatRecords.length - 1] || null;
         state.chatRecords.push(rec);
         // Embed frames: a peer record appended while the room is hidden is
-        // unread. History replay on join fills the same list, so only records
-        // arriving after the load settles count; own messages never count.
-        // Replayed history records are marked read and never count, so a
-        // live message arriving during a sync session still counts as unread.
+        // unread (badge + divider share this predicate). History replay on
+        // join fills the same list, so only records arriving after the load
+        // settles count; own messages and already-read replayed records
+        // never count.
         const chatCtx = state.chatRoomCtx;
-        if (!rec.mine && rec.read !== true && embedMode
-          && !state.roomUi.shellVisible && !(chatCtx && chatCtx.loading)) embedCountUnread();
+        const isHiddenUnread = !rec.mine && rec.read !== true && embedMode
+          && !state.roomUi.shellVisible && !(chatCtx && chatCtx.loading);
+        if (isHiddenUnread) embedCountUnread();
+        let unreadDividerNew = false;
+        if (isHiddenUnread && !state.roomUi.chatUnreadPending) {
+          state.roomUi.chatUnreadPending = { id: rec.id, ts: Number(rec.ts) || 0 };
+          unreadDividerNew = true;
+        }
         const list = els.chatList;
         if (list) {
           // Keep the reusable placeholder attached; updateChatEmptyState()
           // only hides it while records exist.
           const nearBottom = chatNearBottom();
+          if (!prevRec || chatDateKey(prevRec.ts) !== chatDateKey(rec.ts)) list.appendChild(chatDateDividerElement(rec.ts));
+          if (unreadDividerNew) list.appendChild(chatUnreadDividerElement());
           list.appendChild(chatRecordElement(rec));
           if (nearBottom) {
             list.scrollTop = list.scrollHeight;
@@ -4340,7 +4447,17 @@ import {
           if (!dropped) break;
           state.chatSeen.delete(dropped.id);
           const node = list ? list.querySelector('[data-chat-id="' + CSS.escape(dropped.id) + '"]') : null;
-          if (node) node.remove();
+          if (node) {
+            const orphanDivider = node.previousElementSibling && node.previousElementSibling.classList.contains('chat-date-divider')
+              ? node.previousElementSibling : null;
+            node.remove();
+            if (orphanDivider) orphanDivider.remove();
+            const firstMsg = list ? list.querySelector('.chat-msg') : null;
+            const firstRec = state.chatRecords[0];
+            if (firstMsg && firstRec && !(firstMsg.previousElementSibling && firstMsg.previousElementSibling.classList.contains('chat-date-divider'))) {
+              firstMsg.before(chatDateDividerElement(firstRec.ts));
+            }
+          }
           // The record is gone and its card is gone; if its attachment bytes
           // are already durable, the transient Blob/transfer is no longer a
           // download source. Only an exactly-matching durable historical
@@ -4416,9 +4533,9 @@ import {
         // Drop this attachment's failed-restore memo with the record it
         // described; the pending memo is cleaned by the restore's own finally.
         if (rec && rec.file && rec.file.transferId) state.chatRestoreFailed.delete(rec.file.transferId);
-        const node = els.chatList ? els.chatList.querySelector('[data-chat-id="' + CSS.escape(id) + '"]') : null;
-        if (node) node.remove();
-        updateChatEmptyState();
+        // Full re-render (not a bare node removal) so date/unread dividers
+        // re-derive from the remaining visible records.
+        renderChatMessages();
         refreshChatFileCards();
         const ctx = state.chatRoomCtx;
         if (ctx) {
@@ -4466,7 +4583,8 @@ import {
           appendChatRecord({
             id: msg.id, from: msg.from, fromShort: chatPeerShort(msg.from),
             name: sanitizeChatName(msg.name), text: sanitizeChatText(msg.text),
-            ts: msg.ts, kind: 'text', file: null, mine: false, read: false,
+            ts: msg.ts, kind: 'text', file: null, replyTo: sanitizeChatReplyTo(msg.replyTo),
+            mine: false, read: false,
           });
         } catch (_) {}
       }
@@ -5037,7 +5155,8 @@ import {
             return {
               id: rec.id, from: rec.from, fromShort: rec.fromShort || chatPeerShort(rec.from),
               name: rec.name, text: rec.text, ts: rec.ts, kind: 'text',
-              file: null, mine: false, read: true, // replayed records are never the local user's own messages
+              file: null, replyTo: sanitizeChatReplyTo(rec.replyTo),
+              mine: false, read: true, // replayed records are never the local user's own messages
             };
           }
           const aid = rec.file.aid || '';
@@ -5076,6 +5195,7 @@ import {
             id: rec.id, from: rec.from, fromShort: rec.fromShort || chatPeerShort(rec.from),
             name: rec.name, text: rec.text || '', ts: rec.ts, kind: 'file',
             file: { transferId: tObj.id, aid, name: meta.name, size: meta.size, mime: meta.mime },
+            replyTo: sanitizeChatReplyTo(rec.replyTo),
             mine: false, read: true, // replayed records are never the local user's own messages
           };
         } catch (_) { return null; }
@@ -5501,10 +5621,11 @@ import {
 
       // ---------- sending ----------
       function buildChatRecord(text, kind, file) {
+        const replyTo = sanitizeChatReplyTo(state.roomUi.chatReply && state.roomUi.chatReply.id);
         return {
           id: 'c_' + randomString(20), from: state.peerId, fromShort: chatPeerShort(state.peerId),
           name: sanitizeChatName(state.displayName), text: sanitizeChatText(text),
-          ts: Date.now(), kind: kind || 'text', file: file || null, mine: true, read: true,
+          ts: Date.now(), kind: kind || 'text', file: file || null, replyTo, mine: true, read: true,
         };
       }
       function fanOutChatRecord(rec) {
@@ -5513,6 +5634,7 @@ import {
           type: 'chat-message', v: 1, id: rec.id, from: state.peerId,
           name: rec.name || '', text: rec.text || '', ts: rec.ts, kind: rec.kind,
           file: rec.file ? { name: rec.file.name, size: rec.file.size, mime: rec.file.mime } : null,
+          ...(rec.replyTo ? { replyTo: rec.replyTo } : {}),
         });
         for (const se of openCtrlSessions()) {
           try { se.dcCtrl.send(payload); sentTo++; } catch (_) {}
@@ -5543,6 +5665,7 @@ import {
         if (Array.from(raw).length > CHAT_TEXT_MAX_CODEPOINTS) { setChatStatus('chat.too.long', { max: CHAT_TEXT_MAX_CODEPOINTS }); return; }
         const rec = buildChatRecord(text, 'text', null);
         if (!appendChatRecord(rec)) return;
+        cancelChatReply();
         resetChatInput();
         persistChatRecordForSend();
         const n = fanOutChatRecord(rec);
@@ -5579,9 +5702,11 @@ import {
         // One durable aid per attachment, generated BEFORE enqueue so the
         // first file-meta already carries it (lowercase: must pass the
         // ^[a-z0-9_]{8,48}$ receiver validation).
+        const replyTo = sanitizeChatReplyTo(state.roomUi.chatReply && state.roomUi.chatReply.id);
         const created = enqueueFilesForSend(files, {
           chat: true,
           caption, senderName,
+          replyTo,
           aidList: files.map(() => ('a_' + randomString(20)).toLowerCase()),
         });
         (created || []).forEach((tObj) => {
@@ -5590,7 +5715,7 @@ import {
           appendChatRecord(rec);
           persistChatRecordForSend();
         });
-        if (created && created.length) renderTransfers();
+        if (created && created.length) { cancelChatReply(); renderTransfers(); }
         return created;
       }
 
@@ -6529,6 +6654,8 @@ import {
         state.chatRecords = [];
         roomLiveRecords = state.chatRecords;
         state.chatSeen = new Set();
+        state.roomUi.chatUnreadPending = null;
+        state.roomUi.chatUnreadShown = null;
         state.chatRestoreFailed.clear();
         state.chatRestorePending.clear();
         for (const key of Array.from(state.chatSyncOut.keys())) state.chatSyncOut.delete(key);
@@ -6741,6 +6868,7 @@ import {
           id: rec.id, from: rec.from, fromShort: rec.fromShort, name: rec.name,
           text: rec.text, ts: rec.ts, kind: rec.kind,
           file: rec.file ? { aid: rec.file.aid || '', name: rec.file.name, size: rec.file.size, mime: rec.file.mime } : null,
+          replyTo: sanitizeChatReplyTo(rec.replyTo),
           mine: !!rec.mine, read: !!rec.read,
         };
       }
@@ -6765,6 +6893,7 @@ import {
           name: sanitizeChatName(raw.name),
           text: sanitizeChatText(raw.text),
           ts, kind, file,
+          replyTo: sanitizeChatReplyTo(raw.replyTo),
           mine: raw.mine === true || fallbackMine === true,
           read: raw.mine === true ? true : raw.read === true,
         };
@@ -9570,7 +9699,26 @@ import {
         const mode = entry.mode === 'push' || entry.mode === 'view' || entry.mode === 'file' ? entry.mode : 'file';
         const signal = entry.signal === AUTO_METHOD || SIGNAL_METHODS.includes(entry.signal) ? entry.signal : 'tracker';
         const ts = Number.isFinite(entry.ts) && entry.ts > 0 ? entry.ts : 0;
-        return { roomId, mode, signal, ts };
+        // Optional `pinned` (local sidebar only, never synced): entries saved
+        // before pinning existed sanitize to unpinned, so old stored lists
+        // stay valid unchanged.
+        return entry.pinned === true ? { roomId, mode, signal, ts, pinned: true } : { roomId, mode, signal, ts };
+      }
+      // Cap at SAVED_ROOMS_MAX while retaining pinned rooms: pinned entries
+      // (in stored order) survive eviction ahead of unpinned ones.
+      function capSavedRooms(list) {
+        if (!Array.isArray(list) || list.length <= SAVED_ROOMS_MAX) return Array.isArray(list) ? list.slice() : [];
+        const pinnedIdx = [];
+        const restIdx = [];
+        list.forEach((r, i) => (r && r.pinned === true ? pinnedIdx : restIdx).push(i));
+        const keep = new Set(pinnedIdx.slice(0, SAVED_ROOMS_MAX));
+        restIdx.slice(0, SAVED_ROOMS_MAX - keep.size).forEach((i) => keep.add(i));
+        return list.filter((_, i) => keep.has(i));
+      }
+      // Stable pinned-first ordering for the sidebar: relative order inside
+      // each group is the stored (newest-first) order, untouched.
+      function orderPinnedFirst(entries) {
+        return [...entries.filter((r) => r.pinned === true), ...entries.filter((r) => r.pinned !== true)];
       }
       function savedRoomsFromStorage() {
         let raw = null;
@@ -9586,9 +9734,11 @@ import {
           if (!clean || seen.has(clean.roomId)) continue;
           seen.add(clean.roomId);
           out.push(clean);
-          if (out.length >= SAVED_ROOMS_MAX) break;
         }
-        return out;
+        // Read with the same pinned-retaining cap as writes, so a stored
+        // list longer than the cap (written by a newer tab) still surfaces
+        // its pinned rooms here.
+        return capSavedRooms(out);
       }
       function savedRoomEntry(roomId) {
         const id = normalizeRoomToken(roomId);
@@ -9597,7 +9747,7 @@ import {
       // Persist, then adopt in memory. Returns false when the browser refuses
       // storage; the list still updates for this session (never fake success).
       function commitSavedRooms(list) {
-        const capped = list.slice(0, SAVED_ROOMS_MAX);
+        const capped = capSavedRooms(list);
         let stored = true;
         try { localStorage.setItem(SAVED_ROOMS_STORAGE_KEY, JSON.stringify(capped)); } catch (_) { stored = false; }
         state.roomUi.recentRooms = capped;
@@ -9725,6 +9875,25 @@ import {
         if (!stored) { showToast(t('saved.storage.failed'), 'err'); return; }
         if (removed) showToast(t('saved.removed'), 'ok');
       }
+      // Pin/unpin is local-only: it rewrites the stored entry in place (no
+      // reordering of the stored list, no peer/signal traffic). Storage
+      // events carry the change to other tabs of this browser.
+      function toggleSavedRoomPinned(roomId) {
+        const id = normalizeRoomToken(roomId);
+        let pinned = false;
+        let found = false;
+        const stored = mutateSavedRooms((list) => list.map((r) => {
+          if (r.roomId !== id) return r;
+          found = true;
+          pinned = r.pinned !== true;
+          const next = { ...r };
+          if (pinned) next.pinned = true; else delete next.pinned;
+          return next;
+        }));
+        if (!found) return;
+        if (!stored) { showToast(t('saved.storage.failed'), 'err'); return; }
+        showToast(t(pinned ? 'conversation.pin.added' : 'conversation.pin.removed'), 'ok');
+      }
       function savedRoomHash(entry) {
         return `${entry.mode}=${encodeURIComponent(entry.roomId)}&signal=${encodeURIComponent(entry.signal)}`;
       }
@@ -9752,19 +9921,25 @@ import {
         // fight the shell: ordering churn + storage loops), but their own
         // in-memory list still shows the active room and its mode.
         if (embedMode) {
+          const prevEmbed = state.roomUi.recentRooms.find((r) => r.roomId === id);
+          const embedEntry = { roomId: id, mode, signal: state.signalMethod, ts: Date.now() };
+          if (prevEmbed && prevEmbed.pinned === true) embedEntry.pinned = true;
           const list = state.roomUi.recentRooms.filter((r) => r.roomId !== id);
-          list.unshift({ roomId: id, mode, signal: state.signalMethod, ts: Date.now() });
-          state.roomUi.recentRooms = list.slice(0, SAVED_ROOMS_MAX);
+          list.unshift(embedEntry);
+          state.roomUi.recentRooms = capSavedRooms(list);
           renderConversationList();
           return;
         }
         // Entering a room refreshes ITS entry (mode/signal/time) and moves it
         // to the front; other rooms (including ones added by another tab)
-        // stay saved. Persist failures never block room entry.
-        mutateSavedRooms((list) => [
-          { roomId: id, mode, signal: state.signalMethod, ts: Date.now() },
-          ...list.filter((r) => r.roomId !== id),
-        ]);
+        // stay saved. Persist failures never block room entry. A pinned
+        // room keeps its pin when refreshed.
+        mutateSavedRooms((list) => {
+          const prev = list.find((r) => r.roomId === id);
+          const entry = { roomId: id, mode, signal: state.signalMethod, ts: Date.now() };
+          if (prev && prev.pinned === true) entry.pinned = true;
+          return [entry, ...list.filter((r) => r.roomId !== id)];
+        });
       }
       // ---------- multi-room shell (parent tab only; embed frames never run it) ----------
       // One iframe per joined room, each an independent engine instance. The
@@ -10095,7 +10270,22 @@ import {
             // Read on switch: the badge is the parent's, the count is ours.
             state.roomUi.shellUnread = 0;
             embedPost(SHELL_MSG.UNREAD, { count: 0 });
-            scrollChatToLatest();
+            // Returning to the room: the pending unread boundary becomes
+            // the shown divider and is cleared as pending.
+            if (state.roomUi.chatUnreadPending) {
+              state.roomUi.chatUnreadShown = state.roomUi.chatUnreadPending;
+              state.roomUi.chatUnreadPending = null;
+            }
+            renderChatMessages();
+            const unreadEl = els.chatList && els.chatList.querySelector('.chat-unread-divider');
+            if (unreadEl && state.roomUi.chatUnreadShown) {
+              // Land on the first unread instead of skipping many unread.
+              els.chatList.scrollTop = Math.max(0, unreadEl.offsetTop - 8 - els.chatList.clientHeight * 0.25) || unreadEl.offsetTop;
+            } else scrollChatToLatest();
+          } else if (typeof hideChatContextMenu === 'function') {
+            state.roomUi.chatUnreadShown = null;
+            // Hidden by a room switch: no menu (or stale actions) may linger.
+            hideChatContextMenu(false);
           }
           applyShellMediaPolicy();
           updateChatJump();
@@ -10171,13 +10361,15 @@ import {
       // reachable from the sidebar.
       function conversationEntries() {
         const entries = state.roomUi.recentRooms.slice();
-        if (!shellActive()) return entries;
+        if (!shellActive()) return orderPinnedFirst(entries);
         const seen = new Set(entries.map((r) => r.roomId));
         state.shell.rooms.forEach((room, id) => {
           if (room.leaving || seen.has(id)) return;
           entries.push({ roomId: id, mode: room.mode || 'file', signal: room.signal || '', ts: 0 });
         });
-        return entries;
+        // Stable pinned-first: pinned rooms lead in stored order; live-but-
+        // unsaved rooms (never pinned) stay after unpinned saved rooms.
+        return orderPinnedFirst(entries);
       }
       // Matches the FULL room id (not the shortened label) and the preview.
       function matchesConversationSearch(entry, query) {
@@ -10196,7 +10388,8 @@ import {
         const focused = document.activeElement && list.contains(document.activeElement)
           ? document.activeElement : null;
         const focusRowId = focused ? (focused.closest('.conversation-row')?.dataset.roomId || '') : '';
-        const focusAction = !focused ? '' : focused.hasAttribute('data-leave-room-id') ? 'leave'
+        const focusAction = !focused ? '' : focused.hasAttribute('data-pin-room-id') ? 'pin'
+          : focused.hasAttribute('data-leave-room-id') ? 'leave'
           : focused.hasAttribute('data-remove-room-id') ? 'remove'
           : focused.classList.contains('conversation-item') ? 'open' : '';
         list.replaceChildren();
@@ -10234,6 +10427,7 @@ import {
           row.dataset.live = live ? 'true' : 'false';
           row.dataset.unread = room && room.unread > 0 ? String(room.unread) : '';
           row.dataset.draft = room && room.draft ? 'true' : 'false';
+          row.dataset.pinned = entry.pinned === true ? 'true' : 'false';
           row.dataset.preview = conversationPreviewText(room);
           const item = document.createElement('button');
           item.type = 'button';
@@ -10317,13 +10511,31 @@ import {
           remove.textContent = '×';
           actions.appendChild(remove);
           row.appendChild(item);
-          if (shellActive()) row.appendChild(actions);
+          if (shellActive()) {
+            // Compact local pin toggle between the item and its action rail:
+            // a real button, aria-pressed, icon-only apart from its label.
+            // Its own centered column keeps the row height unchanged and it
+            // can never cover the room name inside the item button.
+            const pin = document.createElement('button');
+            pin.type = 'button';
+            pin.className = 'conversation-row-btn conversation-pin-btn';
+            pin.dataset.pinRoomId = entry.roomId;
+            const isPinned = entry.pinned === true;
+            pin.setAttribute('aria-pressed', isPinned ? 'true' : 'false');
+            pin.setAttribute('aria-label', t(isPinned ? 'conversation.pin.remove.aria' : 'conversation.pin.add.aria', { room: shortRoomLabel(entry.roomId) }));
+            pin.title = t(isPinned ? 'conversation.pin.remove' : 'conversation.pin.add');
+            pin.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 17v5"/><path d="M9 3h6l1 7 3 3H5l3-3z"/></svg>';
+            row.appendChild(pin);
+            row.appendChild(actions);
+          }
           list.appendChild(row);
         });
         if (focusRowId && focusAction) {
           const row = Array.from(list.querySelectorAll('.conversation-row'))
             .find((el) => el.dataset.roomId === focusRowId);
-          const target = row && (focusAction === 'leave'
+          const target = row && (focusAction === 'pin'
+            ? row.querySelector('[data-pin-room-id]')
+            : focusAction === 'leave'
             ? row.querySelector('[data-leave-room-id]')
             : focusAction === 'remove'
               ? row.querySelector('[data-remove-room-id]')
@@ -10489,6 +10701,7 @@ import {
         // persistence) and drops any media it hid.
         if (chatSearchState().open) setChatSearchOpen(false, { focus: false });
         else chatSearchState().mediaHidden = false;
+        cancelChatReply();
         renderConversationIdentity();
         renderRoomMembers();
       }
@@ -10511,6 +10724,55 @@ import {
         if (list) list.scrollTop = list.scrollHeight;
         state.roomUi.unread = 0;
         updateChatJump();
+      }
+      // ---------- reply bar (per-frame state; no persistence) ----------
+      function chatReplyExcerpt(rec) {
+        if (!rec) return '';
+        const body = rec.kind === 'file' && rec.file
+          ? t('conversation.preview.file', { name: rec.file.name })
+          : (rec.text || '');
+        return truncateText(String(body).replace(/\s+/g, ' ').trim(), 80);
+      }
+      function renderChatReplyBar() {
+        const reply = state.roomUi.chatReply;
+        if (els.chatReplyBar) els.chatReplyBar.classList.toggle('hidden', !reply);
+        if (!reply) return;
+        // Resolve the author/excerpt NOW so a later delete only changes the
+        // fallback, never the preview text.
+        const original = state.chatRecords.find((r) => r && r.id === reply.id) || null;
+        if (els.chatReplyAuthor) {
+          els.chatReplyAuthor.textContent = original
+            ? (original.mine ? t('chat.you') : (original.name || ('…' + original.fromShort)))
+            : t('chat.reply.missing');
+        }
+        if (els.chatReplyExcerpt) {
+          els.chatReplyExcerpt.textContent = original
+            ? chatReplyExcerpt(original)
+            : (reply.excerpt || '');
+        }
+      }
+      // Entry point for the bubble menu (and the per-bubble button): only a
+      // record present in THIS room's current records can be replied to.
+      function beginChatReply(id) {
+        const rec = state.chatRecords.find((r) => r && r.id === id) || null;
+        if (!rec) return false;
+        state.roomUi.chatReply = { id: rec.id, excerpt: chatReplyExcerpt(rec) };
+        renderChatReplyBar();
+        if (els.chatInput) els.chatInput.focus();
+        return true;
+      }
+      function cancelChatReply() {
+        state.roomUi.chatReply = null;
+        renderChatReplyBar();
+      }
+      function revealChatRecord(id) {
+        const list = els.chatList;
+        const node = list && id ? list.querySelector('[data-chat-id="' + CSS.escape(id) + '"]') : null;
+        if (!node) return false;
+        node.scrollIntoView({ block: 'nearest' });
+        node.classList.add('quote-flash');
+        setTimeout(() => node.classList.remove('quote-flash'), 1200);
+        return true;
       }
 
       function parseHash() {
@@ -10630,6 +10892,7 @@ import {
       }
 
       function leaveCurrentRoom(resetHash = true, keepRoomEntry = false) {
+        if (typeof hideChatContextMenu === 'function') hideChatContextMenu(false);
         abortChatSyncCancelWaits();
         // Deliberate leave: announce on open ctrl channels BEFORE teardown
         // closes them. Receivers remove this peer's session/tile at once;
@@ -10681,6 +10944,8 @@ import {
         if (els.chatInput) els.chatInput.value = '';
         state.chatRecords = [];
         state.chatSeen = new Set();
+        state.roomUi.chatUnreadPending = null;
+        state.roomUi.chatUnreadShown = null;
         state.chatExclusions = null;
         state.chatLastStatus = '';
         state.chatLastStatusKey = '';
@@ -11316,6 +11581,11 @@ import {
         });
       }
       els.conversationList.addEventListener('click', (ev) => {
+        const pin = ev.target.closest('[data-pin-room-id]');
+        if (pin) {
+          toggleSavedRoomPinned(pin.getAttribute('data-pin-room-id'));
+          return;
+        }
         const leave = ev.target.closest('[data-leave-room-id]');
         if (leave) {
           // Ends only THIS room's session; its saved row stays (offline).
@@ -11346,6 +11616,20 @@ import {
         window.location.hash = `${mode}=${encodeURIComponent(roomId)}&signal=${encodeURIComponent(signal)}`;
       });
       els.chatJumpLatestBtn.addEventListener('click', scrollChatToLatest);
+      // Reply bar: cancel, or jump to (and flash) the referenced original.
+      els.chatReplyCancel.addEventListener('click', () => { cancelChatReply(); els.chatInput.focus(); });
+      els.chatReplyBar.addEventListener('click', (ev) => {
+        if (ev.target.closest('#chatReplyCancel')) return;
+        const reply = state.roomUi.chatReply;
+        if (reply) revealChatRecord(reply.id);
+      });
+      // Quote inside a bubble or the per-bubble reply button.
+      els.chatList.addEventListener('click', (ev) => {
+        const quote = ev.target.closest('[data-chat-quote]');
+        if (quote) { revealChatRecord(quote.getAttribute('data-chat-quote')); return; }
+        const reply = ev.target.closest('[data-chat-reply]');
+        if (reply) beginChatReply(reply.getAttribute('data-chat-reply'));
+      });
       // Chat find: header magnifier opens the bar above the timeline; Enter
       // goes forward, Shift+Enter back, Escape closes. Composition (IME) keys
       // are ignored so confirming a candidate never jumps the result.
@@ -11408,8 +11692,163 @@ import {
           showToast(t(statusKey || 'chat.cleared'), statusKey === 'chat.cleared' ? 'ok' : 'err');
         });
       });
+      // Message context menu: right-click, touch long-press, and keyboard
+      // (Shift+F10 / Menu key while focus is in the message) all resolve
+      // through .chat-msg[data-chat-id] delegation. Actions re-validate the
+      // record at click time, so a menu left open across a room switch or a
+      // delete can never act on a stale id.
+      let chatMenuId = null;
+      let chatMenuReturnFocus = null;
+      let chatLongPress = null;
+      let chatSuppressClickUntil = 0;
+      function chatRecordById(id) {
+        return id ? state.chatRecords.find((r) => r.id === id) || null : null;
+      }
+      function hideChatContextMenu(restoreFocus) {
+        const menu = els.chatContextMenu;
+        if (!menu || menu.classList.contains('hidden')) { chatMenuId = null; return; }
+        menu.classList.add('hidden');
+        chatMenuId = null;
+        if (restoreFocus && chatMenuReturnFocus && chatMenuReturnFocus.isConnected) {
+          chatMenuReturnFocus.focus({ preventScroll: true });
+        }
+        chatMenuReturnFocus = null;
+      }
+      function showChatContextMenu(id, x, y) {
+        const menu = els.chatContextMenu;
+        if (!menu || !chatRecordById(id)) return;
+        // A menu shown from a long press must survive the touchend that
+        // follows: swallow the synthetic click for a beat.
+        chatSuppressClickUntil = Date.now() + 700;
+        chatMenuId = id;
+        chatMenuReturnFocus = document.activeElement && els.chatList.contains(document.activeElement)
+          ? document.activeElement : null;
+        menu.classList.remove('hidden');
+        const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+        const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+        const rect = menu.getBoundingClientRect();
+        const left = Math.max(4, Math.min(x, Math.max(4, vw - rect.width - 4)));
+        const top = Math.max(4, Math.min(y, Math.max(4, vh - rect.height - 4)));
+        menu.style.left = left + 'px';
+        menu.style.top = top + 'px';
+        const first = menu.querySelector('[data-chat-action]');
+        if (first) first.focus({ preventScroll: true });
+        menu.dataset.chatMenuId = id;
+      }
+      function chatMenuPoint(ev) {
+        const t = ev.touches && ev.touches[0] ? ev.touches[0] : ev.changedTouches && ev.changedTouches[0] ? ev.changedTouches[0] : ev;
+        return { x: t.clientX, y: t.clientY };
+      }
+      function cancelChatLongPress() {
+        if (chatLongPress) { clearTimeout(chatLongPress.timer); chatLongPress = null; }
+      }
+      if (els.chatList) {
+        els.chatList.addEventListener('contextmenu', (ev) => {
+          const msg = ev.target.closest && ev.target.closest('.chat-msg[data-chat-id]');
+          const id = msg && msg.dataset.chatId;
+          if (!id || !chatRecordById(id)) return;
+          ev.preventDefault();
+          showChatContextMenu(id, ev.clientX, ev.clientY);
+        });
+        els.chatList.addEventListener('touchstart', (ev) => {
+          cancelChatLongPress();
+          if (ev.touches.length !== 1) return;
+          // Controls (delete/download) keep their native tap: never arm a
+          // long press on them, and never shadow the browser's own menu.
+          if (ev.target.closest && ev.target.closest('button, a, input, textarea, select, [data-chat-dl], [data-chat-del]')) return;
+          const msg = ev.target.closest && ev.target.closest('.chat-msg[data-chat-id]');
+          const id = msg && msg.dataset.chatId;
+          if (!id || !chatRecordById(id)) return;
+          const p = chatMenuPoint(ev);
+          chatLongPress = {
+            x: p.x, y: p.y,
+            timer: setTimeout(() => {
+              const pending = chatLongPress;
+              chatLongPress = null;
+              if (!pending || !chatRecordById(id)) return;
+              showChatContextMenu(id, pending.x, pending.y);
+              if (navigator.vibrate) { try { navigator.vibrate(10); } catch (_) {} }
+            }, 500),
+          };
+        }, { passive: true });
+        const cancelLongPress = (ev) => {
+          if (!chatLongPress) return;
+          const p = chatMenuPoint(ev);
+          const dx = p.x - chatLongPress.x;
+          const dy = p.y - chatLongPress.y;
+          if (dx * dx + dy * dy > 100) cancelChatLongPress();
+        };
+        els.chatList.addEventListener('touchmove', cancelLongPress, { passive: true });
+        els.chatList.addEventListener('touchend', cancelChatLongPress, { passive: true });
+        els.chatList.addEventListener('touchcancel', cancelChatLongPress, { passive: true });
+        els.chatList.addEventListener('keydown', (ev) => {
+          const isMenuKey = ev.key === 'ContextMenu' || (ev.key === 'F10' && ev.shiftKey);
+          if (!isMenuKey) return;
+          const msg = ev.target.closest && ev.target.closest('.chat-msg[data-chat-id]');
+          const id = msg && msg.dataset.chatId;
+          if (!id || !chatRecordById(id)) return;
+          ev.preventDefault();
+          const rect = msg.getBoundingClientRect();
+          showChatContextMenu(id, rect.left + 8, rect.bottom - 8);
+        });
+      }
+      document.addEventListener('pointerdown', (ev) => {
+        if (els.chatContextMenu && !els.chatContextMenu.classList.contains('hidden')
+          && !ev.target.closest('#chatContextMenu')) hideChatContextMenu(false);
+      }, true);
+      document.addEventListener('keydown', (ev) => {
+        if (els.chatContextMenu && !els.chatContextMenu.classList.contains('hidden')) {
+          const items = Array.from(els.chatContextMenu.querySelectorAll('[data-chat-action]'));
+          const idx = items.indexOf(document.activeElement);
+          if (ev.key === 'Escape') {
+            ev.preventDefault();
+            hideChatContextMenu(true);
+            return;
+          }
+          if (idx >= 0 && (ev.key === 'ArrowDown' || ev.key === 'ArrowUp')) {
+            ev.preventDefault();
+            const next = ev.key === 'ArrowDown'
+              ? items[(idx + 1) % items.length]
+              : items[(idx - 1 + items.length) % items.length];
+            if (next) next.focus({ preventScroll: true });
+            return;
+          }
+        }
+      }, true);
+      window.addEventListener('resize', () => hideChatContextMenu(false));
+      // Shared confirm+delete flow for the per-bubble × button and the
+      // context-menu delete action (called directly, never synthetically,
+      // so the long-press click-suppression window cannot block it).
+      async function confirmDeleteChatRecord(id) {
+        if (!id || !state.chatRecords.some((r) => r.id === id)) return;
+        if (!window.confirm(t('chat.delete.confirm'))) return;
+        const ctx = state.chatRoomCtx;
+        const status = await deleteChatRecord(id);
+        if (state.chatRoomCtx === ctx) showToast(t(status), status === 'chat.deleted' ? 'ok' : 'err');
+      }
+      if (els.chatContextMenu) {
+        els.chatContextMenu.addEventListener('click', async (ev) => {
+          const btn = ev.target.closest('[data-chat-action]');
+          if (!btn) return;
+          const rec = chatRecordById(chatMenuId);
+          const action = btn.getAttribute('data-chat-action');
+          hideChatContextMenu(false);
+          if (!rec) return;
+          if (action === 'reply') {
+            beginChatReply(rec.id);
+          } else if (action === 'copy') {
+            const text = rec.kind === 'file' && rec.file
+              ? [rec.text || '', rec.file.name || ''].filter(Boolean).join('\n')
+              : (rec.text || '');
+            await copyText(text, t('chat.copied'));
+          } else if (action === 'delete') {
+            await confirmDeleteChatRecord(rec.id);
+          }
+        });
+      }
       // Chat-card download delegation (receiver-local transfer ids only)
       els.chatList.addEventListener('click', async (ev) => {
+        if (Date.now() < chatSuppressClickUntil) return;
         const dl = ev.target.closest('[data-chat-dl]');
         if (dl) {
           const transferId = dl.getAttribute('data-chat-dl');
@@ -11419,12 +11858,7 @@ import {
           return;
         }
         const del = ev.target.closest('[data-chat-del]');
-        if (del && state.chatRecords.some((r) => r.id === del.getAttribute('data-chat-del'))) {
-          if (!window.confirm(t('chat.delete.confirm'))) return;
-          const ctx = state.chatRoomCtx;
-          const status = await deleteChatRecord(del.getAttribute('data-chat-del'));
-          if (state.chatRoomCtx === ctx) showToast(t(status), status === 'chat.deleted' ? 'ok' : 'err');
-        }
+        if (del) await confirmDeleteChatRecord(del.getAttribute('data-chat-del'));
       });
       els.btnVoiceJoin.addEventListener('click', () => { joinVoiceChat(); });
       els.btnVoiceMute.addEventListener('click', () => { toggleVoiceMute(); });
