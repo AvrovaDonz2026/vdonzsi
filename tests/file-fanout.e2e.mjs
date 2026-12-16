@@ -516,12 +516,18 @@ async function installRecoveryCount(page) {
   await page.evaluate(() => {
     if (window.__ffRecoveryCount) return;
     const orig = RTCDataChannel.prototype.send;
-    const st = window.__ffRecoveryCount = { offers: 0, requests: 0, orig, wrapper: null };
+    const st = window.__ffRecoveryCount = { offers: 0, requests: 0, offerUfrags: new Set(), invalidOfferUfrag: 0, orig, wrapper: null };
     st.wrapper = function (data) {
       try {
         if (this.label === 'ctrl' && typeof data === 'string') {
           const m = JSON.parse(data);
-          if (m && m.type === 'file-pc-offer') st.offers++;
+          if (m && m.type === 'file-pc-offer') {
+            st.offers++;
+            // Negotiation scope: one replacement filePc = one ICE ufrag.
+            const uf = /a=ice-ufrag:(\S+)/.exec(String(m.sdp || ''))?.[1] || '';
+            if (uf) st.offerUfrags.add(uf);
+            else st.invalidOfferUfrag++;
+          }
           if (m && m.type === 'file-pc-reinit') st.requests++;
         }
       } catch {}
@@ -978,21 +984,17 @@ export async function runFileFanout({ parts, baseUrl, relayUrl, scratchDir } = {
       const sameSession = await peerCount(receiver.page);
       ok(sameSession === peersBefore, `recovery ${label}: recovery changed the peer session (${peersBefore} -> ${sameSession})`);
 
-      // Bounded per the landed contract: at most ONE recovery attempt per
-      // broken generation on the receiver. The deterministic offerer recreates
-      // the PC itself (one file-pc-offer); the answerer sends at most one
-      // file-pc-reinit request. A retry storm would exceed these totals.
-      const c1 = await receiver.page.evaluate(() => {
+      // Snapshot helper: counters plus the ufrag scope of every recovery offer.
+      const recSnap = () => receiver.page.evaluate(() => {
         const s = window.__ffRecoveryCount;
-        return s ? { offers: s.offers, requests: s.requests } : null;
+        return s ? {
+          offers: s.offers, requests: s.requests,
+          ufrags: s.offerUfrags.size, invalidUfrag: s.invalidOfferUfrag,
+        } : null;
       });
+      const c1 = await recSnap();
       await sleep(3000);
-      const c2 = await receiver.page.evaluate(() => {
-        const s = window.__ffRecoveryCount;
-        return s ? { offers: s.offers, requests: s.requests } : null;
-      });
-      ok(c2 && c2.offers <= 1 && c2.requests <= 1,
-        `recovery ${label}: more than one recovery attempt (storm): ${JSON.stringify({ c1, c2 })}`);
+      const c2 = await recSnap();
       ok(c2.offers === c1.offers && c2.requests === c1.requests,
         `recovery ${label}: recovery frames still arriving after restoration: ${JSON.stringify({ c1, c2 })}`);
       // Offerer-first ordering is bounded: one initial replacement offer,
@@ -1001,6 +1003,8 @@ export async function runFileFanout({ parts, baseUrl, relayUrl, scratchDir } = {
       if (receiverIsOfferer) {
         ok(c2.offers >= 1 && c2.offers <= 2 && c2.requests === 0,
           `recovery ${label}: offerer-side recovery frames wrong: ${JSON.stringify(c2)}`);
+        ok(c2.ufrags === 1 && c2.invalidUfrag === 0,
+          `recovery ${label}: offerer recovery offers not one valid ufrag: ${JSON.stringify(c2)}`);
       } else {
         ok(c2.offers === 0 && c2.requests <= 1,
           `recovery ${label}: answerer-side recovery frames wrong: ${JSON.stringify(c2)}`);
