@@ -96,6 +96,9 @@ const PARTICIPANT_UAS = [
   'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36'
 ];
 const PARTICIPANT_IPS = ['10.20.30.41:40100', '10.20.30.42:40200', '10.20.30.43:40300', '10.20.30.44:40400'];
+const IDENTITY_UUID_KEY = 'v_donz_si_identity_uuid_v1';
+const IDENTITY_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const TRACKER_PEER_ID_RE = /^-VD0100-[A-HJ-NP-Za-km-z2-9]{12}$/;
 // Mirrors app truncateText(ua, 40): 40 code points + ellipsis when longer.
 const uaPrefix40 = (ua) => Array.from(ua).slice(0, 40).join('') + '…';
 const TARGETS = {
@@ -1071,7 +1074,7 @@ async function capturesOf(p) {
 // Raw names/IPs/UAs stay in-process (asserted in Node); evidence gets counts only.
 async function readIdentity(p) {
   try {
-    return await p.page.evaluate(() => {
+    return await p.page.evaluate((uuidKey) => {
       const localTile = document.querySelector('#tile_local .tile-label');
       const remoteTiles = Array.from(document.querySelectorAll('#videoGrid .video-tile:not(#tile_local)'));
       const card = document.querySelector('#receiverMonitorCard');
@@ -1081,8 +1084,11 @@ async function readIdentity(p) {
         badge: (el.querySelector('.badge') || {}).textContent || '',
         title: el.title || ''
       }));
+      let uuid = '';
+      try { uuid = localStorage.getItem(uuidKey) || ''; } catch (_) {}
       return {
         ua: navigator.userAgent || '',
+        uuid,
         localLabel: localTile ? localTile.textContent : null,
         remoteLabels: remoteTiles.map((t) => (t.querySelector('.tile-label') || {}).textContent || ''),
         remoteTitles: remoteTiles.map((t) => t.title || ''),
@@ -1091,7 +1097,7 @@ async function readIdentity(p) {
         receiverVisible: !!card && !card.classList.contains('hidden'),
         rows
       };
-    });
+    }, IDENTITY_UUID_KEY);
   } catch { return null; }
 }
 // Map each participant's local ICE usernameFragment (from its own PCs' local
@@ -1120,6 +1126,13 @@ async function collectAndPropagateUfragMap() {
 }
 function identitySnapshotOk(reads) {
   if (!Array.isArray(reads) || reads.length !== 4 || reads.some((r) => !r)) return false;
+  // Per-browser UUID identity assertions run locally (production smoke can
+  // hit a deployed revision that predates the persisted UUID key).
+  const uuids = reads.map((r) => String(r.uuid || ''));
+  if (!LIVE) {
+    if (uuids.some((u) => !IDENTITY_UUID_RE.test(u))) return false;
+    if (new Set(uuids).size !== 4) return false;
+  }
   for (let i = 0; i < 4; i++) {
     const r = reads[i];
     if (r.ua !== PARTICIPANT_UAS[i]) return false;
@@ -1131,6 +1144,11 @@ function identitySnapshotOk(reads) {
     if (!String(r.selfLine).includes('IP: ' + PARTICIPANT_IPS[i])) return false;
     if (!String(r.selfLine).includes(uaPrefix40(PARTICIPANT_UAS[i]))) return false;
     if (!String(r.selfTitle).includes(PARTICIPANT_UAS[i])) return false;
+    if (!LIVE) {
+      const ownShort = uuids[i].slice(0, 8);
+      if (!String(r.selfLine).includes('UUID: ' + ownShort)) return false;
+      if (!String(r.selfTitle).includes('UUID: ' + ownShort)) return false;
+    }
     for (let j = 0; j < 4; j++) {
       if (j === i) continue;
       const row = r.rows.find((x) => x.name === PARTICIPANT_NAMES[j]);
@@ -1138,6 +1156,13 @@ function identitySnapshotOk(reads) {
       if (!String(row.badge).includes('IP: ' + PARTICIPANT_IPS[j])) return false;
       if (!String(row.badge).includes(uaPrefix40(PARTICIPANT_UAS[j]))) return false;
       if (!String(row.title).includes(PARTICIPANT_UAS[j])) return false;
+      if (!LIVE) {
+        const otherShort = uuids[j].slice(0, 8);
+        if (!String(row.title).includes('UUID: ' + otherShort)) return false;
+        if (!r.remoteTitles.some((t) => String(t).includes('UUID: ' + otherShort))) return false;
+        // Name-to-UUID mapping stays bound on the same remote tile title.
+        if (r.remoteTitles.some((t) => String(t).includes(PARTICIPANT_NAMES[j]) && !String(t).includes('UUID: ' + otherShort))) return false;
+      }
     }
   }
   return true;
@@ -1181,6 +1206,26 @@ function identitySnapshotOk(reads) {
     await receiver.page.selectOption('#selResolution', '1280x720');
     await receiver.page.selectOption('#selFps', '30');
     await waitUntil(() => Promise.resolve(Array.from(wssHandle.__vdsTrackerRooms.values()).some((m) => m.size >= 1)), 'receiver first Tracker announce', 20000);
+    {
+      // Tracker wire compatibility: announce peer_id stays the legacy 20-char
+      // format while the app UUID remains the authoritative 36-char identity.
+      const receiverUuid = await receiver.page.evaluate((key) => {
+        try { return localStorage.getItem(key) || ''; } catch (_) { return ''; }
+      }, IDENTITY_UUID_KEY);
+      const trackerAliases = Array.from(wssHandle.__vdsTrackerRooms.values())
+        .flatMap((room) => Array.from(room.keys()).map(String));
+      if (!IDENTITY_UUID_RE.test(receiverUuid)) {
+        throw new Error('trackerWire: app UUID is not canonical 36-char: ' + JSON.stringify(receiverUuid));
+      }
+      if (!trackerAliases.length || trackerAliases.some((pid) => !TRACKER_PEER_ID_RE.test(pid))) {
+        throw new Error('trackerWire: tracker announce peer_id not legacy 20-char: ' + JSON.stringify(trackerAliases));
+      }
+      if (trackerAliases.includes(receiverUuid)) {
+        throw new Error('trackerWire: tracker peer_id used the 36-char app UUID');
+      }
+      switchEvidence.trackerWire = { trackerPeerIds: trackerAliases.length, legacy20: true, appUuid36: true };
+      log('trackerWire', 'PASS tracker announce peer_id matches legacy 20-char regex while app UUID stays 36-char');
+    }
     wssHandle.__vdsHoldNextAnswer();
     await sender.page.goto(switchUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await showRoomMedia(sender.page);
@@ -1529,6 +1574,21 @@ try {
   // host this room in an iframe that page-level helpers cannot reach.
   await p1.page.goto(`${baseUrl}?embed=1`, { waitUntil: 'domcontentloaded', timeout: 30000 });
   await p1.page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+  // Identity regression: the persisted per-browser UUID is generated once
+  // and reused across reloads (local only; live smoke may target an older
+  // deployed revision).
+  if (!LIVE) {
+    const readUuid = () => p1.page.evaluate((key) => {
+      try { return localStorage.getItem(key) || ''; } catch (_) { return ''; }
+    }, IDENTITY_UUID_KEY);
+    const firstUuid = await readUuid();
+    if (!IDENTITY_UUID_RE.test(firstUuid)) throw new Error('entry: identity UUID not persisted/valid on first load: ' + JSON.stringify(firstUuid));
+    await p1.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
+    await p1.page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+    const reloadUuid = await readUuid();
+    if (reloadUuid !== firstUuid) throw new Error('entry: identity UUID changed across reload: ' + JSON.stringify({ firstUuid, reloadUuid }));
+    log('entry', 'identity UUID persisted and stable across reload');
+  }
   // Home-mode signal-link regression: while still on the landing page,
   // setting a fixed room token and changing the method must refresh ALL
   // three share-link inputs each time (stale-method suffix was the bug).

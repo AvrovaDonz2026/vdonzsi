@@ -108,8 +108,14 @@
     <aside class="conversation-nav" id="conversationNav" aria-label="会话列表" data-i18n-aria-label="conversation.nav.aria">
       <div class="conversation-nav-head">
         <div class="card-title conversation-nav-title">
-          <span data-i18n="conversation.title">会话</span>
-          <button type="button" class="btn btn-sm conversation-nav-close" id="conversationNavCloseBtn" data-i18n-aria-label="conversation.nav.close" aria-label="关闭会话列表">×</button>
+          <span class="conversation-nav-title-text" data-i18n="conversation.title">会话</span>
+          <span class="conversation-nav-title-actions">
+            <button type="button" class="btn btn-sm conversation-nav-collapse" id="conversationCollapseBtn"
+              aria-controls="conversationNav" aria-expanded="true"
+              data-i18n-aria-label="conversation.nav.collapse" aria-label="收起会话列表"
+              data-i18n-title="conversation.nav.collapse" title="收起会话列表">‹</button>
+            <button type="button" class="btn btn-sm conversation-nav-close" id="conversationNavCloseBtn" data-i18n-aria-label="conversation.nav.close" aria-label="关闭会话列表">×</button>
+          </span>
         </div>
         <div class="room-identity">
           <span class="room-identity-label" data-i18n="room.label">房间密钥</span>

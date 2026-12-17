@@ -634,6 +634,46 @@
 
     .conversation-nav-close { display: none; }
 
+    /* Collapsible conversation sidebar: the docked list can shrink to a rail
+       that keeps the toggle reachable. The mobile drawer keeps its own
+       back/close flow, so collapse only applies from tablet width up. */
+    .conversation-nav-title-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+    .conversation-nav-collapse { display: none; }
+
+    @media (min-width: 721px) {
+      .conversation-nav-collapse {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 36px;
+        padding: 5px 8px;
+        line-height: 1;
+      }
+      .studio-layout[data-conversation-collapsed="true"] .conversation-nav {
+        flex-basis: 56px;
+        padding: 14px 8px;
+        gap: 0;
+      }
+      .studio-layout[data-conversation-collapsed="true"] .conversation-nav-head {
+        align-items: center;
+        width: 100%;
+      }
+      .studio-layout[data-conversation-collapsed="true"] .conversation-nav-title {
+        justify-content: center;
+        width: 100%;
+        padding-bottom: 0;
+        border-bottom: 0;
+      }
+      .studio-layout[data-conversation-collapsed="true"] .conversation-nav-title-text,
+      .studio-layout[data-conversation-collapsed="true"] .conversation-nav .room-identity,
+      .studio-layout[data-conversation-collapsed="true"] .conversation-search,
+      .studio-layout[data-conversation-collapsed="true"] .conversation-filters,
+      .studio-layout[data-conversation-collapsed="true"] .conversation-list,
+      .studio-layout[data-conversation-collapsed="true"] .conversation-leave {
+        display: none;
+      }
+    }
+
     /* Search sits under the identity block; native type=search clearing plus
        an explicit clear button (Escape clears too). */
     .conversation-search {

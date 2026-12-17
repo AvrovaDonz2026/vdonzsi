@@ -65,11 +65,27 @@ import {
       const STORAGE_KEY_MQTT = 'v_donz_si_mqtt_v1';
       const STORAGE_KEY_NOSTR = 'v_donz_si_nostr_v1';
       const DISPLAY_NAME_STORAGE_KEY = 'v_donz_si_display_name_v1';
+      // Stable per-browser identity UUID persisted for this origin and reused
+      // across reloads/rooms. It IS the protocol/routing key (state.peerId) and
+      // the stable user discriminator; the editable display name stays the
+      // human-facing chat ID. The raw browser fingerprint signals never leave
+      // the page — only this opaque UUID is announced.
+      const PEER_UUID_STORAGE_KEY = 'v_donz_si_identity_uuid_v1';
+      const PEER_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+      // Tracker wire identity stays the legacy 20-byte format that public
+      // WebTorrent trackers expect; the app UUID remains authoritative.
+      const TRACKER_PEER_PREFIX = '-VD0100-';
+      const TRACKER_PEER_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+      const TRACKER_PEER_TOKEN_LEN = 12;
+      const TRACKER_PEER_RE = /^-VD0100-[A-HJ-NP-Za-km-z2-9]{12}$/;
       // Saved rooms: room ID + mode + signaling method + last-entry time, this
       // browser only. The room key IS the credential, so nothing else is kept
       // and nothing is synced; one room is active at a time in this tab.
       const SAVED_ROOMS_STORAGE_KEY = 'v_donz_si_saved_rooms_v1';
       const SAVED_ROOMS_MAX = 8;
+      // Conversation sidebar collapsed/expanded (desktop/tablet only): one
+      // boolean, this browser only. Mobile keeps its drawer flow and ignores it.
+      const CONVERSATION_COLLAPSED_STORAGE_KEY = 'v_donz_si_conversation_collapsed_v1';
       // Multi-room shell: the parent tab hosts one same-origin iframe per
       // joined room (each running this engine with ?embed=1), so switching
       // the visible room never tears down another room's session. Only OBS
@@ -168,6 +184,9 @@ import {
         roomUi: {
           mediaVisible: false, mediaUserChoice: false, detailsOpen: false, chatReply: null,
           mobilePane: 'chat', recentRooms: [], unread: 0, searchQuery: '', roomFilter: 'all',
+          // Docked sidebar collapsed to its rail (>= tablet width; the mobile
+          // drawer ignores it). Presentation only, persisted locally.
+          conversationCollapsed: false,
         // In-room chat find: purely local and never persisted. mediaHidden
         // remembers a media pane this search hid so closing restores it.
         chatSearch: { open: false, query: '', matches: [], index: -1, mediaHidden: false },
@@ -401,6 +420,7 @@ import {
         conversationNav: $('conversationNav'),
         chatColumn: $('chatColumn'),
         conversationNavCloseBtn: $('conversationNavCloseBtn'),
+        conversationCollapseBtn: $('conversationCollapseBtn'),
         conversationList: $('conversationList'),
         conversationLeaveBtn: $('conversationLeaveBtn'),
         conversationSearchInput: $('conversationSearchInput'),
@@ -453,8 +473,22 @@ import {
         return out;
       }
 
+      function isPeerUuid(id) {
+        return typeof id === 'string' && PEER_UUID_RE.test(id);
+      }
+      // Encrypted envelopes/manual codes carry the stable UUID; legacy 20-char
+      // tracker IDs remain readable for compatibility. Tracker messages are
+      // validated strictly against TRACKER_PEER_RE at the tracker boundary.
       function validPeerId(id) {
-        return typeof id === 'string' && id.length === 20 && /^-VD0100-[A-HJ-NP-Za-km-z2-9]{12}$/.test(id);
+        if (typeof id !== 'string') return false;
+        if (id.length === 20) return TRACKER_PEER_RE.test(id);
+        return id.length === 36 && PEER_UUID_RE.test(id);
+      }
+      // Short human-visible discriminator: first 8 UUID chars; legacy ids keep
+      // their last-5 tag.
+      function shortPeerId(id) {
+        const s = String(id || '');
+        return isPeerUuid(s) ? s.slice(0, 8) : s.slice(-5);
       }
       function validOfferId(id) {
         return typeof id === 'string' && id.length === 20 && /^[A-HJ-NP-Za-km-z2-9]{20}$/.test(id);
@@ -465,8 +499,166 @@ import {
       function hasBaseSlot() {
         return state.peers.size + state.pendingSignalOffers.size + state.pendingOffers.size + Number(!!state.manualPending) < MAX_BASE_PCS;
       }
+      // Browser-fingerprint signals seed local identity generation only. They
+      // are combined with crypto entropy so identical hardware/UA profiles get
+      // distinct UUIDs, and with the persisted store so a browser keeps its
+      // UUID across reloads/rooms.
+      function collectFingerprintSignals() {
+        const n = typeof navigator !== 'undefined' ? navigator : {};
+        const s = typeof screen !== 'undefined' ? screen : {};
+        let tz = '', locale = '';
+        try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (_) {}
+        try { locale = Intl.DateTimeFormat().resolvedOptions().locale || ''; } catch (_) {}
+        return [
+          'ua=' + (n.userAgent || ''),
+          'lang=' + (n.language || ''),
+          'langs=' + (Array.isArray(n.languages) ? n.languages.join(',') : ''),
+          'platform=' + (n.platform || ''),
+          'cores=' + (n.hardwareConcurrency || ''),
+          'mem=' + (n.deviceMemory || ''),
+          'touch=' + (n.maxTouchPoints || ''),
+          'screen=' + [s.width || 0, s.height || 0, s.availWidth || 0, s.availHeight || 0, s.colorDepth || 0].join('x'),
+          'dpr=' + (typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) ? window.devicePixelRatio : 0),
+          'tz=' + tz,
+          'tzoff=' + new Date().getTimezoneOffset(),
+          'locale=' + locale,
+        ].join('|');
+      }
+      // Deterministic 128-bit FNV-1a-based digest of the local fingerprint
+      // string; mixed into UUID bytes, never transmitted or persisted raw.
+      function fingerprintDigestBytes(input) {
+        const out = new Uint8Array(16);
+        for (let lane = 0; lane < 4; lane++) {
+          let h = (0x811c9dc5 ^ Math.imul(lane + 1, 0x9e3779b9)) >>> 0;
+          for (let i = 0; i < input.length; i++) {
+            h ^= input.charCodeAt(i);
+            h = Math.imul(h, 0x01000193) >>> 0;
+          }
+          h ^= h >>> 16; h = Math.imul(h, 0x85ebca6b) >>> 0;
+          h ^= h >>> 13; h = Math.imul(h, 0xc2b2ae35) >>> 0;
+          h ^= h >>> 16;
+          out[lane * 4] = (h >>> 24) & 255;
+          out[lane * 4 + 1] = (h >>> 16) & 255;
+          out[lane * 4 + 2] = (h >>> 8) & 255;
+          out[lane * 4 + 3] = h & 255;
+        }
+        return out;
+      }
+      function formatUuidBytes(bytes) {
+        const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+        return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' + hex.slice(12, 16) + '-' + hex.slice(16, 20) + '-' + hex.slice(20);
+      }
+      // Tracker compatibility encoding: 12 base-57 chars (the exact legacy
+      // peer-id charset, 57^12 ≈ 2^70 states) pack into 72 UUID payload
+      // bits, so a generated UUID <-> legacy tracker peer_id mapping is exact
+      // and reversible. Remaining 50 UUID payload bits are deterministic
+      // token-derived padding (canonical UUID v4 format stays intact).
+      function trackerTokenFromDigits(digits) {
+        if (!Array.isArray(digits) || digits.length !== TRACKER_PEER_TOKEN_LEN) return null;
+        let token = '';
+        for (let i = 0; i < TRACKER_PEER_TOKEN_LEN; i++) {
+          const d = digits[i];
+          if (!Number.isInteger(d) || d < 0 || d >= TRACKER_PEER_ALPHABET.length) return null;
+          token += TRACKER_PEER_ALPHABET[d];
+        }
+        return token;
+      }
+      function trackerDigitsFromToken(token) {
+        if (typeof token !== 'string' || token.length !== TRACKER_PEER_TOKEN_LEN) return null;
+        const digits = new Array(TRACKER_PEER_TOKEN_LEN);
+        for (let i = 0; i < TRACKER_PEER_TOKEN_LEN; i++) {
+          const d = TRACKER_PEER_ALPHABET.indexOf(token[i]);
+          if (d < 0) return null;
+          digits[i] = d;
+        }
+        return digits;
+      }
+      function uuidFromTrackerDigits(digits) {
+        const token = trackerTokenFromDigits(digits);
+        if (!token) return null;
+        const bytes = new Uint8Array(16);
+        bytes[0] = (digits[0] << 2) | (digits[1] >> 4);
+        bytes[1] = ((digits[1] & 0x0f) << 4) | (digits[2] >> 2);
+        bytes[2] = ((digits[2] & 0x03) << 6) | digits[3];
+        bytes[3] = (digits[4] << 2) | (digits[5] >> 4);
+        bytes[4] = ((digits[5] & 0x0f) << 4) | (digits[6] >> 2);
+        bytes[5] = ((digits[6] & 0x03) << 6) | digits[7];
+        const tail = (digits[8] << 18) | (digits[9] << 12) | (digits[10] << 6) | digits[11];
+        bytes[6] = 0x40 | ((tail >>> 20) & 0x0f);
+        bytes[7] = (tail >>> 12) & 0xff;
+        bytes[8] = 0x80 | ((tail >>> 6) & 0x3f);
+        const derived = fingerprintDigestBytes('v-donz-si/tracker-uuid/v1|' + token);
+        bytes[9] = ((derived[0] & 0x03) << 6) | (tail & 0x3f);
+        for (let i = 0; i < 6; i++) bytes[10 + i] = derived[1 + i];
+        return formatUuidBytes(bytes);
+      }
+      function trackerDigitsFromUuid(uuid) {
+        if (typeof uuid !== 'string' || !PEER_UUID_RE.test(uuid)) return null;
+        const hex = uuid.replace(/-/g, '');
+        const bytes = new Uint8Array(16);
+        for (let i = 0; i < 16; i++) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+        if ((bytes[6] & 0xf0) !== 0x40 || (bytes[8] & 0xc0) !== 0x80) return null;
+        const digits = [
+          bytes[0] >> 2,
+          ((bytes[0] & 0x03) << 4) | (bytes[1] >> 4),
+          ((bytes[1] & 0x0f) << 2) | (bytes[2] >> 6),
+          bytes[2] & 0x3f,
+          bytes[3] >> 2,
+          ((bytes[3] & 0x03) << 4) | (bytes[4] >> 4),
+          ((bytes[4] & 0x0f) << 2) | (bytes[5] >> 6),
+          bytes[5] & 0x3f,
+        ];
+        const tail = ((bytes[6] & 0x0f) << 20) | (bytes[7] << 12) | ((bytes[8] & 0x3f) << 6) | (bytes[9] & 0x3f);
+        digits.push((tail >>> 18) & 0x3f, (tail >>> 12) & 0x3f, (tail >>> 6) & 0x3f, tail & 0x3f);
+        const token = trackerTokenFromDigits(digits);
+        if (!token) return null;
+        // Require the token-derived padding so arbitrary v4 UUIDs (imported
+        // or injected) are not mistaken for the reversible alias image.
+        const derived = fingerprintDigestBytes('v-donz-si/tracker-uuid/v1|' + token);
+        if (((bytes[9] >> 6) & 0x03) !== (derived[0] & 0x03)) return null;
+        for (let i = 0; i < 6; i++) if (bytes[10 + i] !== derived[1 + i]) return null;
+        return digits;
+      }
+      function trackerPeerIdForUuid(uuid) {
+        const digits = trackerDigitsFromUuid(uuid);
+        if (digits) return TRACKER_PEER_PREFIX + trackerTokenFromDigits(digits);
+        // Imported/pre-change UUIDs outside the reversible image still get a
+        // deterministic valid 20-char alias; it cannot be inverted without the
+        // local UUID (reported compatibility limitation, no generated ID hits it).
+        const digest = fingerprintDigestBytes('v-donz-si/tracker-peer/v1|' + String(uuid || ''));
+        let token = '';
+        for (let i = 0; i < TRACKER_PEER_TOKEN_LEN; i++) token += TRACKER_PEER_ALPHABET[digest[i] % TRACKER_PEER_ALPHABET.length];
+        return TRACKER_PEER_PREFIX + token;
+      }
+      function trackerIdentityFromPeerId(peerId) {
+        if (typeof peerId !== 'string' || !TRACKER_PEER_RE.test(peerId)) return null;
+        const digits = trackerDigitsFromToken(peerId.slice(TRACKER_PEER_PREFIX.length));
+        return digits ? uuidFromTrackerDigits(digits) : null;
+      }
       function generatePeerId() {
-        return '-VD0100-' + randomString(12);
+        try {
+          const stored = String(localStorage.getItem(PEER_UUID_STORAGE_KEY) || '').trim().toLowerCase();
+          if (PEER_UUID_RE.test(stored)) return stored;
+        } catch (_) {}
+        // First draw stays 12 bytes (the legacy generatePeerId draw size/order
+        // deterministic tests seed), then a 4-byte tail. Twelve base-57 digits
+        // pack reversibly into the UUID; digit 0 uses only leading entropy so
+        // seeded lexicographic ordering is preserved, while digits 1..11 bind
+        // all entropy + browser fingerprint signals.
+        const head = new Uint8Array(12);
+        crypto.getRandomValues(head);
+        const tail = new Uint8Array(4);
+        crypto.getRandomValues(tail);
+        const fp = fingerprintDigestBytes(collectFingerprintSignals());
+        const mix = fingerprintDigestBytes(
+          'v-donz-si/identity-seed/v1|' + Array.from(head).join(',') + '|' + Array.from(tail).join(',') + '|' + Array.from(fp).join(',')
+        );
+        const digits = new Array(TRACKER_PEER_TOKEN_LEN);
+        digits[0] = head[0] % TRACKER_PEER_ALPHABET.length;
+        for (let i = 1; i < TRACKER_PEER_TOKEN_LEN; i++) digits[i] = mix[i - 1] % TRACKER_PEER_ALPHABET.length;
+        const uuid = uuidFromTrackerDigits(digits);
+        try { localStorage.setItem(PEER_UUID_STORAGE_KEY, uuid); } catch (_) {}
+        return uuid;
       }
 
       async function computeInfoHash(roomId) {
@@ -960,7 +1152,7 @@ import {
           sessions.forEach((session) => {
             const option = document.createElement('option');
             option.value = session.remotePeerId;
-            option.textContent = t('view.quality.peer', { id: session.remotePeerId.slice(-5) });
+            option.textContent = t('view.quality.peer', { id: shortPeerId(session.remotePeerId) });
             els.viewQualitySource.appendChild(option);
           });
         }
@@ -1585,7 +1777,7 @@ import {
       function triggerP2pFailure(session, reason) {
         if (!isCurrentPeerSession(session)) return;
         const otherConnected = Array.from(state.peers.values()).some((s) => s !== session && s.connected);
-        const shortPeer = session.remotePeerId.slice(-5);
+        const shortPeer = shortPeerId(session.remotePeerId);
         if (otherConnected) {
           showToast(t('peer.p2p.fail.toast', { id: shortPeer, reason }), 'err');
           cleanupPeer(session.remotePeerId, session);
@@ -2547,12 +2739,14 @@ import {
       }
       function getRemoteTileLabel(session) {
         if (session && session.remoteDisplayName) return session.remoteDisplayName;
-        return t('tile.remote', { id: session.remotePeerId.slice(-5) });
+        return t('tile.remote', { id: shortPeerId(session.remotePeerId) });
       }
       function buildPeerInfoTitle(session) {
         if (!session) return '';
         const lines = [];
         if (session.remoteDisplayName) lines.push(`${t('display.name.label')}: ${session.remoteDisplayName}`);
+        const shortUuid = shortPeerId(session.remotePeerId);
+        if (shortUuid) lines.push(`${t('peer.uuid.label')}: ${shortUuid}`);
         if (session.remoteAddress) lines.push(`${t('peer.ip.label')}: ${session.remoteAddress}`);
         const ua = session.remoteUA || (session.device && session.device.ua) || null;
         if (ua) lines.push(`${t('peer.ua.label')}: ${ua}`);
@@ -2587,8 +2781,8 @@ import {
         state.peers.forEach((session) => updateRemoteTileLabel(session));
       }
       // The editable persisted identity IS the user-visible custom ID. The
-      // generated state.peerId stays the private protocol/routing key and is
-      // never replaced by user input; only the shown label changes.
+      // stable per-browser UUID state.peerId stays the protocol/routing key
+      // and is never replaced by user input; only the shown human ID changes.
       function sendDisplayName(session) {
         if (!session || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
         const rev = session.localDisplayNameRev || 0;
@@ -2686,13 +2880,16 @@ import {
         const el = els.selfInfoLine;
         if (!el) return;
         const ua = sanitizeUserAgent(navigator.userAgent || '');
+        const shortUuid = shortPeerId(state.peerId);
         const parts = [t('peer.self.label')];
         if (state.displayName) parts.push(state.displayName);
+        if (shortUuid) parts.push(`${t('peer.uuid.label')}: ${shortUuid}`);
         if (state.localAddress) parts.push(`${t('peer.ip.label')}: ${state.localAddress}`);
         if (ua) parts.push(`${t('peer.ua.label')}: ${truncateText(ua, 40)}`);
         el.textContent = parts.join(' · ');
         const lines = [t('peer.self.label')];
         if (state.displayName) lines.push(`${t('display.name.label')}: ${state.displayName}`);
+        if (shortUuid) lines.push(`${t('peer.uuid.label')}: ${shortUuid}`);
         if (state.localAddress) lines.push(`${t('peer.ip.label')}: ${state.localAddress}`);
         if (ua) lines.push(`${t('peer.ua.label')}: ${ua}`);
         el.title = lines.join('\n');
@@ -3853,7 +4050,7 @@ import {
         const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').trim();
         return Array.from(cleaned).slice(0, CHAT_NAME_MAX_CODEPOINTS).join('').trim();
       }
-      function chatPeerShort(peerId) { return String(peerId || '').slice(-5); }
+      function chatPeerShort(peerId) { return shortPeerId(peerId); }
       function openCtrlSessions() {
         return Array.from(state.peers.values()).filter((se) => se.dcCtrl && se.dcCtrl.readyState === 'open');
       }
@@ -4159,6 +4356,19 @@ import {
         }
         if (focus && els.chatSearchBtn) els.chatSearchBtn.focus();
       }
+      // Chat authors always resolve to the human display ID (never the raw
+      // UUID). Records carry the sender's ID at send time; a record stored
+      // before name sync completed prefers the live peer's synced name.
+      function chatRecordAuthorName(rec) {
+        if (!rec) return '';
+        if (rec.mine) return t('chat.you');
+        const name = sanitizeChatName(rec.name);
+        if (name) return name;
+        for (const se of state.peers.values()) {
+          if (se && se.remotePeerId === rec.from && se.remoteDisplayName) return se.remoteDisplayName;
+        }
+        return '…' + (rec.fromShort || shortPeerId(rec.from));
+      }
       function chatRecordElement(rec, grouped = false) {
         const wrap = document.createElement('div');
         wrap.className = 'chat-msg' + (grouped ? ' chat-grouped' : '') + (rec.mine ? ' chat-self' : '');
@@ -4167,7 +4377,7 @@ import {
         head.className = 'chat-head';
         const nameEl = document.createElement('span');
         nameEl.className = 'chat-name';
-        nameEl.textContent = rec.mine ? t('chat.you') : (rec.name || ('…' + rec.fromShort));
+        nameEl.textContent = chatRecordAuthorName(rec);
         // Continuations hide the repeated author visually; the name stays in
         // the DOM (and accessible tree) so tests/screen readers keep it.
         if (grouped) nameEl.classList.add('chat-name-hidden');
@@ -4195,9 +4405,7 @@ import {
           quote.dataset.chatQuote = rec.replyTo;
           const qAuthor = document.createElement('span');
           qAuthor.className = 'chat-quote-author';
-          qAuthor.textContent = original
-            ? (original.mine ? t('chat.you') : (original.name || ('…' + original.fromShort)))
-            : t('chat.reply.missing');
+          qAuthor.textContent = original ? chatRecordAuthorName(original) : t('chat.reply.missing');
           const qExcerpt = document.createElement('span');
           qExcerpt.className = 'chat-quote-excerpt';
           qExcerpt.textContent = original
@@ -7666,15 +7874,20 @@ import {
           let msg;
           try { msg = JSON.parse(ev.data); } catch (_) { return; }
           if (!msg || msg.info_hash !== state.infoHash) return;
-          if (!validPeerId(msg.peer_id) || msg.peer_id === state.peerId || !validOfferId(msg.offer_id)) return;
+          // Tracker wire peer_id stays strict legacy 20-char format; map the
+          // inbound alias back to the authoritative UUID before any routing.
+          if (typeof msg.peer_id !== 'string' || !TRACKER_PEER_RE.test(msg.peer_id) ||
+              msg.peer_id === trackerPeerIdForUuid(state.peerId) || !validOfferId(msg.offer_id)) return;
+          const remoteId = trackerIdentityFromPeerId(msg.peer_id);
+          if (!remoteId || remoteId === state.peerId) return;
 
           // Incoming Offer from remote peer
           if (msg.offer && msg.offer.type === 'offer' && validSdp(msg.offer.sdp)) {
-            await handleIncomingOffer(ws, msg, entry);
+            await handleIncomingOffer(ws, msg, entry, remoteId);
           }
           // Incoming Answer to one of our pending offers
           else if (msg.answer && msg.answer.type === 'answer' && validSdp(msg.answer.sdp)) {
-            await handleIncomingAnswer(msg);
+            await handleIncomingAnswer(msg, remoteId);
           }
         };
 
@@ -7745,7 +7958,7 @@ import {
         const payload = {
           action: 'announce',
           info_hash: state.infoHash,
-          peer_id: state.peerId,
+          peer_id: trackerPeerIdForUuid(state.peerId),
           numwant: 10,
           uploaded: 0,
           downloaded: 0,
@@ -7757,8 +7970,8 @@ import {
         } catch (_) {}
       }
 
-      async function handleIncomingOffer(ws, msg, entry) {
-        const remoteId = msg.peer_id;
+      async function handleIncomingOffer(ws, msg, entry, remoteId) {
+        if (!remoteId || remoteId === state.peerId) return;
         const runId = state.runId;
         // Shared arbitration across ALL routes (tracker + encrypted envelopes):
         // duplicate offers ignored, established sessions never replaced.
@@ -7803,8 +8016,8 @@ import {
           ws.send(JSON.stringify({
             action: 'announce',
             info_hash: state.infoHash,
-            peer_id: state.peerId,
-            to_peer_id: remoteId,
+            peer_id: trackerPeerIdForUuid(state.peerId),
+            to_peer_id: msg.peer_id,
             offer_id: msg.offer_id,
             answer: {
               type: 'answer',
@@ -7822,8 +8035,8 @@ import {
         }
       }
 
-      async function handleIncomingAnswer(msg) {
-        const remoteId = msg.peer_id;
+      async function handleIncomingAnswer(msg, remoteId) {
+        if (!remoteId || remoteId === state.peerId) return;
         const pending = state.pendingOffers.get(msg.offer_id);
         if (!pending || !pending.offer) return;
         const answerRunId = state.runId;
@@ -8973,8 +9186,9 @@ import {
       }
 
       function helloEnvelope() {
-        // Bounded echo for presence: no gen, no fingerprint inside the sealed
-        // room payload (AES-authenticated topic already proves the room).
+        // Bounded echo for presence: no gen, no raw fingerprint inside the
+        // sealed room payload (AES-authenticated topic already proves the
+        // room). `from` is the stable opaque identity UUID.
         // sup:'ti' advertises early-SDP (send + receive) support; a build
         // without it omits the bit, so a mixed pair always falls back to the
         // legacy full-SDP handshake.
@@ -10654,10 +10868,11 @@ import {
         if (!list) return;
         list.replaceChildren();
         const connected = openCtrlSessions();
-        const rows = [{ name: state.displayName || t('conversation.member.self'), self: true, voice: state.voiceJoined ? (state.voiceMuted ? 'muted' : 'live') : 'off' }];
+        const rows = [{ name: state.displayName || t('conversation.member.self'), shortId: shortPeerId(state.peerId), self: true, voice: state.voiceJoined ? (state.voiceMuted ? 'muted' : 'live') : 'off' }];
         connected.forEach((session) => {
           rows.push({
-            name: session.remoteDisplayName || ('…' + chatPeerShort(session.remotePeerId)),
+            name: session.remoteDisplayName || ('…' + shortPeerId(session.remotePeerId)),
+            shortId: shortPeerId(session.remotePeerId),
             self: false,
             voice: session.remoteVoiceState || 'off',
           });
@@ -10674,6 +10889,11 @@ import {
             const selfTag = document.createElement('span');
             selfTag.textContent = t('conversation.member.self');
             tags.appendChild(selfTag);
+          }
+          if (row.shortId) {
+            const uTag = document.createElement('span');
+            uTag.textContent = `${t('peer.uuid.label')}: ${row.shortId}`;
+            tags.appendChild(uTag);
           }
           if (row.voice === 'live' || row.voice === 'muted') {
             const v = document.createElement('span');
@@ -10731,6 +10951,36 @@ import {
           els.roomDetailsBtn.focus();
         }
         syncMobileInert();
+      }
+      // Docked sidebar collapse (>= tablet width): the rail keeps this toggle
+      // visible; the mobile drawer has its own back/close flow and ignores it.
+      function updateConversationCollapseUI() {
+        const collapsed = !!state.roomUi.conversationCollapsed;
+        if (els.studioView) els.studioView.dataset.conversationCollapsed = collapsed ? 'true' : 'false';
+        if (!els.conversationCollapseBtn) return;
+        const key = collapsed ? 'conversation.nav.expand' : 'conversation.nav.collapse';
+        els.conversationCollapseBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+        els.conversationCollapseBtn.setAttribute('aria-label', t(key));
+        els.conversationCollapseBtn.setAttribute('title', t(key));
+        els.conversationCollapseBtn.setAttribute('data-i18n-aria-label', key);
+        els.conversationCollapseBtn.setAttribute('data-i18n-title', key);
+        els.conversationCollapseBtn.textContent = collapsed ? '›' : '‹';
+      }
+      function setConversationCollapsed(collapsed, persist = true) {
+        const next = !!collapsed;
+        const was = !!state.roomUi.conversationCollapsed;
+        state.roomUi.conversationCollapsed = next;
+        updateConversationCollapseUI();
+        if (persist) {
+          try { localStorage.setItem(CONVERSATION_COLLAPSED_STORAGE_KEY, next ? '1' : '0'); } catch (_) {}
+        }
+        // Collapsing hides the focused control's container: keep focus on the
+        // toggle, which stays visible in the rail.
+        if (next && !was && els.conversationCollapseBtn && els.conversationNav
+          && els.conversationNav.contains(document.activeElement)
+          && document.activeElement !== els.conversationCollapseBtn) {
+          els.conversationCollapseBtn.focus();
+        }
       }
       function setMobilePane(pane) {
         const was = state.roomUi.mobilePane;
@@ -10828,9 +11078,7 @@ import {
         // fallback, never the preview text.
         const original = state.chatRecords.find((r) => r && r.id === reply.id) || null;
         if (els.chatReplyAuthor) {
-          els.chatReplyAuthor.textContent = original
-            ? (original.mine ? t('chat.you') : (original.name || ('…' + original.fromShort)))
-            : t('chat.reply.missing');
+          els.chatReplyAuthor.textContent = original ? chatRecordAuthorName(original) : t('chat.reply.missing');
         }
         if (els.chatReplyExcerpt) {
           els.chatReplyExcerpt.textContent = original
@@ -11634,6 +11882,13 @@ import {
         setMobilePane('chat');
         els.conversationBackBtn.focus();
       });
+      if (els.conversationCollapseBtn) {
+        els.conversationCollapseBtn.addEventListener('click', () => {
+          setConversationCollapsed(!state.roomUi.conversationCollapsed);
+        });
+        // State-dependent labels (collapse vs expand) survive a locale switch.
+        document.addEventListener('vdonzsi:langchange', updateConversationCollapseUI);
+      }
       els.conversationLeaveBtn.addEventListener('click', () => {
         if (shellActive() && state.shell.visibleRoom) { shellLeaveRoom(state.shell.visibleRoom); return; }
         leaveCurrentRoom(true);
@@ -12127,6 +12382,9 @@ import {
       // real mutation (which re-reads storage first) rewrites the list.
       state.roomUi.recentRooms = savedRoomsFromStorage();
       renderSavedRooms();
+      // Restore the docked sidebar's collapsed/expanded choice (this browser).
+      try { state.roomUi.conversationCollapsed = localStorage.getItem(CONVERSATION_COLLAPSED_STORAGE_KEY) === '1'; } catch (_) {}
+      updateConversationCollapseUI();
 
       // Expired-room startup pruning (homepage, no room key needed): the
       // plaintext expiry sidecars carry the deadlines; see

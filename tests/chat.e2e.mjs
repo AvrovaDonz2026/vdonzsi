@@ -1095,45 +1095,22 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
     // leaves, re-enters after the kill), replaying member = P3.
     // Deterministic peerId seeding (test-only, app untouched): the app's
     // pickChatSyncDonor takes the lexicographically smallest peerId among
-    // eligible donors. generatePeerId() is the FIRST crypto.getRandomValues
-    // consumer at startup (randomString(12) -> one 12-byte draw). An init
-    // script overrides exactly that first draw: P1 gets 12 zero bytes
-    // (peerId "-VD0100-A…") and P2 gets 12 0x01 bytes ("-VD0100-B…"), so
-    // donor A is ALWAYS P1; every later RNG call delegates to the original.
+    // eligible donors, and peerId is now a persisted per-browser UUID (so
+    // these contexts already carry one from earlier rooms). A room-scoped
+    // init script installs a fixed UUID before the app boots: P1 gets
+    // 00000001-… and P2 gets 00000002-…, so donor A is ALWAYS P1.
     // Room-scoped: the script no-ops on any navigation whose hash does not
     // name roomC, so later rooms (ZWSP, startup-prune) are never seeded.
     const roomC = `chat-c-${randomBytes(3).toString('hex')}`;
     const urlC = (mode) => `${root}?embed=1#${mode}=${encodeURIComponent(roomC)}&signal=${signal}`;
-    await p1.context.addInitScript((room) => {
+    await p1.context.addInitScript(({ room, uuid }) => {
       if (!location.hash.includes(room)) return; // room-scoped: no seed elsewhere
-      if (window.__peerIdSeeded) return;
-      window.__peerIdSeeded = true;
-      const orig = crypto.getRandomValues.bind(crypto);
-      let first = true;
-      crypto.getRandomValues = (arr) => {
-        if (first && arr && arr.length === 12) {
-          first = false;
-          arr.fill(0);
-          return arr;
-        }
-        return orig(arr);
-      };
-    }, roomC);
-    await p2.context.addInitScript((room) => {
+      try { localStorage.setItem('v_donz_si_identity_uuid_v1', uuid); } catch (_) {}
+    }, { room: roomC, uuid: '00000001-1111-4111-8111-111111111111' });
+    await p2.context.addInitScript(({ room, uuid }) => {
       if (!location.hash.includes(room)) return; // room-scoped: no seed elsewhere
-      if (window.__peerIdSeeded) return;
-      window.__peerIdSeeded = true;
-      const orig = crypto.getRandomValues.bind(crypto);
-      let first = true;
-      crypto.getRandomValues = (arr) => {
-        if (first && arr && arr.length === 12) {
-          first = false;
-          arr.fill(1);
-          return arr;
-        }
-        return orig(arr);
-      };
-    }, roomC);
+      try { localStorage.setItem('v_donz_si_identity_uuid_v1', uuid); } catch (_) {}
+    }, { room: roomC, uuid: '00000002-2222-4222-8222-222222222222' });
     secrets.push(roomC);
     const failCap = `failover ${tag}`;
     const failName = `failover-file-${tag}.bin`;
