@@ -43,6 +43,8 @@ jobs:
       - run: npm run test:manual
       - run: npm run test:ui
         if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+      - run: npm run test:receipts
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
       - run: npm run test:multiroom
         if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
       - run: npx playwright install --with-deps --no-shell firefox

@@ -772,21 +772,73 @@ async function testContrastAA(contrast) {
       msg.className = 'chat-msg';
       msg.innerHTML = '<div class="chat-head"><span class="chat-name">n</span><button class="chat-del" type="button">×</button></div>';
       document.getElementById('chatList').appendChild(msg);
-      const del = msg.querySelector('.chat-del');
-      out.chatDel = getComputedStyle(del).color;
-      out.chatDelBg = getComputedStyle(msg).backgroundColor;
-      out.chatDelOpacity = getComputedStyle(del).opacity;
+      window.__contrastDel = msg.querySelector('.chat-del');
       return out;
     });
+    // Actions intentionally hide at rest on a fine pointer; the opacity
+    // transition must finish before measuring, and the same element is
+    // checked both after keyboard focus and after hover.
+    const delOpacity = () => page.evaluate(() => {
+      const del = window.__contrastDel;
+      const msg = del.closest('.chat-msg');
+      return { opacity: getComputedStyle(del).opacity, color: getComputedStyle(del).color, bg: getComputedStyle(msg).backgroundColor };
+    });
+    const waitForOpacity = async (pred, how) => {
+      await page.waitForFunction((p) => {
+        const o = Number.parseFloat(getComputedStyle(window.__contrastDel).opacity);
+        return p === 'zero' ? o === 0 : o >= 1;
+      }, pred, { timeout: 5000 });
+      const m = await delOpacity();
+      assert(pred === 'zero' ? Number.parseFloat(m.opacity) === 0 : Number.parseFloat(m.opacity) >= 1,
+        `chat delete opacity wrong after ${how} (${m.opacity})`);
+      return m;
+    };
+    await page.locator('#chatList .chat-del').focus();
+    const focused = await waitForOpacity('one', 'keyboard focus');
+    const rFocus = contrast.ratio(focused.color, focused.bg);
+    assert(rFocus >= 4.5, `chat delete contrast ${rFocus.toFixed(2)} in ${theme} (focus)`);
+    // Focus masks hover: on a fine hover-capable pointer, park the pointer
+    // and blur first, wait for the hidden state, then hover anew.
+    const fineHover = await page.evaluate(() => matchMedia('(hover: hover) and (pointer: fine)').matches);
+    if (fineHover) {
+      await page.mouse.move(0, 0);
+      await page.evaluate(() => window.__contrastDel.blur());
+      await waitForOpacity('zero', 'blur with pointer away');
+    }
+    await page.locator('#chatList .chat-msg').last().hover();
+    const hovered = await waitForOpacity('one', 'hover');
+    const rHover = contrast.ratio(hovered.color, hovered.bg);
+    assert(rHover >= 4.5, `chat delete contrast ${rHover.toFixed(2)} in ${theme} (hover)`);
     for (const st of ['wait', 'retry']) {
       const r = contrast.ratio(pairs.badges[st], pairs.badgeBg);
       assert(r >= 4.5, `badge.${st} contrast ${r.toFixed(2)} in ${theme}`);
     }
-    assert(Number.parseFloat(pairs.chatDelOpacity) >= 1, `chat delete still translucent (${pairs.chatDelOpacity})`);
-    const rDel = contrast.ratio(pairs.chatDel, pairs.chatDelBg);
-    assert(rDel >= 4.5, `chat delete contrast ${rDel.toFixed(2)} in ${theme}`);
     await context.close();
   }
+  // Touch (coarse pointer): actions have no hiding rule, so they are fully
+  // opaque and AA at rest, without focus or hover.
+  const touchCtx = await browser.newContext({ viewport: { width: 375, height: 812 }, hasTouch: true, isMobile: true });
+  await touchCtx.addInitScript((theme) => { try { localStorage.setItem('v_donz_si_theme_v1', theme); localStorage.setItem('v_donz_si_lang_v1', 'en'); } catch {} }, 'day');
+  await touchCtx.route('**/*', (route) => {
+    const u = route.request().url();
+    return u.startsWith(`http://127.0.0.1:${server.port}`) ? route.continue() : route.abort();
+  });
+  const tpage = await touchCtx.newPage();
+  await tpage.goto(`http://127.0.0.1:${server.port}/index.html${ROOM_HASH}`, { waitUntil: 'load' });
+  await tpage.waitForFunction(() => window.VDonzI18n);
+  const touch = await tpage.evaluate(() => {
+    const msg = document.createElement('div');
+    msg.className = 'chat-msg';
+    msg.innerHTML = '<div class="chat-head"><span class="chat-name">n</span><button class="chat-del" type="button">×</button></div>';
+    document.getElementById('chatList').appendChild(msg);
+    const del = msg.querySelector('.chat-del');
+    return { coarse: matchMedia('(pointer: coarse)').matches, opacity: getComputedStyle(del).opacity, color: getComputedStyle(del).color, bg: getComputedStyle(msg).backgroundColor };
+  });
+  assert(touch.coarse, 'touch context is not a coarse pointer');
+  assert(Number.parseFloat(touch.opacity) >= 1, `chat delete hidden on touch at rest (${touch.opacity})`);
+  const rTouch = contrast.ratio(touch.color, touch.bg);
+  assert(rTouch >= 4.5, `chat delete contrast ${rTouch.toFixed(2)} on touch`);
+  await touchCtx.close();
 }
 
 async function testLandingPrimaryAction() {

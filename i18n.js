@@ -294,6 +294,8 @@
       'chat.search.close': '关闭查找',
       'chat.search.count.aria': '第 {current} 个匹配，共 {total} 个',
       'chat.search.none': '无匹配',
+      'chat.receipt.sent': '已发送',
+      'chat.receipt.delivered': '已送达',
       // Conversation-first UI
       'conversation.title': '房间',
       'conversation.live': '在线 · 后台运行',
@@ -757,6 +759,8 @@
       'chat.search.close': 'Close find',
       'chat.search.count.aria': 'Match {current} of {total}',
       'chat.search.none': 'No match',
+      'chat.receipt.sent': 'Sent',
+      'chat.receipt.delivered': 'Delivered',
       // Conversation-first UI
       'conversation.title': 'Rooms',
       'conversation.live': 'Live · running in background',

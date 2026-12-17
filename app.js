@@ -2354,6 +2354,8 @@ import {
             }
           } else if (msg.type === 'chat-message') {
             handleChatMessage(session, msg);
+          } else if (msg.type === 'chat-delivery-ack') {
+            handleChatDeliveryAck(session, msg);
           } else if (msg.type === 'chat-sync-request') {
             handleChatSyncRequest(session, msg);
           } else if (msg.type === 'chat-sync-offer') {
@@ -4008,6 +4010,9 @@ import {
       //                   file:{name,size,mime}|null, replyTo:id}
       //                   (transferId is receiver-local, never sent; replyTo is the
       //                   original stable record id, never quoted text)
+      //   chat-delivery-ack {type, v:1, id}  receiver → sender, for LIVE text only
+      //                   (control frame: delivered = at least one ACK, not read;
+      //                   never a chat record, badge, divider or unread state)
       //   voice-state    {type, state:'live'|'muted'|'off'}
       //   voice-offer/-answer/-ice {type, sdp|candidate}  (voicePc negotiation)
       //   voice-stop     {type}  (peer left voice; receiver tears down its voicePc)
@@ -4386,6 +4391,11 @@ import {
         const d = new Date(rec.ts || Date.now());
         timeEl.textContent = Number.isFinite(d.getTime()) ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
         head.appendChild(nameEl); head.appendChild(timeEl);
+        // Delivery ticks exist ONLY for own live text that reached at least
+        // one peer: file records, offline/local-only sends and legacy records
+        // without a known state (sent|delivered) stay tick-less. Updated IN
+        // PLACE when a live ACK arrives — never a bubble re-render.
+        if (chatReceiptEligible(rec)) head.appendChild(chatReceiptNode(rec));
         const del = document.createElement('button');
         del.type = 'button';
         del.className = 'chat-del';
@@ -4820,7 +4830,7 @@ import {
           if (!session || !msg || !isCurrentPeerSession(session)) return;
           if (msg.v !== 1 || msg.kind !== 'text') return;
           if (typeof msg.id !== 'string' || !msg.id || msg.id.length > 80) return;
-          if (msg.from !== session.remotePeerId) return;
+          if (msg.from !== session.remotePeerId || msg.from === state.peerId) return;
           if (typeof msg.text !== 'string' || Array.from(msg.text).length > CHAT_TEXT_MAX_CODEPOINTS) return;
           if (typeof msg.name !== 'string' || Array.from(msg.name).length > CHAT_NAME_MAX_CODEPOINTS) return;
           if (!Number.isSafeInteger(msg.ts) || msg.ts <= 0) return;
@@ -4830,6 +4840,12 @@ import {
             ts: msg.ts, kind: 'text', file: null, replyTo: sanitizeChatReplyTo(msg.replyTo),
             mine: false, read: false,
           });
+          // ACK the LIVE text only (history replay never reaches this handler;
+          // own messages were rejected above). Pure control traffic: no
+          // record, badge, divider or unread state is created by this frame.
+          if (session.dcCtrl && session.dcCtrl.readyState === 'open') {
+            try { session.dcCtrl.send(JSON.stringify({ type: 'chat-delivery-ack', v: 1, id: msg.id })); } catch (_) {}
+          }
         } catch (_) {}
       }
 
@@ -5864,6 +5880,73 @@ import {
       }
 
       // ---------- sending ----------
+      // Delivery ticks are local-only state for own live TEXT successfully
+      // handed to at least one peer. 'delivered' means at least one recipient
+      // ACKed — it never means read.
+      function chatReceiptEligible(rec) {
+        return !!(rec && rec.mine === true && rec.kind === 'text' &&
+          (rec.delivery === 'sent' || rec.delivery === 'delivered'));
+      }
+      function setChatReceipt(node, delivery) {
+        const delivered = delivery === 'delivered';
+        const key = delivered ? 'chat.receipt.delivered' : 'chat.receipt.sent';
+        node.textContent = delivered ? '✓✓' : '✓';
+        node.dataset.state = delivered ? 'delivered' : 'sent';
+        node.setAttribute('data-i18n-title', key);
+        node.title = t(key);
+      }
+      function chatReceiptNode(rec) {
+        const node = document.createElement('span');
+        node.className = 'chat-receipt';
+        setChatReceipt(node, rec.delivery);
+        return node;
+      }
+      // In-place single-node refresh (no bubble re-render, no scroll jump):
+      // creates the tick after a successful live send, advances it on ACK.
+      function refreshChatReceipt(rec) {
+        const list = els.chatList;
+        const msg = list ? list.querySelector('[data-chat-id="' + CSS.escape(rec.id) + '"]') : null;
+        const head = msg ? msg.querySelector('.chat-head') : null;
+        if (!head) return;
+        let node = head.querySelector('.chat-receipt');
+        if (!node) {
+          node = chatReceiptNode(rec);
+          const timeEl = head.querySelector('.chat-time');
+          if (timeEl) timeEl.after(node); else head.appendChild(node);
+        } else {
+          setChatReceipt(node, rec.delivery);
+        }
+      }
+      // Sender side: only a known own live-text record advances, and only
+      // from 'sent' → 'delivered' (idempotent: duplicates, unknown ids and
+      // late ACKs for deleted/cleared/evicted records are ignored). The
+      // transient eligibility list holds lightweight peer ids only (never
+      // session objects, never persisted) and lives on the bounded record.
+      function handleChatDeliveryAck(session, msg) {
+        try {
+          if (!session || !msg || !isCurrentPeerSession(session)) return;
+          if (msg.v !== 1 || typeof msg.id !== 'string' || !msg.id || msg.id.length > 80) return;
+          const rec = state.chatRecords.find((r) => r && r.id === msg.id && r.mine && r.kind === 'text');
+          if (!rec || rec.delivery !== 'sent') return;
+          // Current-room guard: the record must belong to this room epoch and
+          // the ACK must come from a peer the live send actually reached.
+          if (rec._deliveryEpoch !== state.roomEpoch) return;
+          if (!Array.isArray(rec._deliveryPeers) || !rec._deliveryPeers.includes(session.remotePeerId)) return;
+          rec.delivery = 'delivered';
+          delete rec._deliveryPeers;
+          delete rec._deliveryEpoch;
+          refreshChatReceipt(rec);
+          // Same immediate snapshot write live sends use: delivered survives
+          // reload with no extra pending tracker.
+          persistChatRecordForSend();
+        } catch (_) {}
+      }
+      function markChatDeliverySent(rec, peerIds) {
+        rec.delivery = 'sent';
+        rec._deliveryPeers = peerIds; // lightweight remote peer ids; transient
+        rec._deliveryEpoch = state.roomEpoch;
+        refreshChatReceipt(rec);
+      }
       function buildChatRecord(text, kind, file) {
         const replyTo = sanitizeChatReplyTo(state.roomUi.chatReply && state.roomUi.chatReply.id);
         return {
@@ -5873,7 +5956,7 @@ import {
         };
       }
       function fanOutChatRecord(rec) {
-        let sentTo = 0;
+        const sentTo = [];
         const payload = JSON.stringify({
           type: 'chat-message', v: 1, id: rec.id, from: state.peerId,
           name: rec.name || '', text: rec.text || '', ts: rec.ts, kind: rec.kind,
@@ -5881,7 +5964,10 @@ import {
           ...(rec.replyTo ? { replyTo: rec.replyTo } : {}),
         });
         for (const se of openCtrlSessions()) {
-          try { se.dcCtrl.send(payload); sentTo++; } catch (_) {}
+          try {
+            se.dcCtrl.send(payload);
+            if (typeof se.remotePeerId === 'string' && se.remotePeerId) sentTo.push(se.remotePeerId);
+          } catch (_) {}
         }
         return sentTo;
       }
@@ -5911,9 +5997,10 @@ import {
         if (!appendChatRecord(rec)) return;
         cancelChatReply();
         resetChatInput();
+        const sentPeers = fanOutChatRecord(rec);
+        if (sentPeers.length) markChatDeliverySent(rec, sentPeers);
         persistChatRecordForSend();
-        const n = fanOutChatRecord(rec);
-        setChatStatus(n > 0 ? null : 'chat.no.peers');
+        setChatStatus(sentPeers.length ? null : 'chat.no.peers');
         // Sending always brings the sender back to the latest message.
         scrollChatToLatest();
       }
@@ -7108,12 +7195,17 @@ import {
       // Synchronous persisted shape of one record (durable ids only — the
       // per-page transferId is transport-local and never serialized).
       function persistedChatRecord(rec) {
+        const mine = !!rec.mine;
+        const delivery = mine && rec.kind === 'text' && (rec.delivery === 'sent' || rec.delivery === 'delivered')
+          ? rec.delivery : null;
         return {
           id: rec.id, from: rec.from, fromShort: rec.fromShort, name: rec.name,
           text: rec.text, ts: rec.ts, kind: rec.kind,
           file: rec.file ? { aid: rec.file.aid || '', name: rec.file.name, size: rec.file.size, mime: rec.file.mime } : null,
           replyTo: sanitizeChatReplyTo(rec.replyTo),
-          mine: !!rec.mine, read: !!rec.read,
+          mine, read: !!rec.read,
+          // Transient eligibility/epoch fields are deliberately never written.
+          ...(delivery ? { delivery } : {}),
         };
       }
       function sanitizeStoredChatRecord(raw, fallbackMine) {
@@ -7130,6 +7222,9 @@ import {
           if (!fname || !Number.isSafeInteger(fsize) || fsize < 0 || fsize > CHAT_SYNC_ATTACHMENT_MAX || !aid) return null;
           file = { aid, name: fname, size: fsize, mime: sanitizeIncomingMime(raw.file.mime) };
         }
+        const mine = raw.mine === true || fallbackMine === true;
+        const delivery = mine && kind === 'text' && (raw.delivery === 'sent' || raw.delivery === 'delivered')
+          ? raw.delivery : null;
         return {
           id: raw.id,
           from: typeof raw.from === 'string' ? raw.from.slice(0, 64) : '',
@@ -7138,8 +7233,11 @@ import {
           text: sanitizeChatText(raw.text),
           ts, kind, file,
           replyTo: sanitizeChatReplyTo(raw.replyTo),
-          mine: raw.mine === true || fallbackMine === true,
+          mine,
           read: raw.mine === true ? true : raw.read === true,
+          // Legacy records without a known delivery state stay tick-less;
+          // file records never carry receipt state.
+          ...(delivery ? { delivery } : {}),
         };
       }
 
