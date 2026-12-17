@@ -125,8 +125,9 @@ export function createChatHarness(log = () => {}) {
       return route.abort();
     });
     const page = await context.newPage();
-    page.on('pageerror', (e) => log('pageerror', String((e && e.message) || e)));
-    return { page, context };
+    const pageErrors = [];
+    page.on('pageerror', (e) => { pageErrors.push(String((e && e.message) || e)); log('pageerror', pageErrors[pageErrors.length - 1]); });
+    return { page, context, pageErrors };
   }
   // Mobile touch client: 375x812, hasTouch/isMobile so the coarse-pointer
   // rules apply. Same relay/localStorage/route setup as createPage.
@@ -147,8 +148,9 @@ export function createChatHarness(log = () => {}) {
       return route.abort();
     });
     const page = await context.newPage();
-    page.on('pageerror', (e) => log('pageerror', String((e && e.message) || e)));
-    return { page, context };
+    const pageErrors = [];
+    page.on('pageerror', (e) => { pageErrors.push(String((e && e.message) || e)); log('pageerror', pageErrors[pageErrors.length - 1]); });
+    return { page, context, pageErrors };
   }
   async function teardown() {
     for (const br of browsers) { try { await br.close(); } catch {} }

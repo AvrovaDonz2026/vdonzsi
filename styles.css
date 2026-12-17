@@ -1676,6 +1676,178 @@
     /* Sidebar-style stacks inside details */
     .room-details .card { flex: none; }
 
+    /* Shared content: collapsed native details below members. Telegram-style
+       underline tabs, a compact searchable list of files/links. Every row has
+       a jump button that reveals the original message; link rows ADD a copy
+       button that copies only the URL (no preview, no navigation). All
+       strings come from i18n; icons are text badges, never images. */
+    .shared-content {
+      flex: none;
+      border-top: 1px solid var(--rule);
+    }
+    .shared-content > summary {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-height: 36px;
+      /* The uppercase label is long: let it ellipsize instead of widening the
+         drawer's scrollWidth. */
+      min-width: 0;
+      overflow: hidden;
+      padding: 6px 2px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--muted);
+      cursor: pointer;
+      list-style: none;
+    }
+    .shared-content > summary::-webkit-details-marker { display: none; }
+    .shared-content > summary::after {
+      content: '▸';
+      margin-left: auto;
+      font-size: 10px;
+      transition: transform 120ms var(--ease);
+    }
+    .shared-content[open] > summary::after { transform: rotate(90deg); }
+    .shared-count {
+      flex: none;
+      min-width: 18px;
+      padding: 0 5px;
+      border: 1px solid var(--rule);
+      border-radius: 999px;
+      background: var(--panel-3);
+      font-size: 10px;
+      text-align: center;
+      color: var(--ink-2);
+    }
+    .shared-tabs {
+      display: flex;
+      gap: 2px;
+      border-bottom: 1px solid var(--rule);
+    }
+    .shared-tab {
+      flex: none;
+      min-height: 36px;
+      background: none;
+      border: none;
+      border-bottom: 2px solid transparent;
+      padding: 6px 10px;
+      font-family: var(--font-ui);
+      font-size: 12px;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .shared-tab[aria-pressed="true"] {
+      color: var(--seal);
+      border-bottom-color: var(--seal);
+    }
+    .shared-tab:hover { color: var(--ink); }
+    .shared-search {
+      width: 100%;
+      min-width: 0;
+      min-height: 36px;
+      margin: 8px 0 4px;
+      padding: 5px 9px;
+      background: var(--panel);
+      border: 1px solid var(--rule-2);
+      border-radius: 8px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink);
+    }
+    .shared-search:focus { border-color: var(--seal); }
+    .shared-list {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      max-height: 260px;
+      overflow-y: auto;
+      min-width: 0;
+    }
+    .shared-row {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      min-width: 0;
+    }
+    .shared-jump {
+      flex: 1 1 auto;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-height: 36px;
+      padding: 4px 6px;
+      background: none;
+      border: none;
+      border-radius: 6px;
+      color: var(--ink);
+      text-align: left;
+      cursor: pointer;
+    }
+    .shared-jump:hover, .shared-jump:focus-visible { background: var(--panel-3); }
+    .shared-icon {
+      flex: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 26px;
+      height: 20px;
+      padding: 0 3px;
+      border: 1px solid var(--rule);
+      border-radius: 4px;
+      background: var(--panel-2);
+      font-family: var(--font-mono);
+      font-size: 9px;
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
+      color: var(--ink-2);
+    }
+    .shared-icon.is-link { color: var(--seal); border-color: color-mix(in srgb, var(--seal) 40%, var(--rule)); }
+    .shared-info {
+      flex: 1 1 auto;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+    }
+    .shared-name {
+      font-size: 12px;
+      color: var(--ink);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .shared-meta {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .shared-copy {
+      flex: none;
+      min-width: 36px;
+      min-height: 36px;
+      padding: 4px 8px;
+      background: none;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .shared-copy:hover, .shared-copy:focus-visible { color: var(--seal); border-color: var(--rule); }
+    .shared-empty {
+      padding: 8px 2px;
+      font-size: 11px;
+      color: var(--muted);
+      text-align: center;
+    }
+
     .link-row {
       display: flex;
       gap: 6px;

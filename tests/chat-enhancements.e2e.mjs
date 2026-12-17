@@ -271,6 +271,136 @@ try {
   await b.page.keyboard.press('Escape');
   await until(() => b.page.evaluate(() => !document.querySelector('#chatList.chat-selecting')), 'selection cancelled after attachment');
 
+  // ---- Shared content: B's drawer lists the RECEIVED attachment and a link
+  // message. File search; jump closes the drawer; links search; real-clipboard
+  // copy; an edit that CHANGES the URL is reflected. ----
+  const sharedUrl = `http://127.0.0.1:9/shared-${TOK}.txt`;
+  const editedUrl = `http://127.0.0.1:9/edited-${TOK}.html`;
+  const linkText = `see ${sharedUrl}`;
+  // Unsafe/credentialed URLs must never become shared link rows.
+  const badUrls = [`javascript:alert(1)`, `https://user:pass@127.0.0.1:9/cred-${TOK}`, `data:text/html,<b>${TOK}</b>`];
+  // No request may ever go out for a shared URL (no preview, no fetch):
+  // listen BEFORE the links are sent.
+  const requested = [];
+  b.page.on('request', (req) => requested.push(req.url()));
+  await send(b.page, linkText);
+  await waitText(a.page, linkText, 'A receives the link message');
+  await send(b.page, badUrls.join(' '));
+  await waitText(a.page, badUrls.join(' '), 'A receives the unsafe URL message');
+  await openRoomDetails(b.page);
+  const shared = b.page.locator('#roomShared');
+  await shared.locator('summary').click();
+  await b.page.locator('#roomShared[open]').waitFor({ state: 'attached', timeout: 15000 });
+  const sharedCount = () => b.page.evaluate(() =>
+    Number((document.getElementById('sharedCount')?.textContent || '').match(/\d+/)?.[0] || 0));
+  await until(() => sharedCount().then((n) => n >= 1), 'shared count lists items');
+  const tabs = await b.page.evaluate(() => ({
+    files: document.getElementById('sharedFilesBtn')?.getAttribute('aria-pressed'),
+    links: document.getElementById('sharedLinksBtn')?.getAttribute('aria-pressed'),
+  }));
+  assert(tabs.files === 'true' || tabs.links === 'true', `no shared tab is pressed: ${JSON.stringify(tabs)}`);
+  // File search narrows to the real received attachment.
+  await b.page.locator('#sharedFilesBtn').click();
+  await b.page.fill('#sharedSearch', attachName);
+  await until(() => b.page.evaluate((n) => Array.from(document.querySelectorAll('#sharedList .shared-row .shared-name'))
+    .some((el) => (el.textContent || '').includes(n)), attachName), 'file search finds the attachment');
+  // Jump to the original message closes the drawer; the download stays there.
+  await b.page.locator('#sharedList .shared-row .shared-jump').first().click();
+  await b.page.locator('#roomDetailsPanel').waitFor({ state: 'hidden', timeout: 15000 });
+  await bDl.waitFor({ state: 'visible', timeout: 15000 });
+  // Links tab: the http(s) message is listed; no preview, no navigation.
+  await openRoomDetails(b.page);
+  await b.page.locator('#sharedLinksBtn').click();
+  await b.page.fill('#sharedSearch', `shared-${TOK}`);
+  // The URL itself lives in .shared-name.
+  await until(() => b.page.evaluate((u) => Array.from(document.querySelectorAll('#sharedList .shared-row .shared-name'))
+    .some((el) => (el.textContent || '').includes(u)), sharedUrl), 'link search finds the URL in .shared-name');
+  for (const bad of ['javascript:', `cred-${TOK}`, `data:text`]) {
+    assert(!(await b.page.evaluate((x) => Array.from(document.querySelectorAll('#sharedList .shared-row'))
+      .some((row) => (row.textContent || '').includes(x)), bad)), `unsafe/credentialed URL listed: ${bad}`);
+  }
+  assert(b.page.url().startsWith(baseUrl) && b.page.url().includes(room), 'shared link preview navigated away');
+  // Search by sender name narrows to that sender's items.
+  await b.page.fill('#sharedSearch', `B-${TOK}`);
+  await until(() => b.page.evaluate(() => document.querySelectorAll('#sharedList .shared-row').length >= 1), 'sender search lists rows');
+  await b.page.fill('#sharedSearch', `shared-${TOK}`);
+  await until(() => b.page.evaluate((u) => Array.from(document.querySelectorAll('#sharedList .shared-row .shared-name'))
+    .some((el) => (el.textContent || '').includes(u)), sharedUrl), 'link row restored after sender search');
+  // Copy the URL through the row's copy control (real clipboard on B).
+  await b.page.locator('#sharedList .shared-row .shared-copy').first().click();
+  const copiedUrl = await until(() => b.page.evaluate((want) =>
+    navigator.clipboard.readText().then((v) => (v === want ? v : '')).catch(() => ''), sharedUrl), 'link URL copied');
+  assert(copiedUrl === sharedUrl, `copied URL mismatch: ${JSON.stringify(copiedUrl)}`);
+  // Empty search state.
+  await b.page.fill('#sharedSearch', `no-such-${TOK}`);
+  await b.page.locator('#sharedEmpty').waitFor({ state: 'visible', timeout: 15000 });
+  await b.page.fill('#sharedSearch', '');
+  // An edit that CHANGES the URL: the old URL disappears and the new one is
+  // listed.
+  await b.page.locator(`#chatList .chat-msg:has(.chat-text:text-is("${linkText}"))`).click({ button: 'right' });
+  await b.page.locator('#chatContextMenu [data-chat-action="edit"]').click();
+  const editedLink = `see ${editedUrl}`;
+  await b.page.fill('#chatInput', editedLink);
+  await b.page.click('#chatSendBtn');
+  await waitText(a.page, editedLink, 'A receives the edited link text');
+  await b.page.fill('#sharedSearch', '');
+  await until(() => b.page.evaluate(([oldU, newU]) => {
+    const names = Array.from(document.querySelectorAll('#sharedList .shared-row .shared-name')).map((el) => el.textContent || '');
+    return names.some((n) => n.includes(newU)) && !names.some((n) => n.includes(oldU));
+  }, [sharedUrl, editedUrl]), 'shared list shows the new URL and drops the old one');
+  // Nothing ever requested either shared URL.
+  assert(!requested.some((u) => u.includes(`shared-${TOK}`) || u.includes(`edited-${TOK}`) || u.includes(`cred-${TOK}`)),
+    `a request went out for a shared URL: ${JSON.stringify(requested.filter((u) => /shared-|edited-|cred-/.test(u)))}`);
+
+  // ---- Balanced parentheses URL survives surrounding punctuation. The
+  // trailing '.' and ',' and ')' outside the URL must not be swallowed. ----
+  const parenUrl = 'https://example.org/a_(b)';
+  const parenText = `(${parenUrl}), and "${parenUrl}".`;
+  await send(b.page, parenText);
+  await waitText(a.page, parenText, 'A receives the parenthesized URL message');
+  const parenRows = await until(() => b.page.evaluate((u) => {
+    const rows = Array.from(document.querySelectorAll('#sharedList .shared-row .shared-name'))
+      .map((el) => el.textContent || '').filter((n) => n.includes('example.org'));
+    return rows.length ? rows : null;
+  }, parenUrl), 'balanced URL listed');
+  assert(parenRows.every((n) => n.trim() === parenUrl), `balanced URL altered: ${JSON.stringify(parenRows)}`);
+  assert(parenRows.every((n) => !/[.,]$/.test(n.trim())), `punctuation swallowed into the URL: ${JSON.stringify(parenRows)}`);
+
+  // ---- 51 links in ONE message: first page + Show more, then search beyond
+  // the initial page while the UI stays usable. ----
+  const bulkCount = 51;
+  const bulkTag = `bulk-${TOK}`;
+  const bulkUrl = (i) => `https://bulk.example/${bulkTag}/${i}`;
+  const bulkText = Array.from({ length: bulkCount }, (_, i) => bulkUrl(i)).join(' ');
+  await send(b.page, bulkText);
+  await waitText(a.page, bulkText, 'A receives the 51-link message');
+  await b.page.fill('#sharedSearch', bulkTag);
+  // The initial page is bounded (fewer than all 51 rows shown at once).
+  const moreBtn = b.page.locator('#sharedMoreBtn');
+  await moreBtn.waitFor({ state: 'visible', timeout: 15000 });
+  const firstPage = await b.page.locator('#sharedList .shared-row').count();
+  assert(firstPage > 0 && firstPage < bulkCount, `initial page not bounded: ${firstPage}/${bulkCount}`);
+  // Search beyond the initial page BEFORE expanding: the 51st link is
+  // findable by exact text even though it was never rendered.
+  await b.page.fill('#sharedSearch', bulkUrl(bulkCount - 1));
+  await until(() => b.page.evaluate((u) => Array.from(document.querySelectorAll('#sharedList .shared-row .shared-name'))
+    .some((el) => (el.textContent || '').includes(u)), bulkUrl(bulkCount - 1)), 'search reaches beyond the first page');
+  // Restore the tag filter and expand with Show more.
+  await b.page.fill('#sharedSearch', bulkTag);
+  await b.page.locator('#sharedList .shared-row').first().waitFor({ state: 'visible', timeout: 15000 });
+  await moreBtn.click();
+  await until(() => b.page.evaluate((n) => document.querySelectorAll('#sharedList .shared-row').length > n, firstPage),
+    'Show more appends rows');
+  const afterMore = await b.page.locator('#sharedList .shared-row').count();
+  assert(afterMore <= bulkCount, `more rows than links: ${afterMore}/${bulkCount}`);
+  // UI remains usable: the search field accepts input and the tabs toggle.
+  await b.page.fill('#sharedSearch', '');
+  await b.page.locator('#sharedFilesBtn').click();
+  await b.page.locator('#sharedLinksBtn').click();
+  await b.page.fill('#sharedSearch', bulkTag);
+  await until(() => b.page.evaluate(() => document.querySelectorAll('#sharedList .shared-row').length > 0), 'UI usable after paging');
+  await b.page.fill('#sharedSearch', '');
+
   // ---- Reload on A (single reload): pin survives, then unpin clears it;
   // the batch-deleted messages must not resurrect while the edited marker
   // still loads from history ----
@@ -433,7 +563,50 @@ try {
     `check slot escapes the bubble: ${JSON.stringify({ checkSlot: selGeom.checkSlot, bubble: selGeom.bubble })}`);
   await touch.page.locator('#chatSelectionCancel').tap();
   await until(() => touch.page.evaluate(() => !document.querySelector('#chatList.chat-selecting')), 'mobile selection cancelled by tap');
+  // The cancel restores the composer: this send must happen BEFORE the
+  // drawer opens (opening it covers the composer on the single-pane layout).
+  const longUrl = `https://example.com/${'very-long-path-'.repeat(12)}${TOK}.html`;
+  await send(touch.page, `long ${longUrl}`);
+  // Shared panel on mobile NIGHT: a long URL stays inside the drawer
+  // (ellipsis, no horizontal overflow) and rows meet the 36px touch target.
+  await openRoomDetails(touch.page);
+  await touch.page.locator('#roomShared summary').tap();
+  await touch.page.locator('#roomShared[open]').waitFor({ state: 'attached', timeout: 15000 });
+  await touch.page.locator('#sharedLinksBtn').tap();
+  await touch.page.fill('#sharedSearch', 'very-long-path');
+  await until(() => touch.page.evaluate(() => document.querySelectorAll('#sharedList .shared-row').length >= 1), 'mobile shared link row');
+  const sharedGeom = await touch.page.evaluate(() => {
+    const panel = document.getElementById('roomShared');
+    const pr = panel.getBoundingClientRect();
+    const rows = Array.from(document.querySelectorAll('#sharedList .shared-row'));
+    const jump = rows[0]?.querySelector('.shared-jump')?.getBoundingClientRect();
+    const copy = rows[0]?.querySelector('.shared-copy')?.getBoundingClientRect();
+    const name = rows[0]?.querySelector('.shared-name');
+    return {
+      mode: document.documentElement.getAttribute('data-mode'),
+      panel: { left: pr.left, right: pr.right },
+      viewport: { w: innerWidth, h: innerHeight },
+      panelOverflow: panel.scrollWidth - panel.clientWidth,
+      pageOverflow: document.documentElement.scrollWidth - innerWidth,
+      jump: jump ? { w: Math.round(jump.width), h: Math.round(jump.height), right: jump.right } : null,
+      copy: copy ? { w: Math.round(copy.width), h: Math.round(copy.height) } : null,
+      nameEllipsis: name ? getComputedStyle(name).textOverflow : null,
+      nameClipped: name ? name.scrollWidth > name.clientWidth : null,
+    };
+  });
+  assert(sharedGeom.mode === 'night', 'shared panel measured outside night mode');
+  assert(sharedGeom.panel.left >= 0 && sharedGeom.panel.right <= sharedGeom.viewport.w,
+    `shared panel escapes the viewport: ${JSON.stringify(sharedGeom)}`);
+  assert(sharedGeom.panelOverflow <= 0, `shared panel overflows horizontally by ${sharedGeom.panelOverflow}px`);
+  assert(sharedGeom.pageOverflow <= 0, `page overflows horizontally by ${sharedGeom.pageOverflow}px`);
+  assert(sharedGeom.nameEllipsis === 'ellipsis' && sharedGeom.nameClipped,
+    `long URL is not ellipsized: ${JSON.stringify(sharedGeom)}`);
+  for (const [ctl, g] of [['shared-jump', sharedGeom.jump], ['shared-copy', sharedGeom.copy]]) {
+    assert(g && g.w >= 36 && g.h >= 36, `${ctl} is ${g && g.w}x${g && g.h} under coarse pointer (<36)`);
+  }
   await touch.context.close();
+  // No uncaught page errors anywhere in this run, including the touch page.
+  for (const p of [a, b, touch]) assert(p.pageErrors.length === 0, `page errors: ${JSON.stringify(p.pageErrors)}`);
 
   log('result', 'PASS reactions sync, edit sync + marker, local pin survives reload then unpins, typing appears/hides, edit only on own; multi-select enter/toggle/Escape+draft, timeline-order copy, confirm cancel/accept local delete without resurrection, attachment toggles without download and copies its name; mobile picker in viewport with 36px options, night selection geometry');
   ok = true;

@@ -195,6 +195,8 @@ import {
           chatEditing: null,
           // Message multi-select (per-frame transient): Set(record ids) or null.
           chatSelection: null,
+          // Room-details shared content view (transient; default files tab).
+          sharedTab: 'files', sharedLimit: 50,
           // Local-only per-room pinned message (record id + room fp key; never in records).
           chatPinnedId: null, chatPinnedFp: null,
           // Incoming typing peers: peerId -> { name, timer }; outgoing throttle state.
@@ -454,6 +456,14 @@ import {
         roomDetailsBtn: $('roomDetailsBtn'),
         roomDetailsPanel: $('roomDetailsPanel'),
         roomDetailsCloseBtn: $('roomDetailsCloseBtn'),
+        roomShared: $('roomShared'),
+        sharedCount: $('sharedCount'),
+        sharedFilesBtn: $('sharedFilesBtn'),
+        sharedLinksBtn: $('sharedLinksBtn'),
+        sharedSearch: $('sharedSearch'),
+        sharedList: $('sharedList'),
+        sharedMoreBtn: $('sharedMoreBtn'),
+        sharedEmpty: $('sharedEmpty'),
         roomMediaBtn: $('roomMediaBtn'),
         roomMediaPanel: $('roomMediaPanel'),
         roomMemberList: $('roomMemberList'),
@@ -4282,6 +4292,7 @@ import {
           const focused = list.querySelector('[data-chat-id="' + CSS.escape(focusedSelectionId) + '"]');
           if (focused) focused.focus({ preventScroll: true });
         }
+        notifyRoomSharedChanged();
       }
       // Latest-message summary for the shell sidebar: the latest record's text
       // (or file name), truncated, never the full record. It READS current
@@ -4788,6 +4799,7 @@ import {
         refreshChatFileCards();
         applyChatPinnedUI();
         syncChatSelectionUI();
+        notifyRoomSharedChanged();
         scheduleChatPersist();
         return true;
       }
@@ -6306,6 +6318,7 @@ import {
         refreshChatEditedNode(rec);
         refreshChatQuotesForRecord(rec);
         updateChatEmptyState();
+        notifyRoomSharedChanged();
         if (state.roomUi.chatPinnedId === rec.id) applyChatPinnedUI();
         persistChatRecordForSend();
         stopChatTypingOutgoing();
@@ -6346,6 +6359,7 @@ import {
           refreshChatEditedNode(rec);
           refreshChatQuotesForRecord(rec);
           updateChatEmptyState();
+          notifyRoomSharedChanged();
           renderChatReplyBar();
           if (state.roomUi.chatPinnedId === rec.id) applyChatPinnedUI();
           scheduleChatPersist();
@@ -7781,6 +7795,8 @@ import {
         state.chatRestorePending.clear();
         for (const key of Array.from(state.chatSyncOut.keys())) state.chatSyncOut.delete(key);
         renderChatMessages();
+        clearRoomSharedRows();
+        setRoomSharedCount(0);
         // ---- first await: the durable half ----
         let ctx = ctxAtStart;
         let ctxDerived = false;
@@ -11811,6 +11827,236 @@ import {
             : t('voice.status.off');
         }
       }
+      // ---------- room details: shared content (files + links; local view) ----------
+      const ROOM_SHARED_PAGE_SIZE = 50;
+      const roomSharedUrlCache = new WeakMap();
+      function roomSharedFileExtension(name) {
+        const base = String(name || '');
+        const dot = base.lastIndexOf('.');
+        if (dot <= 0 || dot === base.length - 1) return '';
+        return base.slice(dot + 1).replace(/[^A-Za-z0-9]/g, '').slice(0, 4).toUpperCase();
+      }
+      function roomSharedCountChar(text, ch) {
+        let n = 0;
+        for (let i = 0; i < text.length; i++) if (text[i] === ch) n++;
+        return n;
+      }
+      function roomSharedTrimUrl(raw) {
+        let url = String(raw || '').trim();
+        const trailing = /[.,!?;:'"，。！？；：、）】》]+$/u;
+        for (;;) {
+          const before = url;
+          url = url.replace(trailing, '');
+          const last = url[url.length - 1];
+          if (last === ')' && roomSharedCountChar(url, ')') > roomSharedCountChar(url, '(')) {
+            url = url.slice(0, -1);
+          } else if (last === ']' && roomSharedCountChar(url, ']') > roomSharedCountChar(url, '[')) {
+            url = url.slice(0, -1);
+          } else if (last === '}' && roomSharedCountChar(url, '}') > roomSharedCountChar(url, '{')) {
+            url = url.slice(0, -1);
+          }
+          if (url === before) break;
+        }
+        return url;
+      }
+      function roomSharedLinksFromText(text) {
+        if (typeof text !== 'string' || !text) return [];
+        const out = [];
+        const re = /https?:\/\/[^\s<>"'`]+/gi;
+        let m;
+        while ((m = re.exec(text)) !== null) {
+          const raw = roomSharedTrimUrl(m[0]);
+          if (!raw) continue;
+          try {
+            const parsed = new URL(raw);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+            if (parsed.username || parsed.password) continue;
+            if (/^https?:\/\/[^/?#]*@/i.test(raw)) continue;
+            if (!parsed.hostname) continue;
+            out.push(raw);
+          } catch (_) {}
+        }
+        return out;
+      }
+      function roomSharedLinksFromRecord(rec) {
+        if (!rec || typeof rec !== 'object' || typeof rec.text !== 'string' || !rec.text) return [];
+        const cached = roomSharedUrlCache.get(rec);
+        if (cached && cached.text === rec.text) return cached.urls;
+        const urls = roomSharedLinksFromText(rec.text);
+        roomSharedUrlCache.set(rec, { text: rec.text, urls });
+        return urls;
+      }
+      function roomSharedTimeLabel(ts) {
+        const d = new Date(Number(ts) || 0);
+        if (!Number.isFinite(d.getTime()) || d.getTime() <= 0) return '';
+        try {
+          return d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+        } catch (_) { return d.toLocaleString(); }
+      }
+      function roomSharedWalk(onFile, onLink) {
+        const records = state.chatRecords;
+        let total = 0;
+        for (let i = records.length - 1; i >= 0; i--) {
+          const rec = records[i];
+          if (!rec || typeof rec.id !== 'string') continue;
+          if (rec.kind === 'file' && rec.file && rec.file.name) {
+            total++;
+            if (onFile) onFile(rec, rec.file);
+          }
+          const urls = roomSharedLinksFromRecord(rec);
+          for (let j = 0; j < urls.length; j++) {
+            total++;
+            if (onLink) onLink(rec, urls[j]);
+          }
+        }
+        return total;
+      }
+      function roomSharedTotalCount() {
+        return roomSharedWalk();
+      }
+      function roomSharedItemMatches(rec, label, query) {
+        if (!query) return true;
+        const hay = [
+          label,
+          chatRecordAuthorName(rec),
+          rec.name || '',
+          rec.fromShort || '',
+        ].join('\n').toLowerCase();
+        return hay.includes(query);
+      }
+      function roomSharedItemMeta(item) {
+        const parts = [];
+        if (item.kind === 'file') parts.push(formatBytes(item.size));
+        const sender = chatRecordAuthorName(item.rec);
+        if (sender) parts.push(sender);
+        const time = roomSharedTimeLabel(item.rec.ts);
+        if (time) parts.push(time);
+        return parts.join(' · ');
+      }
+      function roomSharedRow(item) {
+        const row = document.createElement('div');
+        row.className = 'shared-row';
+        row.dataset.sharedKind = item.kind;
+        const jump = document.createElement('button');
+        jump.type = 'button';
+        jump.className = 'shared-jump';
+        jump.dataset.sharedId = item.id;
+        jump.setAttribute('aria-label', t('shared.jump.aria', { name: item.kind === 'file' ? item.name : item.url }));
+        const icon = document.createElement('span');
+        icon.className = 'shared-icon' + (item.kind === 'link' ? ' is-link' : '');
+        icon.textContent = item.kind === 'link' ? '🔗' : (roomSharedFileExtension(item.name) || 'FILE');
+        const info = document.createElement('span');
+        info.className = 'shared-info';
+        const name = document.createElement('span');
+        name.className = 'shared-name';
+        name.textContent = item.kind === 'file' ? item.name : item.url;
+        const meta = document.createElement('span');
+        meta.className = 'shared-meta';
+        meta.textContent = roomSharedItemMeta(item);
+        info.appendChild(name);
+        info.appendChild(meta);
+        jump.appendChild(icon);
+        jump.appendChild(info);
+        row.appendChild(jump);
+        if (item.kind === 'link') {
+          const copy = document.createElement('button');
+          copy.type = 'button';
+          copy.className = 'shared-copy';
+          copy.dataset.sharedUrl = item.url;
+          copy.textContent = t('shared.copy');
+          copy.title = t('shared.copy');
+          copy.setAttribute('aria-label', t('shared.copy.aria', { url: item.url }));
+          row.appendChild(copy);
+        }
+        return row;
+      }
+      function clearRoomSharedRows() {
+        if (els.sharedList) els.sharedList.replaceChildren();
+        if (els.sharedMoreBtn) els.sharedMoreBtn.classList.add('hidden');
+        if (els.sharedEmpty) {
+          els.sharedEmpty.textContent = t('shared.empty');
+          els.sharedEmpty.classList.remove('hidden');
+        }
+      }
+      function setRoomSharedCount(total) {
+        if (!els.sharedCount) return;
+        els.sharedCount.textContent = String(total);
+        els.sharedCount.setAttribute('aria-label', t('shared.count.aria', { n: total }));
+      }
+      function renderRoomShared() {
+        const details = els.roomShared;
+        if (!details || !details.open) return false;
+        const tab = state.roomUi.sharedTab === 'links' ? 'links' : 'files';
+        state.roomUi.sharedTab = tab;
+        if (els.sharedFilesBtn) els.sharedFilesBtn.setAttribute('aria-pressed', tab === 'files' ? 'true' : 'false');
+        if (els.sharedLinksBtn) els.sharedLinksBtn.setAttribute('aria-pressed', tab === 'links' ? 'true' : 'false');
+        const query = String(els.sharedSearch ? els.sharedSearch.value : '').trim().toLowerCase();
+        const limit = state.roomUi.sharedLimit;
+        const fragment = document.createDocumentFragment();
+        let matched = 0;
+        let shown = 0;
+        const onFile = tab === 'files' ? (rec, file) => {
+          const name = String(file.name);
+          if (!roomSharedItemMatches(rec, name, query)) return;
+          matched++;
+          if (shown >= limit) return;
+          fragment.appendChild(roomSharedRow({
+            kind: 'file', id: rec.id, rec, name,
+            size: Number.isFinite(file.size) ? file.size : 0,
+          }));
+          shown++;
+        } : null;
+        const onLink = tab === 'links' ? (rec, url) => {
+          if (!roomSharedItemMatches(rec, url, query)) return;
+          matched++;
+          if (shown >= limit) return;
+          fragment.appendChild(roomSharedRow({ kind: 'link', id: rec.id, rec, url }));
+          shown++;
+        } : null;
+        const total = roomSharedWalk(onFile, onLink);
+        setRoomSharedCount(total);
+        if (els.sharedList) els.sharedList.replaceChildren(fragment);
+        if (els.sharedMoreBtn) {
+          els.sharedMoreBtn.textContent = t('shared.more');
+          els.sharedMoreBtn.classList.toggle('hidden', matched <= shown);
+        }
+        if (els.sharedEmpty) {
+          if (!matched) {
+            els.sharedEmpty.textContent = query ? t('shared.no.match') : t('shared.empty');
+            els.sharedEmpty.classList.remove('hidden');
+          } else {
+            els.sharedEmpty.classList.add('hidden');
+          }
+        }
+        return true;
+      }
+      function notifyRoomSharedChanged() {
+        if (!els.roomShared) return;
+        if (els.roomShared.open) {
+          if (state.roomUi.detailsOpen) renderRoomShared();
+          else clearRoomSharedRows(); // refresh rows when the drawer reopens
+          return;
+        }
+        if (state.roomUi.detailsOpen) setRoomSharedCount(roomSharedTotalCount());
+        clearRoomSharedRows();
+      }
+      function setRoomSharedTab(tab) {
+        state.roomUi.sharedTab = tab === 'links' ? 'links' : 'files';
+        state.roomUi.sharedLimit = ROOM_SHARED_PAGE_SIZE;
+        if (els.sharedFilesBtn) els.sharedFilesBtn.setAttribute('aria-pressed', state.roomUi.sharedTab === 'files' ? 'true' : 'false');
+        if (els.sharedLinksBtn) els.sharedLinksBtn.setAttribute('aria-pressed', state.roomUi.sharedTab === 'links' ? 'true' : 'false');
+        if (els.roomShared && els.roomShared.open) renderRoomShared();
+      }
+      function resetRoomSharedState({ clearQuery = false } = {}) {
+        if (els.roomShared) els.roomShared.open = false;
+        state.roomUi.sharedTab = 'files';
+        state.roomUi.sharedLimit = ROOM_SHARED_PAGE_SIZE;
+        if (clearQuery && els.sharedSearch) els.sharedSearch.value = '';
+        if (els.sharedFilesBtn) els.sharedFilesBtn.setAttribute('aria-pressed', 'true');
+        if (els.sharedLinksBtn) els.sharedLinksBtn.setAttribute('aria-pressed', 'false');
+        clearRoomSharedRows();
+        setRoomSharedCount(0);
+      }
       function updateMediaButton() {
         const visible = state.roomUi.mediaVisible;
         if (els.roomMediaBtn) {
@@ -11830,6 +12076,7 @@ import {
       function setDetailsOpen(open, focus = true) {
         const wasOpen = state.roomUi.detailsOpen;
         state.roomUi.detailsOpen = !!open;
+        if (state.roomUi.detailsOpen) notifyRoomSharedChanged();
         els.studioView.dataset.detailsOpen = open ? 'true' : 'false';
         if (els.roomDetailsPanel) els.roomDetailsPanel.classList.toggle('is-closed', !open);
         if (els.roomDetailsBtn) {
@@ -11942,6 +12189,7 @@ import {
         state.roomUi.chatPinnedId = null;
         state.roomUi.chatPinnedFp = null;
         applyChatPinnedUI();
+        resetRoomSharedState({ clearQuery: true });
         renderConversationIdentity();
         renderRoomMembers();
       }
@@ -12199,6 +12447,7 @@ import {
         state.roomUi.chatPinnedId = null;
         state.roomUi.chatPinnedFp = null;
         applyChatPinnedUI();
+        resetRoomSharedState({ clearQuery: true });
         state.roomUi.chatUnreadPending = null;
         state.roomUi.chatUnreadShown = null;
         state.chatExclusions = null;
@@ -12794,6 +13043,47 @@ import {
       });
       els.roomDetailsBtn.addEventListener('click', () => setDetailsOpen(!state.roomUi.detailsOpen));
       els.roomDetailsCloseBtn.addEventListener('click', () => setDetailsOpen(false));
+      // Room details: shared content (native collapsed details; lazy while closed).
+      if (els.roomShared) {
+        els.roomShared.addEventListener('toggle', () => {
+          if (els.roomShared.open) renderRoomShared();
+          else clearRoomSharedRows();
+        });
+      }
+      if (els.sharedFilesBtn) els.sharedFilesBtn.addEventListener('click', () => setRoomSharedTab('files'));
+      if (els.sharedLinksBtn) els.sharedLinksBtn.addEventListener('click', () => setRoomSharedTab('links'));
+      if (els.sharedSearch) {
+        els.sharedSearch.addEventListener('input', () => {
+          state.roomUi.sharedLimit = ROOM_SHARED_PAGE_SIZE;
+          if (els.roomShared && els.roomShared.open) renderRoomShared();
+        });
+      }
+      if (els.sharedMoreBtn) {
+        els.sharedMoreBtn.addEventListener('click', () => {
+          state.roomUi.sharedLimit += ROOM_SHARED_PAGE_SIZE;
+          if (els.roomShared && els.roomShared.open) renderRoomShared();
+        });
+      }
+      if (els.sharedList) {
+        els.sharedList.addEventListener('click', async (ev) => {
+          const copy = ev.target.closest ? ev.target.closest('.shared-copy') : null;
+          if (copy) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const url = copy.dataset.sharedUrl || '';
+            if (url) await copyText(url, t('shared.copied'));
+            return;
+          }
+          const jump = ev.target.closest ? ev.target.closest('.shared-jump') : null;
+          if (!jump) return;
+          const id = jump.dataset.sharedId || '';
+          if (!id) return;
+          ev.preventDefault();
+          setDetailsOpen(false);
+          setMobilePane('chat');
+          revealChatRecord(id);
+        });
+      }
       els.conversationBackBtn.addEventListener('click', () => {
         setMobilePane('nav');
         els.conversationNavCloseBtn.focus();

@@ -406,6 +406,21 @@
         </div>
       </section>
 
+      <details class="shared-content" id="roomShared">
+        <summary>
+          <span data-i18n="shared.title">共享内容</span>
+          <span class="shared-count" id="sharedCount" aria-live="polite">0</span>
+        </summary>
+        <div class="shared-tabs">
+          <button type="button" class="shared-tab" id="sharedFilesBtn" aria-pressed="true" data-i18n="shared.files">文件</button>
+          <button type="button" class="shared-tab" id="sharedLinksBtn" aria-pressed="false" data-i18n="shared.links">链接</button>
+        </div>
+        <input type="search" class="shared-search" id="sharedSearch" data-i18n-placeholder="shared.search.placeholder" placeholder="搜索文件或链接" data-i18n-aria-label="shared.search.aria" aria-label="搜索共享的文件和链接" autocomplete="off" spellcheck="false">
+        <div class="shared-list" id="sharedList"></div>
+        <button type="button" class="btn btn-sm hidden" id="sharedMoreBtn" data-i18n="shared.more" aria-controls="sharedList">显示更多</button>
+        <div class="shared-empty" id="sharedEmpty" data-i18n="shared.empty">暂无共享文件或链接</div>
+      </details>
+
       <section class="card room-conversation-actions" aria-labelledby="roomConversationActionsTitle">
         <div class="card-title">
           <span id="roomConversationActionsTitle" data-i18n="conversation.actions">会话操作</span>
