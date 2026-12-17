@@ -323,11 +323,11 @@
       /* Touch targets: every button/select and report-named small control
          reaches >=36x36 (44 for the roomy chat composer row where it fits
          without clipping). */
-      .btn, .select, .btn-sm, .tile-btn, button.hud-chip, .chat-del, .chat-reply-btn { min-width: 36px; min-height: 36px; }
+      .btn, .select, .btn-sm, .tile-btn, button.hud-chip, .chat-del, .chat-reply-btn, .chat-reaction, .chat-react-btn, .chat-emoji-option { min-width: 36px; min-height: 36px; }
       .chat-composer-row .btn { min-height: 44px; }
       /* element+class so the later .chat-reply-btn padding rule cannot shrink
          the touch target back below 36x36. */
-      button.chat-del, button.chat-reply-btn {
+      button.chat-del, button.chat-reply-btn, button.chat-reaction, button.chat-react-btn, button.chat-emoji-option {
         width: 36px;
         height: 36px;
         padding: 0;
@@ -335,6 +335,7 @@
         align-items: center;
         justify-content: center;
       }
+      button.chat-reaction { width: auto; min-width: 36px; padding: 0 8px; }
     }
 
     /* Landing View — Filed Document Sheet */
@@ -2419,3 +2420,145 @@
       .chat-search-bar { padding: 6px 8px; }
       .chat-search-input { flex-basis: 100%; }
     }
+
+    /* Chat enhancements: reactions, react button, emoji picker, edited
+       marker, pinned banner and typing indicator. Same warm-paper/night
+       tokens as the rest of the chat surface; every interactive control is
+       >=36x36 under a coarse pointer, has a focus-visible ring from the
+       global rule, and reveals like reply/delete without layout shift. */
+    .chat-reactions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 4px;
+    }
+    .chat-reactions[hidden] { display: none; }
+    .chat-reaction {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      min-width: 26px;
+      min-height: 24px;
+      padding: 1px 7px;
+      background: var(--panel-2);
+      border: 1px solid var(--rule);
+      border-radius: 999px;
+      color: var(--ink-2);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .chat-reaction:hover { border-color: var(--rule-2); }
+    .chat-reaction.mine {
+      background: color-mix(in srgb, var(--seal) 12%, var(--panel));
+      border-color: var(--seal);
+      color: var(--seal);
+    }
+    .chat-msg.chat-self .chat-reaction.mine { border-color: var(--seal); }
+    .chat-react-btn {
+      flex: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: none;
+      border: none;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1;
+      cursor: pointer;
+      padding: 1px 4px;
+    }
+    .chat-react-btn:hover, .chat-react-btn:focus-visible { color: var(--seal); }
+    @media (hover: hover) and (pointer: fine) {
+      .chat-react-btn { opacity: 0; transition: opacity 120ms var(--ease); }
+      .chat-msg:hover .chat-react-btn,
+      .chat-msg:focus-within .chat-react-btn,
+      .chat-react-btn:focus-visible { opacity: 1; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .chat-react-btn { transition: none; }
+    }
+    /* Six options fit one row: 6x36 + 5x2 gap + 2x4 padding + 2x1 border
+       = 236px, clamped to the viewport so it never overflows on mobile. */
+    .chat-emoji-picker {
+      position: fixed;
+      z-index: 121;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 2px;
+      width: 236px;
+      max-width: calc(100vw - 16px);
+      box-sizing: border-box;
+      padding: 4px;
+      background: var(--panel);
+      border: 1px solid var(--rule-2);
+      box-shadow: 0 10px 28px -12px rgba(21, 20, 15, 0.45);
+    }
+    .chat-emoji-picker.hidden { display: none; }
+    .chat-emoji-option {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 30px;
+      height: 30px;
+      padding: 0;
+      background: transparent;
+      border: none;
+      font-size: 15px;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .chat-emoji-option:hover, .chat-emoji-option:focus-visible { background: var(--panel-3); }
+    .chat-edited {
+      flex: none;
+      color: var(--muted);
+      font-family: var(--font-mono);
+      font-size: 10px;
+      line-height: 1;
+      cursor: help;
+    }
+    .chat-pinned-banner {
+      flex: none;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 12px;
+      border-top: 1px solid var(--rule);
+      border-left: 3px solid var(--seal);
+      background: var(--panel-2);
+      min-width: 0;
+    }
+    .chat-pinned-banner.hidden { display: none; }
+    .chat-pinned-banner::before {
+      content: '';
+      flex: none;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--seal);
+    }
+    .chat-pinned-text {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--ink-2);
+    }
+    #chatUnpinBtn { flex: none; padding: 2px 8px; }
+    .chat-pinned { border-left: 2px solid var(--seal); }
+    /* The indicator text (translated) already carries the ellipsis; this
+       only reserves its line so appearing never shifts the timeline. */
+    .chat-typing {
+      flex: none;
+      min-height: 14px;
+      padding: 0 12px 2px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      line-height: 1.4;
+      color: var(--muted);
+    }
+    .chat-typing.hidden { display: none; }

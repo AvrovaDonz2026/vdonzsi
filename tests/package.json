@@ -15,6 +15,7 @@
     "test:manual": "node manual-handoff.e2e.mjs",
     "test:ui": "node ui.e2e.mjs",
     "test:receipts": "node chat-receipts.e2e.mjs",
+    "test:enhancements": "node chat-enhancements.e2e.mjs",
     "test:multiroom": "node multiroom.e2e.mjs"
   },
   "dependencies": {

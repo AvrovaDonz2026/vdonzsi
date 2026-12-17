@@ -140,6 +140,14 @@ import {
       const CHAT_SYNC_EXPIRY_MS = 60000; // Per-donor bounded replay window (set when the pull goes out).
       const CHAT_SYNC_RETRY_DELAY_MS = 800; // Backoff before the next replay attempt after a donor window expires.
       const CHAT_SYNC_CANCEL_ACK_MS = 1200; // Explicit user clear waits briefly for donor replay cancellation ACK.
+      const CHAT_REACTION_EMOJI = ['👍', '❤️', '😂', '😮', '😢', '🎉']; // Whitelist; order also fixes chip/picker order.
+      const CHAT_REACTION_EMOJI_SET = new Set(CHAT_REACTION_EMOJI);
+      const CHAT_REACTION_MAX_PEERS = 64; // Bounded reactors per emoji per record.
+      const CHAT_TYPING_THROTTLE_MS = 1000; // Outgoing chat-typing throttle floor.
+      const CHAT_TYPING_AUTO_OFF_MS = 2500; // Incoming typing auto-off window.
+      const CHAT_TYPING_MAX_PEERS = 64; // Bounded concurrent typing peers tracked.
+      const CHAT_PIN_STORAGE_KEY = 'v_donz_si_chat_pinned_v1'; // Local-only per-room pin map keyed by the room fp (never the room secret).
+      const CHAT_PIN_MAX_ROOMS = 100; // Bounded pin map entries.
       const CHAT_BYTES_WAIT_MS = 20000; // Donor-side cap for waiting on bytes of an in-flight live send before skipping.
       const CHAT_BYTES_POLL_MS = 300; // Donor-side poll interval while bytes are still pending.
       const DISPLAY_NAME_MAX_LENGTH = 24;
@@ -183,6 +191,12 @@ import {
         // only the ACTIVE entry feeds signaling/media/chat state).
         roomUi: {
           mediaVisible: false, mediaUserChoice: false, detailsOpen: false, chatReply: null,
+          // Composer edit mode (per-frame transient): { id, previousDraft }.
+          chatEditing: null,
+          // Local-only per-room pinned message (record id + room fp key; never in records).
+          chatPinnedId: null, chatPinnedFp: null,
+          // Incoming typing peers: peerId -> { name, timer }; outgoing throttle state.
+          typingPeers: new Map(), typingOutgoing: false, typingSentAt: 0,
           mobilePane: 'chat', recentRooms: [], unread: 0, searchQuery: '', roomFilter: 'all',
           // Docked sidebar collapsed to its rail (>= tablet width; the mobile
           // drawer ignores it). Presentation only, persisted locally.
@@ -786,6 +800,9 @@ import {
         renderSignalList('nostr');
         renderTransfers();
         renderChatMessages();
+        renderChatReplyBar();
+        renderChatTypingIndicator();
+        applyChatPinnedUI();
         updateChatStatus();
         updateVoiceUI();
         renderCaptureReadout();
@@ -1581,6 +1598,7 @@ import {
           direction,
           negotiated, // true: pre-negotiated sendrecv slots (envelope/manual) → replaceTrack; false: legacy tracker SDP → addTrack+renegotiate
           runId: state.runId, // run that created this binding; old-run trickle is disposed on family stop
+          boundEpoch: state.roomEpoch, // room epoch guard for transient chat frames on this binding
           manual: state.signalMethod === 'manual',
           offerId: null, // exchange id; trickle routing key (set by accept/apply paths)
           trickle: false, // negotiated early-SDP pair (this exchange only)
@@ -1881,6 +1899,7 @@ import {
         failIncomingFiles(session); // Unfinished receives die with the session; finalized rows keep their blob/download.
         if (drainLeave) setTimeout(closeTransport, 150);
         else closeTransport();
+        clearChatTypingPeer(remotePeerId);
         removeVideoTile('peer_' + remotePeerId);
         updatePeerCount();
         updateFileChannelBadge();
@@ -2356,6 +2375,12 @@ import {
             handleChatMessage(session, msg);
           } else if (msg.type === 'chat-delivery-ack') {
             handleChatDeliveryAck(session, msg);
+          } else if (msg.type === 'chat-typing') {
+            handleChatTyping(session, msg);
+          } else if (msg.type === 'chat-reaction') {
+            handleChatReaction(session, msg);
+          } else if (msg.type === 'chat-edit') {
+            handleChatEdit(session, msg);
           } else if (msg.type === 'chat-sync-request') {
             handleChatSyncRequest(session, msg);
           } else if (msg.type === 'chat-sync-offer') {
@@ -4013,6 +4038,10 @@ import {
       //   chat-delivery-ack {type, v:1, id}  receiver → sender, for LIVE text only
       //                   (control frame: delivered = at least one ACK, not read;
       //                   never a chat record, badge, divider or unread state)
+      //   chat-typing    {type, v:1, from, on:boolean}  transient, no record/unread
+      //   chat-reaction  {type, v:1, from, id, emoji, op:'add'|'remove'}  synced toggle
+      //   chat-edit      {type, v:1, from, id, text, ts}  synced text edit (author only)
+      //   (pin is LOCAL-only per room; persisted in localStorage under the room fp)
       //   voice-state    {type, state:'live'|'muted'|'off'}
       //   voice-offer/-answer/-ice {type, sdp|candidate}  (voicePc negotiation)
       //   voice-stop     {type}  (peer left voice; receiver tears down its voicePc)
@@ -4235,6 +4264,8 @@ import {
         else list.scrollTop = Math.max(0, list.scrollHeight - list.clientHeight - fromBottom);
         updateChatEmptyState();
         refreshChatFileCards();
+        applyChatPinnedUI();
+        renderChatTypingIndicator();
       }
       // Latest-message summary for the shell sidebar: the latest record's text
       // (or file name), truncated, never the full record. It READS current
@@ -4376,7 +4407,8 @@ import {
       }
       function chatRecordElement(rec, grouped = false) {
         const wrap = document.createElement('div');
-        wrap.className = 'chat-msg' + (grouped ? ' chat-grouped' : '') + (rec.mine ? ' chat-self' : '');
+        wrap.className = 'chat-msg' + (grouped ? ' chat-grouped' : '') + (rec.mine ? ' chat-self' : '') +
+          (state.roomUi.chatPinnedId === rec.id ? ' chat-pinned' : '');
         wrap.dataset.chatId = rec.id;
         const head = document.createElement('div');
         head.className = 'chat-head';
@@ -4396,6 +4428,7 @@ import {
         // without a known state (sent|delivered) stay tick-less. Updated IN
         // PLACE when a live ACK arrives — never a bubble re-render.
         if (chatReceiptEligible(rec)) head.appendChild(chatReceiptNode(rec));
+        if (rec.edited === true) head.appendChild(chatEditedMarker());
         const del = document.createElement('button');
         del.type = 'button';
         del.className = 'chat-del';
@@ -4449,6 +4482,11 @@ import {
           row.appendChild(meta); row.appendChild(status); row.appendChild(btn);
           wrap.appendChild(row);
         }
+        // Reactions host is always present inside the bubble; hidden when empty.
+        const reactionsEl = document.createElement('div');
+        reactionsEl.className = 'chat-reactions';
+        renderChatReactionsInto(reactionsEl, rec);
+        wrap.appendChild(reactionsEl);
         // Per-bubble reply entry point (the hover/context menu owns its own UI
         // and only calls beginChatReply with this record id).
         const replyBtn = document.createElement('button');
@@ -4459,6 +4497,14 @@ import {
         replyBtn.title = t('chat.reply');
         replyBtn.textContent = '↩';
         head.insertBefore(replyBtn, del);
+        const reactBtn = document.createElement('button');
+        reactBtn.type = 'button';
+        reactBtn.className = 'chat-react-btn';
+        reactBtn.dataset.chatReact = rec.id;
+        reactBtn.setAttribute('aria-label', t('chat.react'));
+        reactBtn.title = t('chat.react');
+        reactBtn.textContent = '☺';
+        head.insertBefore(reactBtn, replyBtn);
         return wrap;
       }
       // Chat-file card state. Two independent truths:
@@ -4692,10 +4738,12 @@ import {
           }
         }
         // Trim oldest beyond cap: evict the SAME DOM node.
+        let pinnedEvicted = false;
         while (state.chatRecords.length > CHAT_RETENTION_MAX_RECORDS) {
           const dropped = state.chatRecords.shift();
           if (!dropped) break;
           state.chatSeen.delete(dropped.id);
+          if (dropped.id === state.roomUi.chatPinnedId) pinnedEvicted = true;
           const node = list ? list.querySelector('[data-chat-id="' + CSS.escape(dropped.id) + '"]') : null;
           if (node) {
             const orphanDivider = node.previousElementSibling && node.previousElementSibling.classList.contains('chat-date-divider')
@@ -4719,8 +4767,10 @@ import {
           // transfer); non-durable rows keep their page-only download.
           releaseEvictedChatAttachmentTransfer(dropped);
         }
+        if (pinnedEvicted) unpinChatMessage(true);
         updateChatEmptyState();
         refreshChatFileCards();
+        applyChatPinnedUI();
         scheduleChatPersist();
         return true;
       }
@@ -4784,6 +4834,8 @@ import {
         const rec = state.chatRecords.find((r) => r.id === id);
         state.chatRecords = state.chatRecords.filter((r) => r.id !== id);
         if (state.chatSeen) state.chatSeen.delete(id);
+        if (state.roomUi.chatPinnedId === id) unpinChatMessage(true);
+        if (state.roomUi.chatEditing && state.roomUi.chatEditing.id === id) cancelChatEdit(true);
         // Drop this attachment's failed-restore memo with the record it
         // described; the pending memo is cleaned by the restore's own finally.
         if (rec && rec.file && rec.file.transferId) state.chatRestoreFailed.delete(rec.file.transferId);
@@ -5947,6 +5999,587 @@ import {
         rec._deliveryEpoch = state.roomEpoch;
         refreshChatReceipt(rec);
       }
+
+      // ---------- chat enhancements: reactions, edits, local pin, typing ----------
+      let chatEmojiPickerId = null;
+      function chatEnhancementFrameCurrent(session) {
+        return !!(session && isCurrentPeerSession(session) &&
+          session.boundEpoch === state.roomEpoch && state.mode !== 'home' && !!state.roomId);
+      }
+      function sanitizeChatReactions(raw) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+        const out = {};
+        for (const emoji of CHAT_REACTION_EMOJI) {
+          const list = raw[emoji];
+          if (!Array.isArray(list)) continue;
+          const seen = new Set();
+          const peers = [];
+          const scanLimit = Math.min(list.length, CHAT_REACTION_MAX_PEERS * 2);
+          for (let i = 0; i < scanLimit && peers.length < CHAT_REACTION_MAX_PEERS; i++) {
+            const peerId = list[i];
+            if (typeof peerId !== 'string' || !peerId || peerId.length > 64 || seen.has(peerId)) continue;
+            seen.add(peerId);
+            peers.push(peerId);
+          }
+          if (peers.length) out[emoji] = peers;
+        }
+        return Object.keys(out).length ? out : null;
+      }
+      function applyChatReaction(rec, emoji, peerId, op) {
+        if (!rec || typeof emoji !== 'string' || !CHAT_REACTION_EMOJI_SET.has(emoji)) return false;
+        if (typeof peerId !== 'string' || !peerId || peerId.length > 64) return false;
+        if (op !== 'add' && op !== 'remove') return false;
+        if (!rec.reactions || typeof rec.reactions !== 'object' || Array.isArray(rec.reactions)) rec.reactions = {};
+        const current = Array.isArray(rec.reactions[emoji]) ? rec.reactions[emoji] : [];
+        if (op === 'add') {
+          if (current.includes(peerId) || current.length >= CHAT_REACTION_MAX_PEERS) return false;
+          rec.reactions[emoji] = current.concat(peerId);
+          return true;
+        }
+        const idx = current.indexOf(peerId);
+        if (idx < 0) return false;
+        const next = current.slice(0, idx).concat(current.slice(idx + 1));
+        if (next.length) rec.reactions[emoji] = next;
+        else delete rec.reactions[emoji];
+        if (!Object.keys(rec.reactions).length) delete rec.reactions;
+        return true;
+      }
+      // Existing stable per-browser identity UUID (persisted under
+      // PEER_UUID_STORAGE_KEY; state.peerId is initialized from it). Reactions
+      // store this opaque id — never a session/connection handle — so own
+      // chips stay .mine and toggle without duplicates after reload.
+      function chatSelfIdentity() {
+        try {
+          const stored = String(localStorage.getItem(PEER_UUID_STORAGE_KEY) || '').trim().toLowerCase();
+          if (PEER_UUID_RE.test(stored)) return stored;
+        } catch (_) {}
+        return state.peerId;
+      }
+      function renderChatReactionsInto(host, rec) {
+        if (!host) return;
+        host.replaceChildren();
+        const selfId = chatSelfIdentity();
+        const reactions = rec && rec.reactions && typeof rec.reactions === 'object' ? rec.reactions : null;
+        let shown = 0;
+        if (reactions) {
+          for (const emoji of CHAT_REACTION_EMOJI) {
+            const peers = Array.isArray(reactions[emoji]) ? reactions[emoji] : null;
+            if (!peers || !peers.length) continue;
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'chat-reaction' + (peers.includes(selfId) ? ' mine' : '');
+            btn.dataset.emoji = emoji;
+            btn.dataset.count = String(peers.length);
+            btn.setAttribute('aria-label', emoji + ' ' + peers.length);
+            btn.textContent = emoji + ' ' + peers.length;
+            host.appendChild(btn);
+            shown++;
+          }
+        }
+        host.hidden = shown === 0;
+      }
+      function refreshChatReactionsNode(rec) {
+        if (!rec || typeof rec.id !== 'string' || !els.chatList) return;
+        const msg = els.chatList.querySelector('[data-chat-id="' + CSS.escape(rec.id) + '"]');
+        const host = msg ? msg.querySelector('.chat-reactions') : null;
+        if (host) renderChatReactionsInto(host, rec);
+      }
+      function toggleChatReaction(rec, emoji) {
+        if (!rec || typeof emoji !== 'string' || !CHAT_REACTION_EMOJI_SET.has(emoji)) return false;
+        const selfId = chatSelfIdentity();
+        const current = rec.reactions && Array.isArray(rec.reactions[emoji]) ? rec.reactions[emoji] : [];
+        const op = current.includes(selfId) ? 'remove' : 'add';
+        if (!applyChatReaction(rec, emoji, selfId, op)) return false;
+        refreshChatReactionsNode(rec);
+        persistChatRecordForSend();
+        const payload = JSON.stringify({
+          type: 'chat-reaction', v: 1, from: selfId, id: rec.id, emoji, op,
+        });
+        for (const se of openCtrlSessions()) {
+          try { se.dcCtrl.send(payload); } catch (_) {}
+        }
+        return true;
+      }
+      function handleChatReaction(session, msg) {
+        try {
+          if (!chatEnhancementFrameCurrent(session)) return;
+          if (!msg || msg.v !== 1) return;
+          if (msg.from !== session.remotePeerId || msg.from === state.peerId) return;
+          if (typeof msg.id !== 'string' || !msg.id || msg.id.length > 80) return;
+          if (typeof msg.emoji !== 'string' || !CHAT_REACTION_EMOJI_SET.has(msg.emoji)) return;
+          if (msg.op !== 'add' && msg.op !== 'remove') return;
+          const rec = state.chatRecords.find((r) => r && r.id === msg.id);
+          if (!rec) return;
+          if (!applyChatReaction(rec, msg.emoji, msg.from, msg.op)) return;
+          refreshChatReactionsNode(rec);
+          scheduleChatPersist();
+        } catch (_) {}
+      }
+      function ensureChatEmojiPicker() {
+        let picker = document.querySelector('.chat-emoji-picker');
+        if (picker) return picker;
+        picker = document.createElement('div');
+        picker.className = 'chat-emoji-picker hidden';
+        picker.setAttribute('role', 'menu');
+        for (const emoji of CHAT_REACTION_EMOJI) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'chat-emoji-option';
+          btn.dataset.emoji = emoji;
+          btn.setAttribute('aria-label', emoji);
+          btn.textContent = emoji;
+          picker.appendChild(btn);
+        }
+        picker.addEventListener('click', (ev) => {
+          const option = ev.target.closest ? ev.target.closest('.chat-emoji-option[data-emoji]') : null;
+          if (!option) return;
+          const id = chatEmojiPickerId;
+          hideChatEmojiPicker();
+          const rec = chatRecordById(id);
+          if (rec) toggleChatReaction(rec, option.getAttribute('data-emoji'));
+        });
+        document.body.appendChild(picker);
+        return picker;
+      }
+      function hideChatEmojiPicker() {
+        const picker = document.querySelector('.chat-emoji-picker');
+        if (picker) picker.classList.add('hidden');
+        chatEmojiPickerId = null;
+      }
+      function openChatEmojiPicker(id, anchor) {
+        const rec = chatRecordById(id);
+        if (!rec) return false;
+        const picker = ensureChatEmojiPicker();
+        if (chatEmojiPickerId === id && !picker.classList.contains('hidden')) {
+          hideChatEmojiPicker();
+          return true;
+        }
+        chatEmojiPickerId = id;
+        picker.classList.remove('hidden');
+        let rect = anchor && anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : null;
+        if (!rect) {
+          const msg = els.chatList ? els.chatList.querySelector('[data-chat-id="' + CSS.escape(id) + '"]') : null;
+          const reactBtn = msg ? msg.querySelector('.chat-react-btn') : null;
+          if (reactBtn) rect = reactBtn.getBoundingClientRect();
+          else if (msg) rect = msg.getBoundingClientRect();
+        }
+        const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+        const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+        const pr = picker.getBoundingClientRect();
+        const w = pr.width || 236;
+        const h = pr.height || 44;
+        let x = rect ? rect.left : 8;
+        let y = rect ? rect.bottom + 4 : 8;
+        if (y + h > vh - 4) y = Math.max(4, (rect ? rect.top : 8) - h - 4);
+        x = Math.max(4, Math.min(x, Math.max(4, vw - w - 4)));
+        y = Math.max(4, Math.min(y, Math.max(4, vh - h - 4)));
+        picker.style.left = x + 'px';
+        picker.style.top = y + 'px';
+        const first = picker.querySelector('.chat-emoji-option');
+        if (first) first.focus({ preventScroll: true });
+        return true;
+      }
+      function chatEditedMarker() {
+        const marker = document.createElement('span');
+        marker.className = 'chat-edited';
+        marker.setAttribute('data-i18n-title', 'chat.edited');
+        marker.title = t('chat.edited');
+        marker.textContent = t('chat.edited');
+        return marker;
+      }
+      function refreshChatEditedNode(rec) {
+        if (!rec || typeof rec.id !== 'string' || !els.chatList) return;
+        const msg = els.chatList.querySelector('[data-chat-id="' + CSS.escape(rec.id) + '"]');
+        if (!msg) return;
+        const textEl = msg.querySelector('.chat-text');
+        if (textEl) textEl.textContent = rec.text || '';
+        const head = msg.querySelector('.chat-head');
+        if (!head) return;
+        let marker = head.querySelector('.chat-edited');
+        if (rec.edited === true) {
+          if (!marker) {
+            marker = chatEditedMarker();
+            const before = head.querySelector('.chat-react-btn, .chat-reply-btn, .chat-del');
+            if (before) head.insertBefore(marker, before); else head.appendChild(marker);
+          } else {
+            marker.setAttribute('data-i18n-title', 'chat.edited');
+            marker.title = t('chat.edited');
+            marker.textContent = t('chat.edited');
+          }
+        } else if (marker) {
+          marker.remove();
+        }
+      }
+      // A message's text is referenced by other bubbles' reply quotes; refresh
+      // those excerpts in place (and the reply bar / pin banner) when edited.
+      function refreshChatQuotesForRecord(rec) {
+        if (!rec || typeof rec.id !== 'string' || !els.chatList) return;
+        const excerpt = truncateText(rec.kind === 'file' && rec.file
+          ? t('conversation.preview.file', { name: rec.file.name })
+          : (rec.text || ''), 60);
+        els.chatList.querySelectorAll('[data-chat-quote]').forEach((quote) => {
+          if (quote.getAttribute('data-chat-quote') !== rec.id) return;
+          let qExcerpt = quote.querySelector('.chat-quote-excerpt');
+          if (!qExcerpt) {
+            if (!excerpt) return;
+            qExcerpt = document.createElement('span');
+            qExcerpt.className = 'chat-quote-excerpt';
+            quote.appendChild(qExcerpt);
+          }
+          qExcerpt.textContent = excerpt;
+        });
+      }
+      function beginChatEdit(id) {
+        const rec = chatRecordById(id);
+        if (!rec || rec.mine !== true || rec.kind !== 'text') return false;
+        cancelChatReply();
+        state.roomUi.chatEditing = {
+          id: rec.id,
+          previousDraft: els.chatInput ? els.chatInput.value : '',
+        };
+        if (els.chatInput) {
+          els.chatInput.value = rec.text || '';
+          els.chatInput.focus();
+          autoGrowChatInput();
+          embedSyncDraft();
+        }
+        hideChatEmojiPicker();
+        renderChatReplyBar();
+        return true;
+      }
+      function cancelChatEdit(restoreDraft = true) {
+        const editing = state.roomUi.chatEditing;
+        if (!editing) return false;
+        state.roomUi.chatEditing = null;
+        if (restoreDraft && els.chatInput) {
+          els.chatInput.value = typeof editing.previousDraft === 'string' ? editing.previousDraft : '';
+          autoGrowChatInput();
+          embedSyncDraft();
+        }
+        renderChatReplyBar();
+        if (restoreDraft && els.chatInput) els.chatInput.focus();
+        return true;
+      }
+      function commitChatEdit() {
+        const editing = state.roomUi.chatEditing;
+        if (!editing) return false;
+        const rec = chatRecordById(editing.id);
+        if (!rec || rec.mine !== true || rec.kind !== 'text') { cancelChatEdit(true); return false; }
+        const raw = els.chatInput ? els.chatInput.value : '';
+        if (Array.from(raw).length > CHAT_TEXT_MAX_CODEPOINTS) {
+          setChatStatus('chat.too.long', { max: CHAT_TEXT_MAX_CODEPOINTS });
+          return false;
+        }
+        const text = sanitizeChatText(raw);
+        if (!text) return false;
+        const ts = Date.now();
+        rec.text = text;
+        rec.edited = true;
+        rec.editTs = ts;
+        state.roomUi.chatEditing = null;
+        state.roomUi.chatReply = null;
+        refreshChatEditedNode(rec);
+        refreshChatQuotesForRecord(rec);
+        updateChatEmptyState();
+        if (state.roomUi.chatPinnedId === rec.id) applyChatPinnedUI();
+        persistChatRecordForSend();
+        stopChatTypingOutgoing();
+        const payload = JSON.stringify({
+          type: 'chat-edit', v: 1, from: state.peerId, id: rec.id, text, ts,
+        });
+        for (const se of openCtrlSessions()) {
+          try { se.dcCtrl.send(payload); } catch (_) {}
+        }
+        // Restore the draft that was in the composer before edit mode began.
+        if (els.chatInput) {
+          els.chatInput.value = typeof editing.previousDraft === 'string' ? editing.previousDraft : '';
+          autoGrowChatInput();
+          embedSyncDraft();
+        }
+        renderChatReplyBar();
+        scrollChatToLatest();
+        return true;
+      }
+      function handleChatEdit(session, msg) {
+        try {
+          if (!chatEnhancementFrameCurrent(session)) return;
+          if (!msg || msg.v !== 1) return;
+          if (msg.from !== session.remotePeerId || msg.from === state.peerId) return;
+          if (typeof msg.id !== 'string' || !msg.id || msg.id.length > 80) return;
+          if (typeof msg.text !== 'string' || Array.from(msg.text).length > CHAT_TEXT_MAX_CODEPOINTS) return;
+          if (!Number.isSafeInteger(msg.ts) || msg.ts <= 0) return;
+          const text = sanitizeChatText(msg.text);
+          if (!text) return;
+          const rec = state.chatRecords.find((r) => r && r.id === msg.id);
+          if (!rec || rec.mine === true || rec.kind !== 'text') return;
+          // Only the record's author peer (stable peer id, never a display name)
+          // may edit; stale or other-peer frames are ignored.
+          if (typeof rec.from !== 'string' || !rec.from || rec.from !== msg.from) return;
+          rec.text = text;
+          rec.edited = true;
+          rec.editTs = msg.ts;
+          refreshChatEditedNode(rec);
+          refreshChatQuotesForRecord(rec);
+          updateChatEmptyState();
+          renderChatReplyBar();
+          if (state.roomUi.chatPinnedId === rec.id) applyChatPinnedUI();
+          scheduleChatPersist();
+        } catch (_) {}
+      }
+      // Local-only pin map keyed by the room fingerprint (never the room token).
+      function chatPinStoreRead() {
+        try {
+          const raw = localStorage.getItem(CHAT_PIN_STORAGE_KEY);
+          if (!raw) return {};
+          const parsed = JSON.parse(raw);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+          const out = {};
+          for (const key of Object.keys(parsed)) {
+            if (!/^[0-9a-f]{24}$/.test(key)) continue;
+            const value = parsed[key];
+            if (typeof value === 'string' && value && value.length <= 80) out[key] = value;
+          }
+          return out;
+        } catch (_) { return {}; }
+      }
+      function chatPinStoreWrite(map) {
+        try {
+          const keys = Object.keys(map);
+          if (keys.length > CHAT_PIN_MAX_ROOMS) {
+            for (const k of keys.slice(0, keys.length - CHAT_PIN_MAX_ROOMS)) delete map[k];
+          }
+          if (!Object.keys(map).length) localStorage.removeItem(CHAT_PIN_STORAGE_KEY);
+          else localStorage.setItem(CHAT_PIN_STORAGE_KEY, JSON.stringify(map));
+        } catch (_) {}
+      }
+      function readStoredChatPin(fp) {
+        if (typeof fp !== 'string' || !/^[0-9a-f]{24}$/.test(fp)) return null;
+        return chatPinStoreRead()[fp] || null;
+      }
+      function writeStoredChatPin(fp, id) {
+        if (typeof fp !== 'string' || !/^[0-9a-f]{24}$/.test(fp)) return;
+        const map = chatPinStoreRead();
+        if (typeof id === 'string' && id && id.length <= 80) map[fp] = id;
+        else delete map[fp];
+        chatPinStoreWrite(map);
+      }
+      function chatPinPreview(rec) {
+        if (!rec) return '';
+        const raw = rec.kind === 'file' && rec.file
+          ? [rec.text || '', rec.file.name || ''].filter(Boolean).join(' · ')
+          : (rec.text || '');
+        return truncateText(String(raw).replace(/\s+/g, ' ').trim(), 80);
+      }
+      function ensureChatPinnedBanner() {
+        let banner = document.getElementById('chatPinnedBanner');
+        if (!banner) {
+          banner = document.createElement('div');
+          banner.id = 'chatPinnedBanner';
+          banner.className = 'chat-pinned-banner hidden';
+          const card = els.chatCard;
+          const list = els.chatList;
+          if (card && list && list.parentElement === card) card.insertBefore(banner, list);
+          else if (card) card.appendChild(banner);
+          else document.body.appendChild(banner);
+        }
+        if (!banner.querySelector('.chat-pinned-text')) {
+          const textEl = document.createElement('span');
+          textEl.className = 'chat-pinned-text';
+          banner.insertBefore(textEl, banner.firstChild);
+        }
+        let btn = banner.querySelector('#chatUnpinBtn');
+        if (!btn) {
+          btn = document.createElement('button');
+          btn.type = 'button';
+          btn.id = 'chatUnpinBtn';
+          btn.className = 'btn btn-sm';
+          banner.appendChild(btn);
+        }
+        if (!btn.hasAttribute('data-i18n')) btn.setAttribute('data-i18n', 'chat.unpin');
+        btn.textContent = t('chat.unpin');
+        if (!btn.__chatUnpinBound) {
+          btn.__chatUnpinBound = true;
+          btn.addEventListener('click', (ev) => { ev.stopPropagation(); unpinChatMessage(true); });
+        }
+        if (!banner.__chatPinJumpBound) {
+          banner.__chatPinJumpBound = true;
+          banner.addEventListener('click', (ev) => {
+            if (ev.target && ev.target.closest && ev.target.closest('#chatUnpinBtn')) return;
+            if (state.roomUi.chatPinnedId) revealChatRecord(state.roomUi.chatPinnedId);
+          });
+        }
+        return banner;
+      }
+      function applyChatPinnedUI() {
+        const banner = ensureChatPinnedBanner();
+        const id = state.roomUi.chatPinnedId;
+        const rec = id ? chatRecordById(id) : null;
+        if (!rec) {
+          if (id) state.roomUi.chatPinnedId = null;
+          if (banner) {
+            banner.classList.add('hidden');
+            const textEl = banner.querySelector('.chat-pinned-text');
+            if (textEl) textEl.textContent = '';
+          }
+        } else if (banner) {
+          const textEl = banner.querySelector('.chat-pinned-text');
+          if (textEl) textEl.textContent = chatPinPreview(rec);
+          banner.classList.remove('hidden');
+        }
+        const list = els.chatList;
+        if (list) {
+          list.querySelectorAll('.chat-msg[data-chat-id]').forEach((node) => {
+            node.classList.toggle('chat-pinned', !!rec && node.dataset.chatId === rec.id);
+          });
+        }
+      }
+      function pinChatMessage(id) {
+        const rec = chatRecordById(id);
+        if (!rec) return false;
+        const fp = state.chatRoomCtx && typeof state.chatRoomCtx.fp === 'string' ? state.chatRoomCtx.fp : null;
+        state.roomUi.chatPinnedId = rec.id;
+        state.roomUi.chatPinnedFp = fp;
+        if (fp) writeStoredChatPin(fp, rec.id);
+        applyChatPinnedUI();
+        return true;
+      }
+      function unpinChatMessage(persist = true) {
+        const fp = state.roomUi.chatPinnedFp || (state.chatRoomCtx && state.chatRoomCtx.fp) || null;
+        state.roomUi.chatPinnedId = null;
+        state.roomUi.chatPinnedFp = null;
+        if (persist && fp) writeStoredChatPin(fp, null);
+        applyChatPinnedUI();
+      }
+      function restoreChatPinForRoom(fp) {
+        const validFp = typeof fp === 'string' && /^[0-9a-f]{24}$/.test(fp);
+        const saved = validFp ? readStoredChatPin(fp) : null;
+        if (validFp && saved && state.chatRecords.some((r) => r && r.id === saved)) {
+          state.roomUi.chatPinnedId = saved;
+          state.roomUi.chatPinnedFp = fp;
+        } else {
+          state.roomUi.chatPinnedId = null;
+          state.roomUi.chatPinnedFp = validFp ? fp : null;
+          if (validFp && saved) writeStoredChatPin(fp, null);
+        }
+        applyChatPinnedUI();
+      }
+      function ensureChatTypingIndicator() {
+        let el = document.getElementById('chatTypingIndicator');
+        if (!el) {
+          el = document.createElement('div');
+          el.id = 'chatTypingIndicator';
+          el.className = 'chat-typing hidden';
+          el.setAttribute('role', 'status');
+          el.setAttribute('aria-live', 'polite');
+          const card = els.chatCard;
+          const reply = els.chatReplyBar;
+          if (card && reply && reply.parentElement === card) card.insertBefore(el, reply);
+          else if (card && els.chatComposer && els.chatComposer.parentElement === card) card.insertBefore(el, els.chatComposer);
+          else if (card) card.appendChild(el);
+          else document.body.appendChild(el);
+        }
+        return el;
+      }
+      function renderChatTypingIndicator() {
+        const el = ensureChatTypingIndicator();
+        if (!el) return;
+        const map = state.roomUi.typingPeers;
+        if (!(map instanceof Map) || !map.size) {
+          el.classList.add('hidden');
+          el.textContent = '';
+          return;
+        }
+        let name = '';
+        for (const entry of map.values()) {
+          if (entry && entry.name) { name = entry.name; break; }
+        }
+        el.textContent = t('chat.typing', { name: name || '…' });
+        el.classList.remove('hidden');
+      }
+      function broadcastChatTyping(on) {
+        const payload = JSON.stringify({
+          type: 'chat-typing', v: 1, from: state.peerId, on: !!on,
+        });
+        for (const se of openCtrlSessions()) {
+          try { se.dcCtrl.send(payload); } catch (_) {}
+        }
+      }
+      function signalChatTypingFromInput() {
+        const hasText = !!(els.chatInput && els.chatInput.value);
+        if (!hasText) { stopChatTypingOutgoing(); return; }
+        const now = Date.now();
+        if (now - state.roomUi.typingSentAt >= CHAT_TYPING_THROTTLE_MS) {
+          state.roomUi.typingOutgoing = true;
+          state.roomUi.typingSentAt = now;
+          broadcastChatTyping(true);
+        }
+      }
+      function stopChatTypingOutgoing() {
+        if (!state.roomUi.typingOutgoing) return;
+        state.roomUi.typingOutgoing = false;
+        broadcastChatTyping(false);
+      }
+      function clearChatTypingPeer(peerId) {
+        const map = state.roomUi.typingPeers;
+        if (!(map instanceof Map)) return;
+        const entry = map.get(peerId);
+        if (!entry) return;
+        clearTimeout(entry.timer);
+        map.delete(peerId);
+        renderChatTypingIndicator();
+      }
+      function clearChatTypingState() {
+        const map = state.roomUi.typingPeers;
+        if (map instanceof Map) {
+          for (const entry of map.values()) clearTimeout(entry && entry.timer);
+          map.clear();
+        }
+        state.roomUi.typingOutgoing = false;
+        state.roomUi.typingSentAt = 0;
+        renderChatTypingIndicator();
+      }
+      function handleChatTyping(session, msg) {
+        try {
+          if (!chatEnhancementFrameCurrent(session)) return;
+          if (!msg || msg.v !== 1) return;
+          if (msg.from !== session.remotePeerId || msg.from === state.peerId) return;
+          if (typeof msg.on !== 'boolean') return;
+          const peerId = session.remotePeerId;
+          const map = state.roomUi.typingPeers;
+          if (!(map instanceof Map)) return;
+          const existing = map.get(peerId);
+          if (existing) { clearTimeout(existing.timer); existing.timer = null; }
+          if (!msg.on) {
+            if (existing) { map.delete(peerId); renderChatTypingIndicator(); }
+            return;
+          }
+          if (!existing && map.size >= CHAT_TYPING_MAX_PEERS) return;
+          const name = sanitizeChatName(session.remoteDisplayName || '') || shortPeerId(peerId);
+          const entry = { name, timer: null };
+          entry.timer = setTimeout(() => {
+            const current = map.get(peerId);
+            if (current === entry) { map.delete(peerId); renderChatTypingIndicator(); }
+          }, CHAT_TYPING_AUTO_OFF_MS);
+          map.set(peerId, entry);
+          renderChatTypingIndicator();
+        } catch (_) {}
+      }
+      function ensureChatContextActions() {
+        const menu = els.chatContextMenu;
+        if (!menu) return;
+        const deleteBtn = menu.querySelector('[data-chat-action="delete"]');
+        for (const [action, key] of [['react', 'chat.react'], ['edit', 'chat.edit'], ['pin', 'chat.pin']]) {
+          if (menu.querySelector('[data-chat-action="' + action + '"]')) continue;
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.setAttribute('role', 'menuitem');
+          btn.className = 'chat-context-item';
+          btn.dataset.chatAction = action;
+          btn.setAttribute('data-i18n', key);
+          btn.textContent = t(key);
+          if (deleteBtn) menu.insertBefore(btn, deleteBtn); else menu.appendChild(btn);
+        }
+      }
       function buildChatRecord(text, kind, file) {
         const replyTo = sanitizeChatReplyTo(state.roomUi.chatReply && state.roomUi.chatReply.id);
         return {
@@ -5987,8 +6620,10 @@ import {
         els.chatInput.style.height = '';
         autoGrowChatInput();
         embedSyncDraft();
+        stopChatTypingOutgoing();
       }
       function sendChatText() {
+        if (state.roomUi.chatEditing) { commitChatEdit(); return; }
         const raw = els.chatInput ? els.chatInput.value : '';
         const text = sanitizeChatText(raw);
         if (!text) return;
@@ -6792,6 +7427,7 @@ import {
         }
         state.chatRecords = merged.slice(-CHAT_RETENTION_MAX_RECORDS);
         state.chatSeen = new Set(state.chatRecords.map((r) => r.id));
+        restoreChatPinForRoom(material.fp);
         state.chatStorageOk = true;
         const hadLive = live.length > 0;
         // Sidecar reconciliation: the decrypted entry's deadline is
@@ -6985,6 +7621,10 @@ import {
         state.chatRecords = [];
         roomLiveRecords = state.chatRecords;
         state.chatSeen = new Set();
+        cancelChatEdit(false);
+        clearChatTypingState();
+        hideChatEmojiPicker();
+        unpinChatMessage(true);
         state.roomUi.chatUnreadPending = null;
         state.roomUi.chatUnreadShown = null;
         state.chatRestoreFailed.clear();
@@ -7198,14 +7838,18 @@ import {
         const mine = !!rec.mine;
         const delivery = mine && rec.kind === 'text' && (rec.delivery === 'sent' || rec.delivery === 'delivered')
           ? rec.delivery : null;
+        const reactions = sanitizeChatReactions(rec.reactions);
+        const edited = rec.edited === true;
         return {
           id: rec.id, from: rec.from, fromShort: rec.fromShort, name: rec.name,
           text: rec.text, ts: rec.ts, kind: rec.kind,
           file: rec.file ? { aid: rec.file.aid || '', name: rec.file.name, size: rec.file.size, mime: rec.file.mime } : null,
           replyTo: sanitizeChatReplyTo(rec.replyTo),
           mine, read: !!rec.read,
-          // Transient eligibility/epoch fields are deliberately never written.
+          // Transient delivery/eligibility/epoch fields are deliberately never written.
           ...(delivery ? { delivery } : {}),
+          ...(reactions ? { reactions } : {}),
+          ...(edited ? { edited: true } : {}),
         };
       }
       function sanitizeStoredChatRecord(raw, fallbackMine) {
@@ -7225,6 +7869,8 @@ import {
         const mine = raw.mine === true || fallbackMine === true;
         const delivery = mine && kind === 'text' && (raw.delivery === 'sent' || raw.delivery === 'delivered')
           ? raw.delivery : null;
+        const reactions = sanitizeChatReactions(raw.reactions);
+        const edited = raw.edited === true;
         return {
           id: raw.id,
           from: typeof raw.from === 'string' ? raw.from.slice(0, 64) : '',
@@ -7238,6 +7884,8 @@ import {
           // Legacy records without a known delivery state stay tick-less;
           // file records never carry receipt state.
           ...(delivery ? { delivery } : {}),
+          ...(reactions ? { reactions } : {}),
+          ...(edited ? { edited: true } : {}),
         };
       }
 
@@ -11137,6 +11785,12 @@ import {
         if (chatSearchState().open) setChatSearchOpen(false, { focus: false });
         else chatSearchState().mediaHidden = false;
         cancelChatReply();
+        cancelChatEdit(false);
+        clearChatTypingState();
+        hideChatEmojiPicker();
+        state.roomUi.chatPinnedId = null;
+        state.roomUi.chatPinnedFp = null;
+        applyChatPinnedUI();
         renderConversationIdentity();
         renderRoomMembers();
       }
@@ -11169,8 +11823,18 @@ import {
         return truncateText(String(body).replace(/\s+/g, ' ').trim(), 80);
       }
       function renderChatReplyBar() {
+        const editing = state.roomUi.chatEditing;
         const reply = state.roomUi.chatReply;
-        if (els.chatReplyBar) els.chatReplyBar.classList.toggle('hidden', !reply);
+        if (els.chatReplyBar) els.chatReplyBar.classList.toggle('hidden', !editing && !reply);
+        if (els.chatComposer) els.chatComposer.classList.toggle('chat-editing', !!editing);
+        if (editing) {
+          // Visible edit mode reuses the reply bar: label + target excerpt,
+          // with the existing cancel control restoring the previous draft.
+          const target = state.chatRecords.find((r) => r && r.id === editing.id) || null;
+          if (els.chatReplyAuthor) els.chatReplyAuthor.textContent = t('chat.edit');
+          if (els.chatReplyExcerpt) els.chatReplyExcerpt.textContent = target ? chatReplyExcerpt(target) : '';
+          return;
+        }
         if (!reply) return;
         // Resolve the author/excerpt NOW so a later delete only changes the
         // fallback, never the preview text.
@@ -11377,6 +12041,12 @@ import {
         if (els.chatInput) els.chatInput.value = '';
         state.chatRecords = [];
         state.chatSeen = new Set();
+        cancelChatEdit(false);
+        clearChatTypingState();
+        hideChatEmojiPicker();
+        state.roomUi.chatPinnedId = null;
+        state.roomUi.chatPinnedFp = null;
+        applyChatPinnedUI();
         state.roomUi.chatUnreadPending = null;
         state.roomUi.chatUnreadShown = null;
         state.chatExclusions = null;
@@ -12083,16 +12753,36 @@ import {
       });
       els.chatJumpLatestBtn.addEventListener('click', scrollChatToLatest);
       // Reply bar: cancel, or jump to (and flash) the referenced original.
-      els.chatReplyCancel.addEventListener('click', () => { cancelChatReply(); els.chatInput.focus(); });
+      // In edit mode the same bar labels the edit and cancel restores the
+      // draft that was in the composer before editing began.
+      els.chatReplyCancel.addEventListener('click', () => {
+        if (state.roomUi.chatEditing) { cancelChatEdit(true); if (els.chatInput) els.chatInput.focus(); return; }
+        cancelChatReply();
+        els.chatInput.focus();
+      });
       els.chatReplyBar.addEventListener('click', (ev) => {
         if (ev.target.closest('#chatReplyCancel')) return;
+        if (state.roomUi.chatEditing) { revealChatRecord(state.roomUi.chatEditing.id); return; }
         const reply = state.roomUi.chatReply;
         if (reply) revealChatRecord(reply.id);
       });
-      // Quote inside a bubble or the per-bubble reply button.
+      // Quote, per-bubble reply, react button and reaction chips.
       els.chatList.addEventListener('click', (ev) => {
         const quote = ev.target.closest('[data-chat-quote]');
         if (quote) { revealChatRecord(quote.getAttribute('data-chat-quote')); return; }
+        const reactBtn = ev.target.closest('[data-chat-react]');
+        if (reactBtn) {
+          ev.preventDefault();
+          openChatEmojiPicker(reactBtn.getAttribute('data-chat-react'), reactBtn);
+          return;
+        }
+        const reactionBtn = ev.target.closest('.chat-reaction[data-emoji]');
+        if (reactionBtn) {
+          const msgEl = reactionBtn.closest('.chat-msg[data-chat-id]');
+          const rec = msgEl && chatRecordById(msgEl.dataset.chatId);
+          if (rec) toggleChatReaction(rec, reactionBtn.getAttribute('data-emoji'));
+          return;
+        }
         const reply = ev.target.closest('[data-chat-reply]');
         if (reply) beginChatReply(reply.getAttribute('data-chat-reply'));
       });
@@ -12136,6 +12826,11 @@ import {
         sendChatText();
       });
       els.chatInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape' && state.roomUi.chatEditing) {
+          ev.preventDefault();
+          cancelChatEdit(true);
+          return;
+        }
         if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
           ev.preventDefault();
           sendChatText();
@@ -12143,7 +12838,7 @@ import {
       });
       // Only the JS fallback path listens for growth; the draft bridge
       // listens separately and posts only on nonempty/empty transitions.
-      els.chatInput.addEventListener('input', () => { autoGrowChatInput(); embedSyncDraft(); });
+      els.chatInput.addEventListener('input', () => { autoGrowChatInput(); embedSyncDraft(); signalChatTypingFromInput(); });
       els.chatAttachBtn.addEventListener('click', () => els.chatFileInput.click());
       els.chatFileInput.addEventListener('change', (ev) => {
         if (ev.target.files && ev.target.files.length) sendChatFiles(ev.target.files);
@@ -12182,7 +12877,12 @@ import {
       }
       function showChatContextMenu(id, x, y) {
         const menu = els.chatContextMenu;
-        if (!menu || !chatRecordById(id)) return;
+        const rec = chatRecordById(id);
+        if (!menu || !rec) return;
+        ensureChatContextActions();
+        hideChatEmojiPicker();
+        const editAction = menu.querySelector('[data-chat-action="edit"]');
+        if (editAction) editAction.classList.toggle('hidden', rec.mine !== true || rec.kind !== 'text');
         // A menu shown from a long press must survive the touchend that
         // follows: swallow the synthetic click for a beat.
         chatSuppressClickUntil = Date.now() + 700;
@@ -12260,10 +12960,22 @@ import {
         });
       }
       document.addEventListener('pointerdown', (ev) => {
+        if (chatEmojiPickerId && ev.target && ev.target.closest &&
+          !ev.target.closest('.chat-emoji-picker') && !ev.target.closest('[data-chat-react]')) hideChatEmojiPicker();
         if (els.chatContextMenu && !els.chatContextMenu.classList.contains('hidden')
           && !ev.target.closest('#chatContextMenu')) hideChatContextMenu(false);
       }, true);
       document.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape' && state.roomUi.chatEditing) {
+          ev.preventDefault();
+          cancelChatEdit(true);
+          return;
+        }
+        if (ev.key === 'Escape' && chatEmojiPickerId) {
+          ev.preventDefault();
+          hideChatEmojiPicker();
+          return;
+        }
         if (els.chatContextMenu && !els.chatContextMenu.classList.contains('hidden')) {
           const items = Array.from(els.chatContextMenu.querySelectorAll('[data-chat-action]'));
           const idx = items.indexOf(document.activeElement);
@@ -12282,7 +12994,7 @@ import {
           }
         }
       }, true);
-      window.addEventListener('resize', () => hideChatContextMenu(false));
+      window.addEventListener('resize', () => { hideChatContextMenu(false); hideChatEmojiPicker(); });
       // Shared confirm+delete flow for the per-bubble × button and the
       // context-menu delete action (called directly, never synthetically,
       // so the long-press click-suppression window cannot block it).
@@ -12303,6 +13015,12 @@ import {
           if (!rec) return;
           if (action === 'reply') {
             beginChatReply(rec.id);
+          } else if (action === 'react') {
+            openChatEmojiPicker(rec.id);
+          } else if (action === 'edit') {
+            if (rec.mine === true && rec.kind === 'text') beginChatEdit(rec.id);
+          } else if (action === 'pin') {
+            pinChatMessage(rec.id);
           } else if (action === 'copy') {
             const text = rec.kind === 'file' && rec.file
               ? [rec.text || '', rec.file.name || ''].filter(Boolean).join('\n')
@@ -12487,6 +13205,9 @@ import {
       // Expired-room startup pruning (homepage, no room key needed): the
       // plaintext expiry sidecars carry the deadlines; see
       // pruneExpiredRoomsAtStartup / persistChatRoom.
+      ensureChatContextActions();
+      ensureChatPinnedBanner();
+      ensureChatTypingIndicator();
       pruneExpiredRoomsAtStartup();
 
       const initial = parseHash();
