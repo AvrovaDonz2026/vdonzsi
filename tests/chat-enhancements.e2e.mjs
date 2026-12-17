@@ -11,7 +11,7 @@
 // No app internals are called; no synthetic MessageEvents are dispatched.
 
 import { randomBytes } from 'node:crypto';
-import { createChatHarness, enter, openRoomDetails, send, waitText, until } from './chat-harness.mjs';
+import { createChatHarness, enter, openRoomDetails, send, waitText, until, sleep } from './chat-harness.mjs';
 
 const TOK = randomBytes(3).toString('hex');
 const t0 = Date.now();
@@ -64,8 +64,9 @@ try {
 
   await enter(a.page, url('push'), `A-${TOK}`);
   await enter(b.page, url('view'), `B-${TOK}`);
+  // `until` awaits the probe, so return the evaluate promise itself.
   const waitOnePeer = (page, label) => until(() => page.evaluate(() =>
-    (Number((document.querySelector('#peerCountLabel')?.textContent || '').match(/\d+/)?.[0]) === 1) ? true : null
+    Number((document.querySelector('#peerCountLabel')?.textContent || '').match(/\d+/)?.[0]) === 1
   ), label, 30000);
   await waitOnePeer(a.page, 'A sees B');
   await waitOnePeer(b.page, 'B sees A');
@@ -118,8 +119,10 @@ try {
   const editPrefill = await a.page.inputValue('#chatInput');
   assert(editPrefill === marker, `edit did not prefill the original text: "${editPrefill}"`);
   await a.page.locator('#chatReplyCancel').click();
-  await until(() => a.page.inputValue('#chatInput').then((v) => v === draft ? true : null),
+  await until(() => a.page.inputValue('#chatInput').then((v) => v === draft),
     'cancel edit restores the previous draft');
+  // Real clipboard (no stub): granted permission + readText().
+  await a.context.grantPermissions(['clipboard-read', 'clipboard-write']);
   const edited = `${marker}-edited`;
   await bubble.click({ button: 'right' });
   await a.page.locator('#chatContextMenu [data-chat-action="edit"]').click();
@@ -153,10 +156,129 @@ try {
   await b.page.locator('#chatInput').fill('');
   await typingA.waitFor({ state: 'hidden', timeout: 20000 });
 
-  // ---- Reload on A: pin survives, then unpin clears it ----
+  // ---- Multi-select basics: select enters with the TARGET already selected,
+  // deselecting the last one EXITS, Escape keeps the composer draft ----
+  const selList = '#chatList.chat-selecting';
+  const selBar = '#chatSelectionBar';
+  const editedBubble = () => a.page.locator(`#chatList .chat-msg:has(.chat-text:text-is("${edited}"))`);
+  await a.page.fill('#chatInput', `draft-${TOK}`);
+  await editedBubble().click({ button: 'right' });
+  await a.page.locator('#chatContextMenu [data-chat-action="select"]').click();
+  await a.page.locator(selList).waitFor({ state: 'attached', timeout: 15000 });
+  await a.page.locator(selBar).waitFor({ state: 'visible', timeout: 15000 });
+  await a.page.locator('#chatComposer').waitFor({ state: 'hidden', timeout: 15000 });
+  // The target is selected on entry, count = 1, and geometry is unchanged.
+  await editedBubble().locator('xpath=ancestor-or-self::*[contains(concat(" ", normalize-space(@class), " "), " chat-selected ")]').first()
+    .waitFor({ state: 'attached', timeout: 15000 });
+  const boxBefore = await editedBubble().boundingBox();
+  await until(() => a.page.evaluate(() =>
+    document.querySelectorAll('#chatList .chat-msg.chat-selected').length === 1
+      && /\b1\b/.test(document.getElementById('chatSelectionCount')?.textContent || '')), 'target selected with count 1');
+  const bubbleBox = async () => editedBubble().boundingBox();
+  const boxAfter = await bubbleBox();
+  assert(Math.abs(boxAfter.width - boxBefore.width) < 1 && Math.abs(boxAfter.height - boxBefore.height) < 1,
+    `selecting shifted the bubble: ${JSON.stringify({ boxBefore, boxAfter })}`);
+  // Deselecting the LAST selected message exits selection mode.
+  await editedBubble().click();
+  await until(() => a.page.evaluate(() => !document.querySelector('#chatList.chat-selecting')), 'deselecting the last message exits');
+  await a.page.locator('#chatComposer').waitFor({ state: 'visible', timeout: 15000 });
+  assert(await a.page.inputValue('#chatInput') === `draft-${TOK}`, 'exit lost the composer draft');
+  // Re-enter and Escape: cancels and keeps the draft.
+  await editedBubble().click({ button: 'right' });
+  await a.page.locator('#chatContextMenu [data-chat-action="select"]').click();
+  await a.page.locator(selList).waitFor({ state: 'attached', timeout: 15000 });
+  await a.page.keyboard.press('Escape');
+  await until(() => a.page.evaluate(() => !document.querySelector('#chatList.chat-selecting')), 'selection cancelled by Escape');
+  await a.page.locator('#chatComposer').waitFor({ state: 'visible', timeout: 15000 });
+  assert(await a.page.inputValue('#chatInput') === `draft-${TOK}`, 'Escape lost the composer draft');
+  await a.page.fill('#chatInput', '');
+
+  // ---- Multi-select: copy selected messages in TIMELINE order, newline
+  // separated. Select newest first, then an older one. ----
+  const msgA1 = `sel-a1-${TOK}`, msgA2 = `sel-a2-${TOK}`, msgA3 = `sel-a3-${TOK}`;
+  await send(a.page, msgA1); await send(a.page, msgA2); await send(a.page, msgA3);
+  await a.page.locator(`#chatList .chat-msg:has(.chat-text:text-is("${msgA3}"))`).click({ button: 'right' });
+  await a.page.locator('#chatContextMenu [data-chat-action="select"]').click();
+  await a.page.locator(selList).waitFor({ state: 'attached', timeout: 15000 });
+  await a.page.locator(`#chatList .chat-msg:has(.chat-text:text-is("${msgA1}"))`).click();
+  await a.page.locator('#chatSelectionCopy').click();
+  // Reverse selection order must still copy in TIMELINE order. The granted
+  // clipboard API reads whatever the app wrote, including its execCommand
+  // fallback.
+  const expectedClip = `${msgA1}\n${msgA3}`;
+  const copied = await until(() => a.page.evaluate((want) =>
+    navigator.clipboard.readText().then((v) => (v === want ? v : ''))
+      .catch(() => ''), expectedClip),
+  'clipboard holds oldest-first copy');
+  assert(copied === `${msgA1}\n${msgA3}`, `copy not in timeline order: ${JSON.stringify(copied)}`);
+  await a.page.keyboard.press('Escape');
+  await until(() => a.page.evaluate(() => !document.querySelector('#chatList.chat-selecting')), 'selection cancelled after copy');
+
+  // ---- Multi-select: batch delete is LOCAL only, honours the native
+  // confirmation (cancel keeps, accept deletes), and never resurrects on
+  // reload. B keeps its copy throughout. ----
+  const msgA4 = `sel-a4-${TOK}`, msgA5 = `sel-a5-${TOK}`;
+  await send(a.page, msgA4); await send(a.page, msgA5);
+  await waitText(b.page, msgA5, 'B receives selectable messages');
+  await a.page.locator(`#chatList .chat-msg:has(.chat-text:text-is("${msgA5}"))`).click({ button: 'right' });
+  await a.page.locator('#chatContextMenu [data-chat-action="select"]').click();
+  await a.page.locator(`#chatList .chat-msg:has(.chat-text:text-is("${msgA4}"))`).click();
+  const dialogSeen = new Promise((resolve) => a.page.once('dialog', (dlg) => { dlg.dismiss(); resolve(dlg.type()); }));
+  await a.page.locator('#chatSelectionDelete').click();
+  await dialogSeen;
+  // Cancel keeps BOTH selected messages and stays in selection mode.
+  await until(() => a.page.evaluate(([x, y]) => {
+    const texts = Array.from(document.querySelectorAll('#chatList .chat-text')).map((el) => el.textContent);
+    return texts.includes(x) && texts.includes(y)
+      && document.querySelectorAll('#chatList .chat-msg.chat-selected').length === 2;
+  }, [msgA4, msgA5]), 'cancel keeps both selected');
+  const acceptSeen = new Promise((resolve) => a.page.once('dialog', (dlg) => { dlg.accept(); resolve(dlg.type()); }));
+  await a.page.locator('#chatSelectionDelete').click();
+  await acceptSeen;
+  await until(() => a.page.evaluate(([x, y]) => !Array.from(document.querySelectorAll('#chatList .chat-text')).some((el) => el.textContent === x || el.textContent === y), [msgA4, msgA5]), 'selected messages deleted on A');
+  assert(await b.page.locator(`#chatList .chat-msg:has(.chat-text:text-is("${msgA5}"))`).count() === 1, 'B affected by A local delete');
+
+  // ---- Real chat attachment: on B's received card, while selecting a
+  // DIFFERENT bubble, pressing its download control only toggles selection
+  // (no download), and copying yields the filename. ----
+  const attachName = `attach-${TOK}.txt`;
+  await a.page.setInputFiles('#chatFileInput', { name: attachName, mimeType: 'text/plain', buffer: Buffer.from(`bytes-${TOK}`) });
+  // The file name lives in .chat-file-meta, not .chat-text: wait for the real card.
+  await b.page.locator(`#chatList .chat-msg .chat-file-meta:has-text("${attachName}")`).waitFor({ state: 'attached', timeout: 30000 });
+  const bCard = b.page.locator(`#chatList .chat-msg:has(.chat-file-meta:has-text("${attachName}"))`).first();
+  const bDl = bCard.locator('[data-chat-dl]');
+  // Available download control on the received card.
+  await until(() => bDl.evaluate((el) => !el.classList.contains('hidden') && el.getBoundingClientRect().width > 0), 'B attachment download available');
+  let downloads = 0;
+  b.page.on('download', () => { downloads++; });
+  // Enter selection on a DIFFERENT bubble (B's incoming copy of msgA5).
+  await b.context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  const otherBubble = b.page.locator(`#chatList .chat-msg:has(.chat-text:text-is("${msgA5}"))`).first();
+  await otherBubble.click({ button: 'right' });
+  await b.page.locator('#chatContextMenu [data-chat-action="select"]').click();
+  await b.page.locator(selList).waitFor({ state: 'attached', timeout: 15000 });
+  // Press the card's download control by coordinates (pointer lands on it).
+  await bDl.scrollIntoViewIfNeeded();
+  const dlBox = await bDl.boundingBox();
+  await b.page.mouse.click(dlBox.x + dlBox.width / 2, dlBox.y + dlBox.height / 2);
+  await b.page.locator('#chatList .chat-msg.chat-selected:has(.chat-file-meta:has-text("' + attachName + '"))').waitFor({ state: 'attached', timeout: 15000 });
+  assert(downloads === 0, `download control started a download during selection (${downloads})`);
+  await b.page.locator('#chatSelectionCopy').click();
+  const copiedFile = await until(() => b.page.evaluate((n) =>
+    navigator.clipboard.readText().then((v) => (v || '').includes(n) ? v : '').catch(() => ''), attachName),
+  'filename copied from selection');
+  assert(copiedFile.includes(attachName), `filename missing from clipboard: ${JSON.stringify(copiedFile)}`);
+  await b.page.keyboard.press('Escape');
+  await until(() => b.page.evaluate(() => !document.querySelector('#chatList.chat-selecting')), 'selection cancelled after attachment');
+
+  // ---- Reload on A (single reload): pin survives, then unpin clears it;
+  // the batch-deleted messages must not resurrect while the edited marker
+  // still loads from history ----
   await a.page.reload({ waitUntil: 'load' });
   await a.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
   await waitBubble(a.page, edited, (x) => x.edited, 'edited marker survives reload', 30000);
+  const resurrected = await a.page.evaluate(([x, y]) => Array.from(document.querySelectorAll('#chatList .chat-text')).filter((el) => el.textContent === x || el.textContent === y).length, [msgA4, msgA5]);
+  assert(resurrected === 0, `deleted messages resurrected on reload: ${resurrected}`);
   await pinnedBanner.waitFor({ state: 'visible', timeout: 30000 });
   const pinnedAfterReload = await bubbleByText(a.page, edited);
   assert(pinnedAfterReload && pinnedAfterReload.pinned, 'pin lost on reload');
@@ -212,9 +334,108 @@ try {
     `emoji picker outside the viewport: ${JSON.stringify({ picker: geom.picker, viewport: geom.viewport })}`);
   assert(geom.optionCount >= 6, `expected at least six emoji options, got ${geom.optionCount}`);
   for (const o of geom.options) assert(o.w >= 36 && o.h >= 36, `emoji option is ${o.w}x${o.h} under coarse pointer (<36)`);
+  await touch.page.keyboard.press('Escape');
+
+  // ---- Mobile NIGHT touch: multi-select via real long-press, keyboard
+  // toggles, tap; geometry stays in frame ----
+  // Real theme toggle (button click), not a direct attribute write.
+  await touch.page.locator('#themeToggleBtn').tap();
+  await until(() => touch.page.evaluate(() => document.documentElement.getAttribute('data-mode') === 'night'), 'night theme applied by button');
+  // Second message sent BEFORE entering selection (composer is hidden then).
+  const touchSecond = `${touchMarker}-second`;
+  await send(touch.page, touchSecond);
+  // Real long-press through CDP touch events (the app's own 500ms timer),
+  // not a synthetic contextmenu event.
+  const cdp = await touch.context.newCDPSession(touch.page);
+  // The emoji picker (opened above) is a fixed overlay; Escape closes it.
+  await touch.page.locator('.chat-emoji-picker').waitFor({ state: 'hidden', timeout: 15000 });
+  // Long-press arms only on the message body, never on header controls, so
+  // target .chat-text (the app ignores touches on buttons/downloads).
+  const target = touch.page.locator(`#chatList .chat-msg:has(.chat-text:text-is("${touchMarker}")) .chat-text`);
+  await target.scrollIntoViewIfNeeded();
+  const tBox = await target.boundingBox();
+  const tx = tBox.x + tBox.width / 2, ty = tBox.y + tBox.height / 2;
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: tx, y: ty }] });
+  await sleep(700);
+  await touch.page.locator('#chatContextMenu').waitFor({ state: 'visible', timeout: 15000 });
+  // Real gesture only: CDP touchStart, hold until the menu is visible, then
+  // touchEnd, then a normal tap on the menu item (no synthetic contextmenu
+  // or right-click). The menu must survive the lift.
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await touch.page.locator('#chatContextMenu [data-chat-action="select"]').tap();
+  await touch.page.locator(selList).waitFor({ state: 'attached', timeout: 15000 });
+  // Keyboard: Space and Enter both toggle the focused bubble.
+  const secondBubble = touch.page.locator(`#chatList .chat-msg:has(.chat-text:text-is("${touchSecond}"))`);
+  await secondBubble.focus();
+  await touch.page.keyboard.press('Space');
+  await until(() => touch.page.evaluate(() => document.querySelectorAll('#chatList .chat-msg.chat-selected').length === 2), 'Space selects');
+  await touch.page.keyboard.press('Space');
+  await until(() => touch.page.evaluate(() => document.querySelectorAll('#chatList .chat-msg.chat-selected').length === 1), 'Space deselects');
+  await touch.page.keyboard.press('Enter');
+  await until(() => touch.page.evaluate(() => document.querySelectorAll('#chatList .chat-msg.chat-selected').length === 2), 'Enter selects');
+  // Tap toggles too (keep both selected for geometry).
+  await secondBubble.tap();
+  await until(() => touch.page.evaluate(() => document.querySelectorAll('#chatList .chat-msg.chat-selected').length === 1), 'tap deselects');
+  await secondBubble.tap();
+  await until(() => touch.page.evaluate(() =>
+    document.querySelectorAll('#chatList .chat-msg.chat-selected').length === 2
+      && document.querySelector('#chatList.chat-selecting')), 'two messages selected on touch');
+  const selGeom = await touch.page.evaluate(() => {
+    const bar = document.getElementById('chatSelectionBar');
+    const br = bar.getBoundingClientRect();
+    const btns = ['chatSelectionCopy', 'chatSelectionDelete', 'chatSelectionCancel'].map((id) => {
+      const r = document.getElementById(id).getBoundingClientRect();
+      return { id, w: Math.round(r.width), h: Math.round(r.height) };
+    });
+    const msg = document.querySelector('#chatList .chat-msg.chat-selected');
+    const mr = msg.getBoundingClientRect();
+    const list = document.getElementById('chatList');
+    const lr = list.getBoundingClientRect();
+    const head = msg.querySelector('.chat-head');
+    const mark = getComputedStyle(head, '::before');
+    // The check is anchored at the head's right edge (right:0, 16x16, vertically centred).
+    const hr = head.getBoundingClientRect();
+    const dr = { left: hr.right - 16, right: hr.right, top: hr.top + hr.height / 2 - 8, bottom: hr.top + hr.height / 2 + 8 };
+    const overlaps = Array.from(msg.querySelectorAll('.chat-name, .chat-time, .chat-receipt, .chat-text'))
+      .map((el) => el.getBoundingClientRect())
+      .filter((r) => r.width > 0 && r.height > 0 && !(r.right <= dr.left || r.left >= dr.right || r.bottom <= dr.top || r.top >= dr.bottom))
+      .length;
+    return {
+      mode: document.documentElement.getAttribute('data-mode'),
+      bar: { left: br.left, right: br.right, top: br.top, bottom: br.bottom },
+      viewport: { w: innerWidth, h: innerHeight },
+      overflow: document.documentElement.scrollWidth - innerWidth,
+      listOverflow: list.scrollWidth - list.clientWidth,
+      buttons: btns,
+      bubbleInside: mr.left >= 0 && mr.right <= innerWidth,
+      // The check circle is painted over the hidden action slot at top-right.
+      check: { content: mark.content, visible: mark.visibility, right: mark.right, width: mark.width },
+      checkSlot: { left: dr.left, right: dr.right, top: dr.top, bottom: dr.bottom },
+      overlaps,
+      list: { left: lr.left, right: lr.right },
+      bubble: { left: mr.left, right: mr.right, self: msg.classList.contains('chat-self') },
+    };
+  });
+  assert(selGeom.mode === 'night', 'night mode did not apply on mobile');
+  assert(selGeom.bar.left >= 0 && selGeom.bar.right <= selGeom.viewport.w
+    && selGeom.bar.top >= 0 && selGeom.bar.bottom <= selGeom.viewport.h,
+    `selection bar outside the viewport: ${JSON.stringify(selGeom)}`);
+  assert(selGeom.overflow <= 0, `selection overflows horizontally by ${selGeom.overflow}px`);
+  for (const btn of selGeom.buttons) assert(btn.w >= 36 && btn.h >= 36, `${btn.id} is ${btn.w}x${btn.h} under coarse pointer (<36)`);
+  assert(selGeom.bubbleInside, 'selected bubble escapes the viewport horizontally');
+  assert(selGeom.listOverflow <= 0, `chat list overflows horizontally during selection by ${selGeom.listOverflow}px`);
+  // The check is painted (visible) and overlaps no name/time/receipt/text.
+  assert(selGeom.check.content !== 'none' && selGeom.check.visible === 'visible',
+    `check circle missing / not painted: ${JSON.stringify(selGeom.check)}`);
+  assert(selGeom.overlaps === 0,
+    `check circle overlaps ${selGeom.overlaps} header/content element(s): ${JSON.stringify(selGeom)}`);
+  assert(selGeom.checkSlot.right <= selGeom.bubble.right && selGeom.checkSlot.left >= selGeom.bubble.left,
+    `check slot escapes the bubble: ${JSON.stringify({ checkSlot: selGeom.checkSlot, bubble: selGeom.bubble })}`);
+  await touch.page.locator('#chatSelectionCancel').tap();
+  await until(() => touch.page.evaluate(() => !document.querySelector('#chatList.chat-selecting')), 'mobile selection cancelled by tap');
   await touch.context.close();
 
-  log('result', 'PASS reactions sync, edit sync + marker, local pin survives reload then unpins, typing appears/hides, edit only on own; mobile picker in viewport with 36px options');
+  log('result', 'PASS reactions sync, edit sync + marker, local pin survives reload then unpins, typing appears/hides, edit only on own; multi-select enter/toggle/Escape+draft, timeline-order copy, confirm cancel/accept local delete without resurrection, attachment toggles without download and copies its name; mobile picker in viewport with 36px options, night selection geometry');
   ok = true;
 } catch (e) {
   console.error('FAIL', e && (e.stack || e.message || e));

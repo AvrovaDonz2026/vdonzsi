@@ -193,6 +193,8 @@ import {
           mediaVisible: false, mediaUserChoice: false, detailsOpen: false, chatReply: null,
           // Composer edit mode (per-frame transient): { id, previousDraft }.
           chatEditing: null,
+          // Message multi-select (per-frame transient): Set(record ids) or null.
+          chatSelection: null,
           // Local-only per-room pinned message (record id + room fp key; never in records).
           chatPinnedId: null, chatPinnedFp: null,
           // Incoming typing peers: peerId -> { name, timer }; outgoing throttle state.
@@ -401,6 +403,11 @@ import {
         chatFileInput: $('chatFileInput'),
         chatClearBtn: $('chatClearBtn'),
         chatContextMenu: $('chatContextMenu'),
+        chatSelectionBar: $('chatSelectionBar'),
+        chatSelectionCount: $('chatSelectionCount'),
+        chatSelectionCopy: $('chatSelectionCopy'),
+        chatSelectionDelete: $('chatSelectionDelete'),
+        chatSelectionCancel: $('chatSelectionCancel'),
         chatStatus: $('chatStatus'),
         chatPeerStatus: $('chatPeerStatus'),
         btnVoiceJoin: $('btnVoiceJoin'),
@@ -4247,6 +4254,10 @@ import {
         // list was already at the bottom.
         const nearBottom = chatNearBottom();
         const fromBottom = list.scrollHeight - list.scrollTop - list.clientHeight;
+        const focusedSelectionId = state.roomUi.chatSelection instanceof Set &&
+          document.activeElement && list.contains(document.activeElement) && document.activeElement.closest
+          ? ((document.activeElement.closest('.chat-msg[data-chat-id]') || {}).dataset || {}).chatId || null
+          : null;
         list.replaceChildren();
         resetChatSwipe();
         ensureChatEmptyElement();
@@ -4266,6 +4277,11 @@ import {
         refreshChatFileCards();
         applyChatPinnedUI();
         renderChatTypingIndicator();
+        syncChatSelectionUI();
+        if (focusedSelectionId && state.roomUi.chatSelection instanceof Set && state.roomUi.chatSelection.has(focusedSelectionId)) {
+          const focused = list.querySelector('[data-chat-id="' + CSS.escape(focusedSelectionId) + '"]');
+          if (focused) focused.focus({ preventScroll: true });
+        }
       }
       // Latest-message summary for the shell sidebar: the latest record's text
       // (or file name), truncated, never the full record. It READS current
@@ -4771,6 +4787,7 @@ import {
         updateChatEmptyState();
         refreshChatFileCards();
         applyChatPinnedUI();
+        syncChatSelectionUI();
         scheduleChatPersist();
         return true;
       }
@@ -4830,48 +4847,53 @@ import {
         }
         state.transfers.delete(item.id);
       }
-      async function deleteChatRecord(id) {
-        const rec = state.chatRecords.find((r) => r.id === id);
-        state.chatRecords = state.chatRecords.filter((r) => r.id !== id);
-        if (state.chatSeen) state.chatSeen.delete(id);
-        if (state.roomUi.chatPinnedId === id) unpinChatMessage(true);
-        if (state.roomUi.chatEditing && state.roomUi.chatEditing.id === id) cancelChatEdit(true);
-        // Drop this attachment's failed-restore memo with the record it
-        // described; the pending memo is cleaned by the restore's own finally.
-        if (rec && rec.file && rec.file.transferId) state.chatRestoreFailed.delete(rec.file.transferId);
-        // Full re-render (not a bare node removal) so date/unread dividers
-        // re-derive from the remaining visible records.
+      // Local-only delete (single or batch): same tombstones, byte cleanup
+      // and pin/edit cleanup, coalesced into ONE durable record write for the
+      // whole batch. Remote copies are untouched. Callers pass a Set of ids.
+      async function deleteChatRecords(idList) {
+        const want = idList instanceof Set ? idList : new Set(idList || []);
+        const recs = state.chatRecords.filter((r) => r && want.has(r.id));
+        if (!recs.length) return 'chat.history.unavailable';
+        state.chatRecords = state.chatRecords.filter((r) => r && !want.has(r.id));
+        if (state.chatSeen) for (const id of want) state.chatSeen.delete(id);
+        if (state.roomUi.chatPinnedId && want.has(state.roomUi.chatPinnedId)) unpinChatMessage(true);
+        if (state.roomUi.chatEditing && want.has(state.roomUi.chatEditing.id)) cancelChatEdit(true);
+        if (state.roomUi.chatSelection instanceof Set) {
+          for (const id of want) state.roomUi.chatSelection.delete(id);
+          if (!state.roomUi.chatSelection.size) state.roomUi.chatSelection = null;
+        }
+        for (const rec of recs) {
+          if (rec.file && rec.file.transferId) state.chatRestoreFailed.delete(rec.file.transferId);
+        }
         renderChatMessages();
-        refreshChatFileCards();
         const ctx = state.chatRoomCtx;
-        if (ctx) {
-          if (!state.chatExclusions) state.chatExclusions = new Map();
-          const tomb = { ts: Date.now() };
-          if (rec && rec.file && rec.file.aid) tomb.aid = rec.file.aid;
-          state.chatExclusions.set(id, tomb);
-          if (rec?.file?.aid) {
+        if (!ctx) return 'chat.history.unavailable';
+        if (!state.chatExclusions) state.chatExclusions = new Map();
+        const ts = Date.now();
+        let hadAid = false;
+        for (const rec of recs) {
+          const tomb = { ts };
+          if (rec.file && rec.file.aid) {
+            tomb.aid = rec.file.aid;
             (ctx.deletedAids ??= new Set()).add(rec.file.aid);
             forgetChatTransfer(state.transfers.get(rec.file.transferId));
-            renderTransfers();
+            hadAid = true;
           }
-          // Start the record write now, under this room's identity, even if
-          // byte deletion later fails or the user switches rooms.
-          const recordWrite = flushChatHistory();
-          let bytesDirty = false;
-          if (rec && rec.file && rec.file.aid) {
-            // Byte row deletion failure must NOT prevent the tombstone persist
-            // (it still excludes the record from replay); the leftover bytes
-            // ARE a user-visible dirty state and are reported honestly after
-            // the persist attempt.
-            const ok = await removeChatAttachment(ctx, rec.file.aid);
-            bytesDirty = !ok;
-          }
-          const saved = await recordWrite;
-          const status = !saved ? 'chat.history.unavailable' : bytesDirty ? 'chat.storage.deleted.dirty' : 'chat.deleted';
-          if (state.chatRoomCtx === ctx) setChatStatus(status);
-          return status;
+          state.chatExclusions.set(rec.id, tomb);
         }
-        return 'chat.history.unavailable';
+        if (hadAid) renderTransfers();
+        // One snapshot write carries every removed id/aid + surviving records.
+        const recordWrite = flushChatHistory();
+        let bytesDirty = false;
+        for (const rec of recs) {
+          if (!rec.file || !rec.file.aid) continue;
+          const ok = await removeChatAttachment(ctx, rec.file.aid);
+          if (!ok) bytesDirty = true;
+        }
+        const saved = await recordWrite;
+        const status = !saved ? 'chat.history.unavailable' : bytesDirty ? 'chat.storage.deleted.dirty' : 'chat.deleted';
+        if (state.chatRoomCtx === ctx) setChatStatus(status);
+        return status;
       }
 
       // ---------- receiving (live fan-out; peer-scoped, never throws) ----------
@@ -6083,6 +6105,9 @@ import {
         const msg = els.chatList.querySelector('[data-chat-id="' + CSS.escape(rec.id) + '"]');
         const host = msg ? msg.querySelector('.chat-reactions') : null;
         if (host) renderChatReactionsInto(host, rec);
+        // Newly rendered reaction chips must also be inert/tabindex=-1 while
+        // selection mode is active (sync is a no-op when inactive).
+        syncChatSelectionUI();
       }
       function toggleChatReaction(rec, emoji) {
         if (!rec || typeof emoji !== 'string' || !CHAT_REACTION_EMOJI_SET.has(emoji)) return false;
@@ -6578,6 +6603,129 @@ import {
           btn.setAttribute('data-i18n', key);
           btn.textContent = t(key);
           if (deleteBtn) menu.insertBefore(btn, deleteBtn); else menu.appendChild(btn);
+        }
+      }
+
+      // ---------- message multi-select (per-frame transient; no persistence) ----------
+      function chatSelectionSet() {
+        return state.roomUi.chatSelection instanceof Set ? state.roomUi.chatSelection : null;
+      }
+      // Keep selection DOM/bar/composer exactly in step with state. Selected
+      // ids absent from the bounded records are dropped (eviction/delete/clear
+      // can never leave stale selection) and an empty set exits the mode.
+      function syncChatSelectionUI() {
+        const list = els.chatList;
+        let sel = chatSelectionSet();
+        // Inactive and already clean: nothing to scan or mutate.
+        if (!sel && !(list && list.classList.contains('chat-selecting'))) return false;
+        if (sel) {
+          // state.chatSeen is the bounded record-id index (kept in step by
+          // append/trim/delete/load/clear); drop any stale selected id.
+          for (const id of Array.from(sel)) if (!state.chatSeen.has(id)) sel.delete(id);
+          if (!sel.size) { state.roomUi.chatSelection = null; sel = null; }
+        }
+        const active = !!sel;
+        if (list) {
+          list.classList.toggle('chat-selecting', active);
+          if (active) {
+            list.setAttribute('role', 'listbox');
+            list.setAttribute('aria-multiselectable', 'true');
+          } else {
+            list.setAttribute('role', 'log');
+            list.removeAttribute('aria-multiselectable');
+          }
+          list.querySelectorAll('.chat-msg[data-chat-id]').forEach((node) => {
+            const selected = active && sel.has(node.dataset.chatId);
+            node.classList.toggle('chat-selected', selected);
+            if (active) {
+              node.setAttribute('role', 'option');
+              node.setAttribute('aria-selected', selected ? 'true' : 'false');
+              node.setAttribute('tabindex', '0');
+            } else {
+              node.removeAttribute('role');
+              node.removeAttribute('aria-selected');
+              node.removeAttribute('tabindex');
+            }
+            node.querySelectorAll('button, a, input, textarea, select, summary').forEach((ctrl) => {
+              if (active) {
+                ctrl.setAttribute('inert', '');
+                ctrl.setAttribute('tabindex', '-1');
+              } else {
+                ctrl.removeAttribute('inert');
+                ctrl.removeAttribute('tabindex');
+              }
+            });
+          });
+        }
+        if (els.chatSelectionBar) els.chatSelectionBar.classList.toggle('hidden', !active);
+        if (els.chatComposer) els.chatComposer.classList.toggle('hidden', active);
+        const n = active ? sel.size : 0;
+        if (els.chatSelectionCount) els.chatSelectionCount.textContent = active ? t('chat.selection.count', { n }) : '';
+        if (els.chatSelectionCopy) els.chatSelectionCopy.disabled = !active || n === 0;
+        if (els.chatSelectionDelete) els.chatSelectionDelete.disabled = !active || n === 0;
+        return active;
+      }
+      function exitChatSelection({ focus = true } = {}) {
+        const active = state.roomUi.chatSelection instanceof Set;
+        state.roomUi.chatSelection = null;
+        syncChatSelectionUI();
+        if (active && focus && els.chatInput) {
+          autoGrowChatInput();
+          els.chatInput.focus({ preventScroll: true });
+        }
+        return active;
+      }
+      // Context-menu Select enters with THAT message selected; bubble clicks/
+      // taps toggle (children included, their controls never fire).
+      function enterChatSelection(id) {
+        const rec = chatRecordById(id);
+        if (!rec) return false;
+        if (state.roomUi.chatEditing) cancelChatEdit(true);
+        cancelChatReply();
+        hideChatEmojiPicker();
+        resetChatSwipe();
+        cancelChatLongPress();
+        state.roomUi.chatSelection = new Set([rec.id]);
+        syncChatSelectionUI();
+        const node = els.chatList && els.chatList.querySelector('[data-chat-id="' + CSS.escape(rec.id) + '"]');
+        if (node) node.focus({ preventScroll: true });
+        return true;
+      }
+      function toggleChatSelection(id) {
+        const sel = chatSelectionSet();
+        const rec = chatRecordById(id);
+        if (!sel || !rec) return false;
+        if (sel.has(rec.id)) sel.delete(rec.id);
+        else sel.add(rec.id);
+        if (!sel.size) { exitChatSelection({ focus: true }); return true; }
+        syncChatSelectionUI();
+        const node = els.chatList && els.chatList.querySelector('[data-chat-id="' + CSS.escape(rec.id) + '"]');
+        if (node) node.focus({ preventScroll: true });
+        return true;
+      }
+      async function copySelectedChatMessages() {
+        const sel = chatSelectionSet();
+        if (!sel || !sel.size) return;
+        const parts = [];
+        for (const rec of state.chatRecords) {
+          if (!rec || !sel.has(rec.id)) continue;
+          const part = rec.kind === 'file' && rec.file
+            ? [rec.text || '', rec.file.name || ''].filter(Boolean).join('\n')
+            : (rec.text || '');
+          if (part) parts.push(part);
+        }
+        await copyText(parts.join('\n'), t('chat.selection.copied', { n: sel.size }));
+      }
+      async function confirmDeleteSelectedChat() {
+        const sel = chatSelectionSet();
+        if (!sel || !sel.size) return;
+        if (!window.confirm(t('chat.selection.delete.confirm', { n: sel.size }))) return;
+        const ctx = state.chatRoomCtx;
+        exitChatSelection({ focus: false });
+        const status = await deleteChatRecords(sel);
+        if (state.chatRoomCtx === ctx) {
+          showToast(t(status), status === 'chat.deleted' ? 'ok' : 'err');
+          if (els.chatInput) els.chatInput.focus({ preventScroll: true });
         }
       }
       function buildChatRecord(text, kind, file) {
@@ -7428,6 +7576,7 @@ import {
         state.chatRecords = merged.slice(-CHAT_RETENTION_MAX_RECORDS);
         state.chatSeen = new Set(state.chatRecords.map((r) => r.id));
         restoreChatPinForRoom(material.fp);
+        syncChatSelectionUI();
         state.chatStorageOk = true;
         const hadLive = live.length > 0;
         // Sidecar reconciliation: the decrypted entry's deadline is
@@ -7621,6 +7770,7 @@ import {
         state.chatRecords = [];
         roomLiveRecords = state.chatRecords;
         state.chatSeen = new Set();
+        exitChatSelection({ focus: false });
         cancelChatEdit(false);
         clearChatTypingState();
         hideChatEmojiPicker();
@@ -11786,6 +11936,7 @@ import {
         else chatSearchState().mediaHidden = false;
         cancelChatReply();
         cancelChatEdit(false);
+        exitChatSelection({ focus: false });
         clearChatTypingState();
         hideChatEmojiPicker();
         state.roomUi.chatPinnedId = null;
@@ -12041,6 +12192,7 @@ import {
         if (els.chatInput) els.chatInput.value = '';
         state.chatRecords = [];
         state.chatSeen = new Set();
+        exitChatSelection({ focus: false });
         cancelChatEdit(false);
         clearChatTypingState();
         hideChatEmojiPicker();
@@ -12752,6 +12904,10 @@ import {
         window.location.hash = `${mode}=${encodeURIComponent(roomId)}&signal=${encodeURIComponent(signal)}`;
       });
       els.chatJumpLatestBtn.addEventListener('click', scrollChatToLatest);
+      // Selection bar controls replace the composer while selecting.
+      if (els.chatSelectionCopy) els.chatSelectionCopy.addEventListener('click', () => { copySelectedChatMessages(); });
+      if (els.chatSelectionDelete) els.chatSelectionDelete.addEventListener('click', () => { confirmDeleteSelectedChat(); });
+      if (els.chatSelectionCancel) els.chatSelectionCancel.addEventListener('click', () => exitChatSelection({ focus: true }));
       // Reply bar: cancel, or jump to (and flash) the referenced original.
       // In edit mode the same bar labels the edit and cancel restores the
       // draft that was in the composer before editing began.
@@ -12766,6 +12922,28 @@ import {
         const reply = state.roomUi.chatReply;
         if (reply) revealChatRecord(reply.id);
       });
+      // Selection mode: any click/tap inside a bubble (including child
+      // controls) toggles that message and never triggers reply/download/etc.
+      els.chatList.addEventListener('click', (ev) => {
+        if (!(state.roomUi.chatSelection instanceof Set)) return;
+        const msg = ev.target && ev.target.closest ? ev.target.closest('.chat-msg[data-chat-id]') : null;
+        if (!msg) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        toggleChatSelection(msg.dataset.chatId);
+      }, true);
+      // Keyboard selection: Space/Enter toggles the focused bubble; Escape
+      // cancels the mode (document capture covers focus anywhere).
+      els.chatList.addEventListener('keydown', (ev) => {
+        if (!(state.roomUi.chatSelection instanceof Set)) return;
+        if (ev.key === ' ' || ev.key === 'Spacebar' || ev.key === 'Enter') {
+          const msg = ev.target && ev.target.closest ? ev.target.closest('.chat-msg[data-chat-id]') : null;
+          if (!msg) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          toggleChatSelection(msg.dataset.chatId);
+        }
+      }, true);
       // Quote, per-bubble reply, react button and reaction chips.
       els.chatList.addEventListener('click', (ev) => {
         const quote = ev.target.closest('[data-chat-quote]');
@@ -12861,7 +13039,6 @@ import {
       let chatMenuId = null;
       let chatMenuReturnFocus = null;
       let chatLongPress = null;
-      let chatSuppressClickUntil = 0;
       function chatRecordById(id) {
         return id ? state.chatRecords.find((r) => r.id === id) || null : null;
       }
@@ -12878,14 +13055,11 @@ import {
       function showChatContextMenu(id, x, y) {
         const menu = els.chatContextMenu;
         const rec = chatRecordById(id);
-        if (!menu || !rec) return;
+        if (!menu || !rec || state.roomUi.chatSelection instanceof Set) return;
         ensureChatContextActions();
         hideChatEmojiPicker();
         const editAction = menu.querySelector('[data-chat-action="edit"]');
         if (editAction) editAction.classList.toggle('hidden', rec.mine !== true || rec.kind !== 'text');
-        // A menu shown from a long press must survive the touchend that
-        // follows: swallow the synthetic click for a beat.
-        chatSuppressClickUntil = Date.now() + 700;
         resetChatSwipe();
         chatMenuId = id;
         chatMenuReturnFocus = document.activeElement && els.chatList.contains(document.activeElement)
@@ -12911,6 +13085,7 @@ import {
       }
       if (els.chatList) {
         els.chatList.addEventListener('contextmenu', (ev) => {
+          if (state.roomUi.chatSelection instanceof Set) { ev.preventDefault(); return; }
           const msg = ev.target.closest && ev.target.closest('.chat-msg[data-chat-id]');
           const id = msg && msg.dataset.chatId;
           if (!id || !chatRecordById(id)) return;
@@ -12919,6 +13094,7 @@ import {
         });
         els.chatList.addEventListener('touchstart', (ev) => {
           cancelChatLongPress();
+          if (state.roomUi.chatSelection instanceof Set) return;
           if (ev.touches.length !== 1) return;
           // Controls (delete/download) keep their native tap: never arm a
           // long press on them, and never shadow the browser's own menu.
@@ -12929,26 +13105,36 @@ import {
           const p = chatMenuPoint(ev);
           chatLongPress = {
             x: p.x, y: p.y,
+            recognized: false,
             timer: setTimeout(() => {
               const pending = chatLongPress;
-              chatLongPress = null;
-              if (!pending || !chatRecordById(id)) return;
+              if (!pending || !chatRecordById(id)) { chatLongPress = null; return; }
+              pending.timer = null;
+              pending.recognized = true;
               showChatContextMenu(id, pending.x, pending.y);
               if (navigator.vibrate) { try { navigator.vibrate(10); } catch (_) {} }
             }, 500),
           };
         }, { passive: true });
         const cancelLongPress = (ev) => {
-          if (!chatLongPress) return;
+          if (!chatLongPress || chatLongPress.recognized) return;
           const p = chatMenuPoint(ev);
           const dx = p.x - chatLongPress.x;
           const dy = p.y - chatLongPress.y;
           if (dx * dx + dy * dy > 100) cancelChatLongPress();
         };
         els.chatList.addEventListener('touchmove', cancelLongPress, { passive: true });
-        els.chatList.addEventListener('touchend', cancelChatLongPress, { passive: true });
+        // Non-passive touchend: only a recognized long press prevents the
+        // release's synthetic click; normal taps keep default behavior.
+        els.chatList.addEventListener('touchend', (ev) => {
+          const press = chatLongPress;
+          if (!press) return;
+          cancelChatLongPress();
+          if (press.recognized && ev.cancelable) ev.preventDefault();
+        }, { passive: false });
         els.chatList.addEventListener('touchcancel', cancelChatLongPress, { passive: true });
         els.chatList.addEventListener('keydown', (ev) => {
+          if (state.roomUi.chatSelection instanceof Set) return;
           const isMenuKey = ev.key === 'ContextMenu' || (ev.key === 'F10' && ev.shiftKey);
           if (!isMenuKey) return;
           const msg = ev.target.closest && ev.target.closest('.chat-msg[data-chat-id]');
@@ -12966,6 +13152,12 @@ import {
           && !ev.target.closest('#chatContextMenu')) hideChatContextMenu(false);
       }, true);
       document.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape' && state.roomUi.chatSelection instanceof Set) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          exitChatSelection({ focus: true });
+          return;
+        }
         if (ev.key === 'Escape' && state.roomUi.chatEditing) {
           ev.preventDefault();
           cancelChatEdit(true);
@@ -12996,13 +13188,12 @@ import {
       }, true);
       window.addEventListener('resize', () => { hideChatContextMenu(false); hideChatEmojiPicker(); });
       // Shared confirm+delete flow for the per-bubble × button and the
-      // context-menu delete action (called directly, never synthetically,
-      // so the long-press click-suppression window cannot block it).
+      // context-menu delete action (called directly, never synthetically).
       async function confirmDeleteChatRecord(id) {
         if (!id || !state.chatRecords.some((r) => r.id === id)) return;
         if (!window.confirm(t('chat.delete.confirm'))) return;
         const ctx = state.chatRoomCtx;
-        const status = await deleteChatRecord(id);
+        const status = await deleteChatRecords(new Set([id]));
         if (state.chatRoomCtx === ctx) showToast(t(status), status === 'chat.deleted' ? 'ok' : 'err');
       }
       if (els.chatContextMenu) {
@@ -13015,6 +13206,8 @@ import {
           if (!rec) return;
           if (action === 'reply') {
             beginChatReply(rec.id);
+          } else if (action === 'select') {
+            enterChatSelection(rec.id);
           } else if (action === 'react') {
             openChatEmojiPicker(rec.id);
           } else if (action === 'edit') {
@@ -13035,6 +13228,7 @@ import {
       // intent only, one pointer; vertical scroll, long-press and taps stay
       // native. The list's own click delegation handles the reply button.
       els.chatList.addEventListener('touchstart', (ev) => {
+        if (state.roomUi.chatSelection instanceof Set) return resetChatSwipe();
         if (!ev.touches || ev.touches.length !== 1 || (ev.targetTouches && ev.targetTouches.length !== 1)) return resetChatSwipe();
         const touch = ev.touches[0];
         if (!touch || (ev.target.closest('button, input, textarea, select, a, [data-chat-dl], [data-chat-del], [data-chat-reply], [data-chat-quote]'))) return resetChatSwipe();
@@ -13044,6 +13238,7 @@ import {
         chatSwipe = { id: node.dataset.chatId, node, x: touch.clientX, y: touch.clientY, dx: 0, armed: false };
       }, { passive: true });
       els.chatList.addEventListener('touchmove', (ev) => {
+        if (state.roomUi.chatSelection instanceof Set) return resetChatSwipe();
         if (!chatSwipe) return;
         if (!ev.touches || ev.touches.length !== 1 || (ev.targetTouches && ev.targetTouches.length !== 1) || !ev.touches[0]) return resetChatSwipe();
         const dx = ev.touches[0].clientX - chatSwipe.x;
@@ -13057,6 +13252,7 @@ import {
         }
       }, { passive: true });
       const finishChatSwipe = (ev, fire) => {
+        if (state.roomUi.chatSelection instanceof Set) { resetChatSwipe(); return; }
         if (!chatSwipe) return;
         const { id, armed, dx } = chatSwipe;
         resetChatSwipe();
@@ -13068,7 +13264,6 @@ import {
       window.addEventListener('pagehide', resetChatSwipe);
       // Chat-card download delegation (receiver-local transfer ids only)
       els.chatList.addEventListener('click', async (ev) => {
-        if (Date.now() < chatSuppressClickUntil) return;
         const dl = ev.target.closest('[data-chat-dl]');
         if (dl) {
           const transferId = dl.getAttribute('data-chat-dl');

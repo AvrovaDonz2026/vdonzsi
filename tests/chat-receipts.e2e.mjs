@@ -81,8 +81,9 @@ try {
   // Install the hold BEFORE entering B (addInitScript runs on navigation).
   await enter(b.page, url('view'), `B-${TOK}`);
   // One connected peer each: presence is the sidecar "n" in the members count.
+  // `until` awaits the probe, so return the evaluate promise itself.
   const waitOnePeer = (page, label) => until(() => page.evaluate(() =>
-    (Number((document.querySelector('#peerCountLabel')?.textContent || '').match(/\d+/)?.[0]) === 1) ? true : null
+    Number((document.querySelector('#peerCountLabel')?.textContent || '').match(/\d+/)?.[0]) === 1
   ), label, 30000);
   await waitOnePeer(a.page, 'A sees B');
   await waitOnePeer(b.page, 'B sees A');
@@ -98,7 +99,7 @@ try {
 
   // B receives the message; its ACK is held at the ctrl send boundary.
   await waitText(b.page, marker, 'B receives A message');
-  await until(() => b.page.evaluate(() => (window.__receiptGate || []).length === 1 ? true : null),
+  await until(() => b.page.evaluate(() => (window.__receiptGate || []).length === 1),
     'B held exactly one ACK', 15000);
   let ackStatus = await b.page.evaluate(() => (window.__receiptGate || []).map((x) => ({ id: x.id, released: x.released, err: x.err })));
   assert(ackStatus.length === 1, `expected exactly one ACK, got ${ackStatus.length}`);
