@@ -83,6 +83,8 @@ import {
       // and nothing is synced; one room is active at a time in this tab.
       const SAVED_ROOMS_STORAGE_KEY = 'v_donz_si_saved_rooms_v1';
       const SAVED_ROOMS_MAX = 8;
+      const MUTED_ROOMS_STORAGE_KEY = 'v_donz_si_muted_rooms_v1';
+      const MUTED_ROOMS_MAX = 100;
       // Conversation sidebar collapsed/expanded (desktop/tablet only): one
       // boolean, this browser only. Mobile keeps its drawer flow and ignores it.
       const CONVERSATION_COLLAPSED_STORAGE_KEY = 'v_donz_si_conversation_collapsed_v1';
@@ -100,6 +102,7 @@ import {
         DRAFT: 'vds-room-draft',     // frame -> parent: { draft } boolean only, never draft text
         LEAVE: 'vds-room-leave',     // frame -> parent: room session ended itself
         VISIBLE: 'vds-room-visible', // parent -> frame: { visible }
+        READ: 'vds-room-read',       // parent -> frame: clear accumulated unread
       };
       // ?embed=1 runs the engine as a shell-owned room frame: no shell of its
       // own (recursion is structurally impossible), parent-owned lists and
@@ -201,7 +204,7 @@ import {
           chatPinnedId: null, chatPinnedFp: null,
           // Incoming typing peers: peerId -> { name, timer }; outgoing throttle state.
           typingPeers: new Map(), typingOutgoing: false, typingSentAt: 0,
-          mobilePane: 'chat', recentRooms: [], unread: 0, searchQuery: '', roomFilter: 'all',
+          mobilePane: 'chat', recentRooms: [], mutedRooms: new Set(), unread: 0, searchQuery: '', roomFilter: 'all',
           // Docked sidebar collapsed to its rail (>= tablet width; the mobile
           // drawer ignores it). Presentation only, persisted locally.
           conversationCollapsed: false,
@@ -445,6 +448,7 @@ import {
         conversationNavCloseBtn: $('conversationNavCloseBtn'),
         conversationCollapseBtn: $('conversationCollapseBtn'),
         conversationList: $('conversationList'),
+        conversationContextMenu: $('conversationContextMenu'),
         conversationLeaveBtn: $('conversationLeaveBtn'),
         conversationSearchInput: $('conversationSearchInput'),
         conversationSearchClearBtn: $('conversationSearchClearBtn'),
@@ -11134,6 +11138,7 @@ import {
         let stored = true;
         try { localStorage.setItem(SAVED_ROOMS_STORAGE_KEY, JSON.stringify(capped)); } catch (_) { stored = false; }
         state.roomUi.recentRooms = capped;
+        pruneMutedRooms();
         renderSavedRooms();
         renderConversationList();
         return stored;
@@ -11157,8 +11162,94 @@ import {
         const current = JSON.stringify(state.roomUi.recentRooms);
         if (JSON.stringify(latest) === current) return;
         state.roomUi.recentRooms = latest;
+        pruneMutedRooms();
         renderSavedRooms();
         renderConversationList();
+      }
+      // Room mute is a local-only roomId set (same local-preference tier as
+      // pins, stored separately so saved-room entries keep their shape).
+      function mutedRoomsFromStorage() {
+        let raw = null;
+        try { raw = localStorage.getItem(MUTED_ROOMS_STORAGE_KEY); } catch (_) { return new Set(); }
+        if (!raw) return new Set();
+        let parsed = null;
+        try { parsed = JSON.parse(raw); } catch (_) { return new Set(); }
+        if (!Array.isArray(parsed)) return new Set();
+        const set = new Set();
+        for (const entry of parsed) {
+          const id = normalizeRoomToken(entry);
+          if (id) set.add(id);
+        }
+        return set;
+      }
+      function isRoomMuted(roomId) {
+        const id = normalizeRoomToken(roomId);
+        return !!id && state.roomUi.mutedRooms instanceof Set && state.roomUi.mutedRooms.has(id);
+      }
+      function writeMutedRooms(set) {
+        const list = Array.from(set).slice(0, MUTED_ROOMS_MAX);
+        let stored = true;
+        try {
+          if (list.length) localStorage.setItem(MUTED_ROOMS_STORAGE_KEY, JSON.stringify(list));
+          else localStorage.removeItem(MUTED_ROOMS_STORAGE_KEY);
+        } catch (_) { stored = false; }
+        state.roomUi.mutedRooms = new Set(list);
+        return stored;
+      }
+      function commitMutedRooms(set) {
+        const stored = writeMutedRooms(set);
+        renderConversationList();
+        return stored;
+      }
+      function toggleRoomMuted(roomId) {
+        const id = normalizeRoomToken(roomId);
+        if (!id) return false;
+        // In-memory state is the working source so toggles still work when
+        // localStorage is denied or full; storage is synced when possible.
+        const set = new Set(state.roomUi.mutedRooms instanceof Set ? state.roomUi.mutedRooms : mutedRoomsFromStorage());
+        let muted = false;
+        if (set.has(id)) set.delete(id);
+        else { set.add(id); muted = true; }
+        const stored = commitMutedRooms(set);
+        if (!stored) showToast(t('saved.storage.failed'), 'err');
+        return muted;
+      }
+      function removeMutedRoom(roomId) {
+        const id = normalizeRoomToken(roomId);
+        if (!id) return;
+        const set = new Set(state.roomUi.mutedRooms instanceof Set ? state.roomUi.mutedRooms : mutedRoomsFromStorage());
+        if (!set.has(id)) return;
+        set.delete(id);
+        writeMutedRooms(set);
+      }
+      function pruneMutedRooms() {
+        // Embed frames do not own the parent saved/mute lists; pruning from
+        // their partial view would drop live shell-room mute keys.
+        if (embedMode) return;
+        const valid = new Set((state.roomUi.recentRooms || []).map((entry) => entry && entry.roomId).filter(Boolean));
+        if (shellActive()) {
+          state.shell.rooms.forEach((room) => {
+            if (room && !room.leaving) valid.add(room.roomId);
+          });
+        }
+        const current = state.roomUi.mutedRooms instanceof Set ? state.roomUi.mutedRooms : mutedRoomsFromStorage();
+        const next = new Set();
+        for (const id of current) if (valid.has(id)) next.add(id);
+        if (next.size !== current.size) writeMutedRooms(next);
+      }
+      function adoptStoredMutedRooms() {
+        state.roomUi.mutedRooms = mutedRoomsFromStorage();
+        pruneMutedRooms();
+        renderConversationList();
+      }
+      function markConversationRead(roomId) {
+        const id = normalizeRoomToken(roomId);
+        const room = shellActive() ? shellRoomOf(id) : null;
+        if (!room) return false;
+        room.unread = 0;
+        shellPost(room, { type: SHELL_MSG.READ });
+        renderConversationList();
+        return true;
       }
       function formatSavedRoomTime(ts) {
         if (!ts) return '';
@@ -11246,6 +11337,9 @@ import {
       }
       function removeSavedRoom(roomId) {
         const id = normalizeRoomToken(roomId);
+        if (conversationMenuRoomId === id) hideConversationContextMenu(false);
+        cancelConversationLongPress();
+        removeMutedRoom(id);
         // Removing a saved room also ends its live session (if any); a room
         // that is merely offline just disappears from the list.
         if (!embedMode && shellRoomOf(id)) shellLeaveRoom(id);
@@ -11510,6 +11604,17 @@ import {
           // Theme/language live in localStorage per origin; frames read them
           // at boot, and the storage event keeps later switches in sync.
           shellPost(room, { type: SHELL_MSG.VISIBLE, visible: room.roomId === state.shell.visibleRoom });
+          try {
+            const doc = iframe.contentDocument;
+            if (doc) {
+              const closeParentMenus = () => {
+                hideConversationContextMenu(false);
+                hideChatContextMenu(false);
+              };
+              doc.addEventListener('pointerdown', closeParentMenus, true);
+              doc.addEventListener('touchstart', closeParentMenus, true);
+            }
+          } catch (_) {}
         });
         state.shell.rooms.set(id, room);
         els.roomFrameHost.appendChild(iframe);
@@ -11522,6 +11627,8 @@ import {
       // the iframe is removed on its ack or after a bounded timeout.
       function shellLeaveRoom(roomId) {
         const room = shellRoomOf(roomId);
+        if (conversationMenuRoomId === normalizeRoomToken(roomId)) hideConversationContextMenu(false);
+        cancelConversationLongPress();
         if (!room || room.leaving) return;
         const finish = () => {
           // Idempotent: an ack and the timeout may both fire, and a room may
@@ -11530,6 +11637,7 @@ import {
           clearTimeout(room.leaveTimer);
           room.leaveTimer = null;
           state.shell.rooms.delete(room.roomId);
+          pruneMutedRooms();
           room.preview = null;
           room.draft = false;
           try { room.iframe.remove(); } catch (_) {}
@@ -11582,12 +11690,15 @@ import {
       // registry is dropped immediately so the direct session can start.
       // The frames' own leave announces to peers and snapshots history.
       function shellCloseAllRooms() {
+        hideConversationContextMenu(false);
+        cancelConversationLongPress();
         state.shell.rooms.forEach((room) => {
           shellPost(room, { type: SHELL_MSG.LEAVE });
           setTimeout(() => { try { room.iframe.remove(); } catch (_) {} }, 1200);
         });
         state.shell.rooms.clear();
         state.shell.visibleRoom = '';
+        pruneMutedRooms();
         els.studioView.classList.remove('shell-active');
       }
       // Outer room route in the shell: join (if offline) and switch. The
@@ -11674,6 +11785,20 @@ import {
           }
           applyShellMediaPolicy();
           updateChatJump();
+          return;
+        }
+        if (data.type === SHELL_MSG.READ) {
+          // Mark-read acknowledgement from the parent: clear accumulated
+          // background unread and any divider already laid into the hidden
+          // DOM, so reentry has no stale unread boundary.
+          state.roomUi.shellUnread = 0;
+          state.roomUi.chatUnreadPending = null;
+          state.roomUi.chatUnreadShown = null;
+          if (els.chatList) els.chatList.querySelectorAll('.chat-unread-divider').forEach((el) => el.remove());
+          if (state.roomUi.shellVisible) {
+            state.roomUi.unread = 0;
+            updateChatJump();
+          }
           return;
         }
         if (data.type === SHELL_MSG.LEAVE) {
@@ -11811,6 +11936,7 @@ import {
           ? document.activeElement : null;
         const focusRowId = focused ? (focused.closest('.conversation-row')?.dataset.roomId || '') : '';
         const focusAction = !focused ? '' : focused.hasAttribute('data-pin-room-id') ? 'pin'
+          : focused.hasAttribute('data-mute-room-id') ? 'mute'
           : focused.hasAttribute('data-leave-room-id') ? 'leave'
           : focused.hasAttribute('data-remove-room-id') ? 'remove'
           : focused.classList.contains('conversation-item') ? 'open' : '';
@@ -11824,6 +11950,7 @@ import {
           empty.className = 'conversation-empty';
           empty.textContent = t('conversation.empty');
           list.appendChild(empty);
+          syncConversationMenuToRow();
           return;
         }
         // Filter narrows the pinned-first order; it never reorders.
@@ -11843,6 +11970,7 @@ import {
           none.appendChild(document.createTextNode(' '));
           none.appendChild(clear);
           list.appendChild(none);
+          syncConversationMenuToRow();
           return;
         }
         shown.forEach((entry) => {
@@ -11851,6 +11979,7 @@ import {
           // row joins it (if offline) and switches; live rooms keep running.
           const room = shellActive() ? shellRoomOf(entry.roomId) : null;
           const live = !!(room && room.live && !room.leaving);
+          const muted = isRoomMuted(entry.roomId);
           const current = embedMode
             ? entry.roomId === state.roomId && entry.mode === state.mode
             : entry.roomId === state.shell.visibleRoom;
@@ -11863,6 +11992,7 @@ import {
           row.dataset.unread = room && room.unread > 0 ? String(room.unread) : '';
           row.dataset.draft = room && room.draft ? 'true' : 'false';
           row.dataset.pinned = entry.pinned === true ? 'true' : 'false';
+          row.dataset.muted = muted ? 'true' : 'false';
           row.dataset.preview = conversationPreviewText(room);
           const item = document.createElement('button');
           item.type = 'button';
@@ -11895,11 +12025,18 @@ import {
           if (timeEl.textContent) meta.appendChild(timeEl);
           top.appendChild(label); top.appendChild(meta);
           if (room && room.unread > 0) {
-            const badge = document.createElement('span');
-            badge.className = 'conversation-unread';
-            badge.textContent = String(room.unread);
-            badge.setAttribute('aria-label', t('conversation.unread.aria', { n: room.unread }));
-            top.appendChild(badge);
+            if (muted) {
+              const dot = document.createElement('span');
+              dot.className = 'conversation-muted-dot';
+              dot.setAttribute('aria-label', t('conversation.unread.aria', { n: room.unread }));
+              top.appendChild(dot);
+            } else {
+              const badge = document.createElement('span');
+              badge.className = 'conversation-unread';
+              badge.textContent = String(room.unread);
+              badge.setAttribute('aria-label', t('conversation.unread.aria', { n: room.unread }));
+              top.appendChild(badge);
+            }
           }
           const sub = document.createElement('span');
           sub.className = 'conversation-item-sub';
@@ -11947,10 +12084,10 @@ import {
           actions.appendChild(remove);
           row.appendChild(item);
           if (shellActive()) {
-            // Compact local pin toggle between the item and its action rail:
-            // a real button, aria-pressed, icon-only apart from its label.
-            // Its own centered column keeps the row height unchanged and it
-            // can never cover the room name inside the item button.
+            // Pin + mute share one stacked state column between the item and
+            // its action rail so neither icon eats the room label.
+            const stateWrap = document.createElement('div');
+            stateWrap.className = 'conversation-row-state';
             const pin = document.createElement('button');
             pin.type = 'button';
             pin.className = 'conversation-row-btn conversation-pin-btn';
@@ -11960,7 +12097,17 @@ import {
             pin.setAttribute('aria-label', t(isPinned ? 'conversation.pin.remove.aria' : 'conversation.pin.add.aria', { room: shortRoomLabel(entry.roomId) }));
             pin.title = t(isPinned ? 'conversation.pin.remove' : 'conversation.pin.add');
             pin.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 17v5"/><path d="M9 3h6l1 7 3 3H5l3-3z"/></svg>';
-            row.appendChild(pin);
+            const mute = document.createElement('button');
+            mute.type = 'button';
+            mute.className = 'conversation-row-btn conversation-mute-btn';
+            mute.dataset.muteRoomId = entry.roomId;
+            mute.setAttribute('aria-pressed', muted ? 'true' : 'false');
+            mute.setAttribute('aria-label', t(muted ? 'conversation.menu.unmute' : 'conversation.menu.mute') + ' ' + shortRoomLabel(entry.roomId));
+            mute.title = t(muted ? 'conversation.menu.unmute' : 'conversation.menu.mute');
+            mute.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M11 5 6 9H2v6h4l5 4z"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>';
+            stateWrap.appendChild(pin);
+            stateWrap.appendChild(mute);
+            row.appendChild(stateWrap);
             row.appendChild(actions);
           }
           list.appendChild(row);
@@ -11970,6 +12117,8 @@ import {
             .find((el) => el.dataset.roomId === focusRowId);
           const target = row && (focusAction === 'pin'
             ? row.querySelector('[data-pin-room-id]')
+            : focusAction === 'mute'
+            ? row.querySelector('[data-mute-room-id]')
             : focusAction === 'leave'
             ? row.querySelector('[data-leave-room-id]')
             : focusAction === 'remove'
@@ -11977,6 +12126,7 @@ import {
               : row.querySelector('.conversation-item'));
           if (target) target.focus({ preventScroll: true });
         }
+        syncConversationMenuToRow();
       }
       function renderConversationIdentity() {
         // Shell: identity is the VISIBLE frame's room. The parent itself never
@@ -12704,6 +12854,8 @@ import {
 
       function leaveCurrentRoom(resetHash = true, keepRoomEntry = false) {
         if (typeof hideChatContextMenu === 'function') hideChatContextMenu(false);
+        if (typeof hideConversationContextMenu === 'function') hideConversationContextMenu(false);
+        cancelConversationLongPress();
         abortChatSyncCancelWaits();
         // Deliberate leave: announce on open ctrl channels BEFORE teardown
         // closes them. Receivers remove this peer's session/tile at once;
@@ -13482,6 +13634,11 @@ import {
           toggleSavedRoomPinned(pin.getAttribute('data-pin-room-id'));
           return;
         }
+        const mute = ev.target.closest('[data-mute-room-id]');
+        if (mute) {
+          toggleRoomMuted(mute.getAttribute('data-mute-room-id'));
+          return;
+        }
         const leave = ev.target.closest('[data-leave-room-id]');
         if (leave) {
           // Ends only THIS room's session; its saved row stays (offline).
@@ -13677,6 +13834,8 @@ import {
         if (!menu || !rec || state.roomUi.chatSelection instanceof Set) return;
         ensureChatContextActions();
         hideChatEmojiPicker();
+        hideConversationContextMenu(false);
+        cancelConversationLongPress();
         const editAction = menu.querySelector('[data-chat-action="edit"]');
         if (editAction) editAction.classList.toggle('hidden', rec.mine !== true || rec.kind !== 'text');
         resetChatSwipe();
@@ -13769,6 +13928,11 @@ import {
           !ev.target.closest('.chat-emoji-picker') && !ev.target.closest('[data-chat-react]')) hideChatEmojiPicker();
         if (els.chatContextMenu && !els.chatContextMenu.classList.contains('hidden')
           && !ev.target.closest('#chatContextMenu')) hideChatContextMenu(false);
+        if (shellActive() && els.conversationContextMenu && !els.conversationContextMenu.classList.contains('hidden')
+          && !(ev.target && ev.target.closest && ev.target.closest('#conversationContextMenu'))) {
+          hideConversationContextMenu(true);
+          clearConversationLongPress();
+        }
       }, true);
       document.addEventListener('keydown', (ev) => {
         if (ev.key === 'Escape' && chatSearchState().resultsOpen) {
@@ -13816,8 +13980,27 @@ import {
             return;
           }
         }
+        if (shellActive() && els.conversationContextMenu && !els.conversationContextMenu.classList.contains('hidden')) {
+          const items = Array.from(els.conversationContextMenu.querySelectorAll('[data-conversation-action]:not([disabled])'));
+          const idx = items.indexOf(document.activeElement);
+          if (ev.key === 'Escape') {
+            ev.preventDefault();
+            hideConversationContextMenu(true);
+            return;
+          }
+          if ((ev.key === 'ArrowDown' || ev.key === 'ArrowUp') && items.length) {
+            ev.preventDefault();
+            const next = idx < 0
+              ? items[0]
+              : ev.key === 'ArrowDown'
+                ? items[(idx + 1) % items.length]
+                : items[(idx - 1 + items.length) % items.length];
+            if (next) next.focus({ preventScroll: true });
+            return;
+          }
+        }
       }, true);
-      window.addEventListener('resize', () => { hideChatContextMenu(false); hideChatEmojiPicker(); });
+      window.addEventListener('resize', () => { hideChatContextMenu(false); hideChatEmojiPicker(); if (shellActive()) { hideConversationContextMenu(false); cancelConversationLongPress(); } });
       // Shared confirm+delete flow for the per-bubble × button and the
       // context-menu delete action (called directly, never synthetically).
       async function confirmDeleteChatRecord(id) {
@@ -13852,6 +14035,225 @@ import {
             await copyText(text, t('chat.copied'));
           } else if (action === 'delete') {
             await confirmDeleteChatRecord(rec.id);
+          }
+        });
+      }
+      // Conversation-list context menu: one reusable menu for desktop
+      // right-click, mobile long-press, and Shift+F10/Menu. It reuses the
+      // existing pin/delete actions and session unread state.
+      let conversationMenuRoomId = null;
+      let conversationMenuReturnFocus = null;
+      let conversationLongPress = null;
+      let conversationSuppressClickRoomId = null;
+      function conversationRowOf(roomId) {
+        if (!els.conversationList) return null;
+        return Array.from(els.conversationList.querySelectorAll('.conversation-row'))
+          .find((row) => row.dataset.roomId === roomId) || null;
+      }
+      function syncConversationMenuToRow() {
+        if (!conversationMenuRoomId) return;
+        const row = conversationRowOf(conversationMenuRoomId);
+        if (!row) { hideConversationContextMenu(false); return; }
+        if (!conversationMenuReturnFocus || !conversationMenuReturnFocus.isConnected) {
+          conversationMenuReturnFocus = row.querySelector('.conversation-item');
+        }
+        if (els.conversationContextMenu && !els.conversationContextMenu.classList.contains('hidden')) {
+          setConversationMenuState(conversationMenuRoomId);
+        }
+      }
+      function hideConversationContextMenu(restoreFocus) {
+        const menu = els.conversationContextMenu;
+        conversationSuppressClickRoomId = null;
+        if (!menu || menu.classList.contains('hidden')) { conversationMenuRoomId = null; return; }
+        menu.classList.add('hidden');
+        conversationMenuRoomId = null;
+        if (restoreFocus && conversationMenuReturnFocus && conversationMenuReturnFocus.isConnected) {
+          conversationMenuReturnFocus.focus({ preventScroll: true });
+        }
+        conversationMenuReturnFocus = null;
+      }
+      function setConversationMenuState(roomId) {
+        const menu = els.conversationContextMenu;
+        const id = normalizeRoomToken(roomId);
+        if (!menu || !id || !shellActive()) return;
+        const entry = savedRoomEntry(id);
+        const room = shellActive() ? shellRoomOf(id) : null;
+        const pinned = !!(entry && entry.pinned === true);
+        const muted = isRoomMuted(id);
+        const canRead = !!(room && room.unread > 0);
+        const pinBtn = menu.querySelector('[data-conversation-action="pin"]');
+        if (pinBtn) {
+          const key = pinned ? 'conversation.menu.unpin' : 'conversation.menu.pin';
+          pinBtn.setAttribute('data-i18n', key);
+          pinBtn.textContent = t(key);
+          pinBtn.disabled = !entry;
+        }
+        const readBtn = menu.querySelector('[data-conversation-action="read"]');
+        if (readBtn) {
+          readBtn.setAttribute('data-i18n', 'conversation.menu.read');
+          readBtn.textContent = t('conversation.menu.read');
+          readBtn.disabled = !canRead;
+        }
+        const muteBtn = menu.querySelector('[data-conversation-action="mute"]');
+        if (muteBtn) {
+          const key = muted ? 'conversation.menu.unmute' : 'conversation.menu.mute';
+          muteBtn.setAttribute('data-i18n', key);
+          muteBtn.textContent = t(key);
+          muteBtn.disabled = false;
+        }
+        const deleteBtn = menu.querySelector('[data-conversation-action="delete"]');
+        if (deleteBtn) {
+          deleteBtn.setAttribute('data-i18n', 'conversation.menu.delete');
+          deleteBtn.textContent = t('conversation.menu.delete');
+          deleteBtn.disabled = false;
+        }
+        for (const btn of menu.querySelectorAll('[data-conversation-action]')) btn.dataset.roomId = id;
+      }
+      function showConversationContextMenu(roomId, x, y) {
+        const menu = els.conversationContextMenu;
+        const id = normalizeRoomToken(roomId);
+        if (!menu || !id || !shellActive()) return;
+        const row = conversationRowOf(id);
+        if (!row) return;
+        hideChatContextMenu(false);
+        hideChatEmojiPicker();
+        conversationMenuRoomId = id;
+        const active = document.activeElement;
+        conversationMenuReturnFocus = active && row.contains(active) ? active : row.querySelector('.conversation-item');
+        setConversationMenuState(id);
+        menu.classList.remove('hidden');
+        const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+        const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+        const rect = menu.getBoundingClientRect();
+        const left = Math.max(4, Math.min(x, Math.max(4, vw - rect.width - 4)));
+        const top = Math.max(4, Math.min(y, Math.max(4, vh - rect.height - 4)));
+        menu.style.left = left + 'px';
+        menu.style.top = top + 'px';
+        menu.dataset.roomId = id;
+        const first = menu.querySelector('[data-conversation-action]:not([disabled])');
+        if (first) first.focus({ preventScroll: true });
+      }
+      function conversationMenuPoint(ev) {
+        const t = ev.touches && ev.touches[0] ? ev.touches[0] : ev.changedTouches && ev.changedTouches[0] ? ev.changedTouches[0] : ev;
+        return { x: t.clientX, y: t.clientY };
+      }
+      function clearConversationLongPress() {
+        if (!conversationLongPress) return;
+        if (conversationLongPress.timer) clearTimeout(conversationLongPress.timer);
+        conversationLongPress = null;
+      }
+      function cancelConversationLongPress() {
+        if (!conversationLongPress || conversationLongPress.recognized) return;
+        clearConversationLongPress();
+      }
+      if (shellActive() && els.conversationList) {
+        els.conversationList.addEventListener('click', (ev) => {
+          if (!conversationSuppressClickRoomId) return;
+          const suppressRoom = conversationSuppressClickRoomId;
+          conversationSuppressClickRoomId = null;
+          const menu = els.conversationContextMenu;
+          const stillOpen = !!(menu && !menu.classList.contains('hidden') && conversationMenuRoomId === suppressRoom);
+          const row = ev.target && ev.target.closest ? ev.target.closest('.conversation-row[data-room-id]') : null;
+          if (!stillOpen || !row || row.dataset.roomId !== suppressRoom) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+        }, true);
+        els.conversationList.addEventListener('contextmenu', (ev) => {
+          const row = ev.target.closest && ev.target.closest('.conversation-row[data-room-id]');
+          const roomId = row && row.getAttribute('data-room-id');
+          if (!roomId) return;
+          ev.preventDefault();
+          const menu = els.conversationContextMenu;
+          const pending = conversationLongPress;
+          if (pending && pending.roomId === roomId) {
+            if (pending.timer) { clearTimeout(pending.timer); pending.timer = null; }
+            pending.recognized = true;
+            conversationSuppressClickRoomId = pending.roomId;
+            if (menu && !menu.classList.contains('hidden') && conversationMenuRoomId === roomId) return;
+            showConversationContextMenu(roomId, pending.x, pending.y);
+            return;
+          }
+          if (pending) clearConversationLongPress();
+          if (menu && !menu.classList.contains('hidden') && conversationMenuRoomId === roomId) return;
+          conversationSuppressClickRoomId = null;
+          showConversationContextMenu(roomId, ev.clientX, ev.clientY);
+        });
+        els.conversationList.addEventListener('touchstart', (ev) => {
+          clearConversationLongPress();
+          conversationSuppressClickRoomId = null;
+          if (!ev.touches || ev.touches.length !== 1) return;
+          if (ev.target.closest && ev.target.closest('[data-pin-room-id], [data-mute-room-id], [data-leave-room-id], [data-remove-room-id]')) return;
+          const row = ev.target.closest && ev.target.closest('.conversation-row[data-room-id]');
+          const roomId = row && row.dataset.roomId;
+          if (!roomId) return;
+          const p = conversationMenuPoint(ev);
+          conversationLongPress = {
+            x: p.x, y: p.y, roomId, recognized: false,
+            timer: setTimeout(() => {
+              const pending = conversationLongPress;
+              if (!pending || !conversationRowOf(pending.roomId)) { conversationLongPress = null; return; }
+              pending.timer = null;
+              pending.recognized = true;
+              conversationSuppressClickRoomId = pending.roomId;
+              showConversationContextMenu(pending.roomId, pending.x, pending.y);
+              if (navigator.vibrate) { try { navigator.vibrate(10); } catch (_) {} }
+            }, 500),
+          };
+        }, { passive: true });
+        els.conversationList.addEventListener('touchmove', (ev) => {
+          if (!conversationLongPress || conversationLongPress.recognized) return;
+          const p = conversationMenuPoint(ev);
+          const dx = p.x - conversationLongPress.x;
+          const dy = p.y - conversationLongPress.y;
+          if (dx * dx + dy * dy > 100) cancelConversationLongPress();
+        }, { passive: true });
+        els.conversationList.addEventListener('touchend', (ev) => {
+          const press = conversationLongPress;
+          if (!press) return;
+          clearConversationLongPress();
+          if (press.recognized && ev.cancelable) ev.preventDefault();
+        }, { passive: false });
+        els.conversationList.addEventListener('touchcancel', clearConversationLongPress, { passive: true });
+        els.conversationList.addEventListener('scroll', cancelConversationLongPress, { passive: true });
+        els.conversationList.addEventListener('keydown', (ev) => {
+          const isMenuKey = ev.key === 'ContextMenu' || (ev.key === 'F10' && ev.shiftKey);
+          if (!isMenuKey) return;
+          const row = ev.target.closest && ev.target.closest('.conversation-row[data-room-id]');
+          const roomId = row && row.dataset.roomId;
+          if (!roomId) return;
+          ev.preventDefault();
+          const anchor = ev.target.closest('.conversation-item') || row;
+          const rect = anchor.getBoundingClientRect();
+          showConversationContextMenu(roomId, rect.left + 8, rect.bottom - 8);
+        });
+      }
+      if (shellActive() && els.conversationNav) els.conversationNav.addEventListener('scroll', cancelConversationLongPress, { passive: true });
+      if (shellActive()) window.addEventListener('scroll', cancelConversationLongPress, { passive: true });
+      if (shellActive()) document.addEventListener('touchstart', (ev) => {
+        const menu = els.conversationContextMenu;
+        if (menu && !menu.classList.contains('hidden') && ev.target && ev.target.closest && !ev.target.closest('#conversationContextMenu')) {
+          hideConversationContextMenu(true);
+          clearConversationLongPress();
+        }
+      }, true);
+      if (shellActive() && els.conversationContextMenu) {
+        els.conversationContextMenu.addEventListener('click', (ev) => {
+          if (!shellActive()) return;
+          const btn = ev.target.closest('[data-conversation-action]');
+          if (!btn || btn.disabled) return;
+          const action = btn.getAttribute('data-conversation-action');
+          const roomId = conversationMenuRoomId || btn.getAttribute('data-room-id');
+          hideConversationContextMenu(true);
+          if (!roomId) return;
+          if (action === 'pin') {
+            if (savedRoomEntry(roomId)) toggleSavedRoomPinned(roomId);
+          } else if (action === 'read') {
+            markConversationRead(roomId);
+          } else if (action === 'mute') {
+            toggleRoomMuted(roomId);
+          } else if (action === 'delete') {
+            removeSavedRoom(roomId);
           }
         });
       }
@@ -13940,6 +14342,7 @@ import {
       // tab's lists; the active room session keeps running untouched.
       window.addEventListener('storage', (ev) => {
         if (ev.key === SAVED_ROOMS_STORAGE_KEY || ev.key === null) adoptStoredSavedRooms();
+        if (ev.key === MUTED_ROOMS_STORAGE_KEY || ev.key === null) adoptStoredMutedRooms();
       });
 
       // Hash change listener
@@ -14023,6 +14426,8 @@ import {
       // just-added rooms, so invalid entries are dropped in memory and only a
       // real mutation (which re-reads storage first) rewrites the list.
       state.roomUi.recentRooms = savedRoomsFromStorage();
+      state.roomUi.mutedRooms = mutedRoomsFromStorage();
+      pruneMutedRooms();
       renderSavedRooms();
       // Restore the docked sidebar's collapsed/expanded choice (this browser).
       try { state.roomUi.conversationCollapsed = localStorage.getItem(CONVERSATION_COLLAPSED_STORAGE_KEY) === '1'; } catch (_) {}

@@ -526,12 +526,15 @@ try {
   console.log('[switch] round-trip with no disconnect on either room');
 
   // --- 4. Background receive in A while viewing B -> unread, then clear ---
-  await sendChat(remoteAView, MSG.aBgWhileViewingB, 'A remote->local (background)');
+  // Distinct marker: the ORIGINAL MSG.aBgWhileViewingB is sent later (4b) so
+  // the divider/reply assertions below use it exactly.
+  const beforeMarker = 'before-read-' + TOKEN;
+  await sendChat(remoteAView, beforeMarker, 'A remote->local (background)');
   // Discriminator (added after first failure): the message must land in
   // hidden frame A even before any badge is judged.
-  await waitForChatText(await roomView(local, ROOM_A, 'frame A (hidden)'), MSG.aBgWhileViewingB, 'A background delivery into hidden frame');
+  await waitForChatText(await roomView(local, ROOM_A, 'frame A (hidden)'), beforeMarker, 'A background delivery into hidden frame');
   await waitForUnread(local, ROOM_A, 1, 'background unread on A row');
-  await assertChatAbsent(viewB, MSG.aBgWhileViewingB, 'B view while A receives in background');
+  await assertChatAbsent(viewB, beforeMarker, 'B view while A receives in background');
   console.log(`[unread] A row unread=${await unreadOf(local, ROOM_A)} while viewing B; B timeline clean`);
   // Sidebar filter (real peer unread): the Unread tab counts unread ROOMS
   // (here exactly A) and narrowing to it shows only A; reading A clears
@@ -563,6 +566,61 @@ try {
     throw new Error(`unread filter did not narrow to A only: rows=${JSON.stringify(ids)}`);
   });
   console.log('[unread-filter] tab count=1 and filter narrows to A only while viewing B');
+
+  // --- 4b. Mute/mark-read/unmute on the background room, staying on the
+  // Unread filter. Muted unread REMAINS listed; only mark read removes it.
+  // A distinct marker seeds the case so the original message can be sent
+  // afterwards for the existing divider tests. ---
+  const openRowMenu = async (room) => {
+    await rowOf(local, room).locator('.conversation-item').click({ button: 'right' });
+    await local.locator('#conversationContextMenu').waitFor({ state: 'visible', timeout: 15000 });
+  };
+  const unreadBadgeExact = (room, want) => local.waitForFunction(({ r, w }) => {
+    const badge = document.querySelector(`.conversation-row[data-room-id="${r}"] .conversation-unread`);
+    return !!badge && badge.textContent.trim() === String(w);
+  }, { r: room, w: want }, { timeout: 30000 });
+  await openRowMenu(ROOM_A);
+  await local.locator('#conversationContextMenu [data-conversation-action="mute"]').click();
+  // Muted unread still listed, dot instead of a count.
+  await local.waitForFunction((room) => {
+    const row = document.querySelector(`.conversation-row[data-room-id="${room}"]`);
+    return row?.getAttribute('data-muted') === 'true'
+      && !!row.querySelector('.conversation-muted-dot')
+      && !row.querySelector('.conversation-unread')
+      && document.querySelector('[data-room-filter="unread"]')?.getAttribute('aria-pressed') === 'true';
+  }, ROOM_A, { timeout: 30000 }).catch(() => { throw new Error('muted unread room did not keep its row with a dot under the Unread filter'); });
+  console.log('[mute] muted unread stays listed with a dot, no count');
+  // Mark read without opening A: the row disappears; B stays visible and A's
+  // frame stays hidden.
+  await openRowMenu(ROOM_A);
+  await local.locator('#conversationContextMenu [data-conversation-action="read"]').click();
+  await local.waitForFunction((room) => !document.querySelector(`.conversation-row[data-room-id="${room}"]`),
+    ROOM_A, { timeout: 30000 }).catch(() => { throw new Error('mark read did not remove A from the Unread filter'); });
+  // A's frame stays hidden and B stays the visible room.
+  await local.waitForFunction(([aRoom, bRoom]) => {
+    const a = document.querySelector(`iframe[data-room-frame][data-room-id="${aRoom}"]`);
+    const b = document.querySelector(`iframe[data-room-frame][data-room-id="${bRoom}"]`);
+    return a?.getAttribute('aria-hidden') === 'true' && b?.getAttribute('aria-hidden') !== 'true';
+  }, [ROOM_A, ROOM_B], { timeout: 30000 }).catch(() => { throw new Error('frame visibility changed after mark read (A must stay hidden, B visible)'); });
+  console.log('[read] mark read without opening removes the row from Unread');
+  // Original message now arrives, for the existing divider/reply checks.
+  await sendChat(remoteAView, MSG.aBgWhileViewingB, 'A remote background original');
+  // While muted only the DOT exists (waitForUnread reads .conversation-unread).
+  await local.waitForFunction((room) => {
+    const row = document.querySelector(`.conversation-row[data-room-id="${room}"]`);
+    return !!row?.querySelector('.conversation-muted-dot') && !row.querySelector('.conversation-unread');
+  }, ROOM_A, { timeout: 30000 }).catch(() => { throw new Error('muted unread did not restart as a dot'); });
+  // Unmute: the count is restored (still listed).
+  await openRowMenu(ROOM_A);
+  await local.locator('#conversationContextMenu [data-conversation-action="mute"]').click();
+  await local.waitForFunction((room) => {
+    const row = document.querySelector(`.conversation-row[data-room-id="${room}"]`);
+    const badge = row?.querySelector('.conversation-unread');
+    return row?.getAttribute('data-muted') === 'false' && !!badge && !row.querySelector('.conversation-muted-dot');
+  }, ROOM_A, { timeout: 30000 }).catch(() => { throw new Error('unmute did not restore the unread count'); });
+  // Exact numeric badge only exists once unmuted.
+  await unreadBadgeExact(ROOM_A, 1).catch(() => { throw new Error('unread count is not exactly 1 after unmute'); });
+  console.log('[unmute] count restored after unmute');
   // Open A via its (only) filtered row. Do NOT use switchVisible here: once
   // A is read its unread clears and the row DISAPPEARS under the still-
   // active Unread filter, so waitForVisibleRoom (which expects A's row

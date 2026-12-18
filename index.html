@@ -578,6 +578,14 @@
     </aside>
   </main>
 
+  <div class="conversation-context-menu hidden" id="conversationContextMenu" role="menu"
+    aria-label="房间操作" data-i18n-aria-label="conversation.menu.aria">
+    <button type="button" role="menuitem" class="conversation-context-item" data-conversation-action="pin" data-i18n="conversation.menu.pin">置顶</button>
+    <button type="button" role="menuitem" class="conversation-context-item" data-conversation-action="read" data-i18n="conversation.menu.read">标记为已读</button>
+    <button type="button" role="menuitem" class="conversation-context-item" data-conversation-action="mute" data-i18n="conversation.menu.mute">静音</button>
+    <button type="button" role="menuitem" class="conversation-context-item" data-conversation-action="delete" data-i18n="conversation.menu.delete">删除</button>
+  </div>
+
   <div class="toast-wrap" id="toastWrap"></div>
 
   <!-- Shared signaling nodes dialog (topbar 信令节点 button; one instance for

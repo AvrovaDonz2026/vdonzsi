@@ -932,12 +932,83 @@
     .conversation-row-btn[data-leave-room-id]:hover { color: var(--danger); background: var(--panel-3); }
     .conversation-row-btn[data-remove-room-id]:hover { color: var(--danger); background: var(--panel-3); }
 
-    /* Local pin toggle: its own centered column between the room item and
-       the action rail, so the row keeps its height and the button never
-       overlaps the room name. Pinned state reads as solid seal ink. */
-    .conversation-pin-btn {
+    /* Conversation row state icons share ONE stacked column (pin on top, mute
+       below) so a second icon never eats the narrow room label; the mute
+       shortcut is only shown for a muted room. */
+    .conversation-row-state {
       flex: none;
       align-self: center;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      margin-left: 6px;
+    }
+    /* Element+class so the later shared sizing rule (same specificity) cannot
+       re-show the mute shortcut on an unmuted room. */
+    button.conversation-mute-btn { display: none; }
+    .conversation-row[data-muted="true"] button.conversation-mute-btn { display: inline-flex; }
+    /* Muted room with unread: a dot, not a count. */
+    .conversation-muted-dot {
+      flex: none;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--seal);
+    }
+
+    /* Conversation context menu (right-click / long-press a row): compact
+       themed menu, positioned by app.js inside the viewport. */
+    .conversation-context-menu {
+      position: fixed;
+      z-index: 120;
+      min-width: 148px;
+      max-width: calc(100vw - 8px);
+      /* Never taller than the viewport: it scrolls instead of clipping. */
+      max-height: calc(100vh - 8px);
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      padding: 4px;
+      background: var(--panel);
+      border: 1px solid var(--rule-2);
+      border-radius: 10px;
+      box-shadow: 0 10px 28px -12px rgba(21, 20, 15, 0.45);
+      box-sizing: border-box;
+    }
+    .conversation-context-menu.hidden { display: none; }
+    html[data-mode="night"] .conversation-context-menu {
+      box-shadow: 0 10px 28px -12px rgba(0, 0, 0, 0.7);
+    }
+    .conversation-context-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 32px;
+      padding: 5px 10px;
+      background: transparent;
+      border: none;
+      border-radius: 6px;
+      color: var(--ink);
+      font-family: var(--font-ui);
+      font-size: 13px;
+      text-align: left;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .conversation-context-item:hover, .conversation-context-item:focus-visible { background: var(--panel-3); }
+    .conversation-context-item:disabled { color: var(--muted); opacity: 0.55; cursor: default; }
+    .conversation-context-item:disabled:hover { background: transparent; }
+    .conversation-context-item[data-conversation-action="delete"] { color: var(--danger); }
+    .conversation-context-item[data-conversation-action="delete"]:hover,
+    .conversation-context-item[data-conversation-action="delete"]:focus-visible { background: color-mix(in srgb, var(--danger) 10%, var(--panel)); }
+    @media (pointer: coarse) {
+      .conversation-context-item { min-height: 36px; }
+    }
+
+    /* Row state buttons (pin + mute): identical sizing, one shared style, and
+       pressed state reads as solid seal ink. */
+    .conversation-pin-btn, .conversation-mute-btn {
+      flex: none;
       width: 28px;
       min-height: 28px;
       border: 1px solid var(--rule);
@@ -945,17 +1016,18 @@
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      margin-left: 6px;
+      color: var(--muted);
+      background: var(--panel);
     }
-    .conversation-pin-btn[aria-pressed="true"] {
+    .conversation-pin-btn[aria-pressed="true"], .conversation-mute-btn[aria-pressed="true"] {
       color: var(--panel);
       background: var(--seal);
       border-color: var(--seal);
     }
-    .conversation-pin-btn:hover { background: var(--panel-3); }
-    .conversation-pin-btn[aria-pressed="true"]:hover { background: var(--seal); }
+    .conversation-pin-btn:hover, .conversation-mute-btn:hover { background: var(--panel-3); }
+    .conversation-pin-btn[aria-pressed="true"]:hover, .conversation-mute-btn[aria-pressed="true"]:hover { background: var(--seal); }
     @media (pointer: coarse) {
-      .conversation-pin-btn { min-width: 36px; min-height: 36px; }
+      .conversation-pin-btn, .conversation-mute-btn { min-width: 36px; min-height: 36px; }
     }
 
     .conversation-unread {

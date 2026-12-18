@@ -146,10 +146,11 @@ function contrastHelpers() {
 let server;
 let browser;
 
-async function openPage({ viewport = { width: 1280, height: 900 }, hash = '', lang = 'zh-CN', theme = 'day', permissions = [] } = {}) {
+async function openPage({ viewport = { width: 1280, height: 900 }, hash = '', lang = 'zh-CN', theme = 'day', permissions = [], touch = false } = {}) {
   const context = await browser.newContext({
     viewport,
     permissions,
+    ...(touch ? { hasTouch: true, isMobile: true } : {}),
   });
   await context.addInitScript(({ lang, theme }) => {
     try { localStorage.setItem('v_donz_si_lang_v1', lang); } catch {}
@@ -934,6 +935,127 @@ async function testConversationNavigation() {
       await c.page.waitForFunction(() => !document.getElementById('conversationNav').offsetParent || getComputedStyle(document.getElementById('conversationNav')).display === 'none');
       assert(await frame.locator('#chatInput').isVisible(), 'chat not reachable again after back navigation');
     }
+    await c.context.close();
+  }
+
+  // ---- Conversation context menu: pin/unpin, read, mute, delete ----
+  {
+    const c = await openPage({ hash: SHELL_HASH, lang: 'en' });
+    const p = c.page;
+    const row = p.locator('#conversationList .conversation-row').first();
+    await row.waitFor({ state: 'visible', timeout: 15000 });
+    const roomId = await row.getAttribute('data-room-id');
+    const menu = p.locator('#conversationContextMenu');
+    const itemLabels = () => p.evaluate(() => Array.from(document.querySelectorAll('#conversationContextMenu [data-conversation-action]'))
+      .filter((el) => !el.classList.contains('hidden'))
+      .map((el) => `${el.dataset.conversationAction}:${(el.textContent || '').trim()}`));
+    // Desktop right-click opens the menu with the correct state labels.
+    await row.locator('.conversation-item').click({ button: 'right' });
+    await menu.waitFor({ state: 'visible', timeout: 15000 });
+    let labels = await itemLabels();
+    for (const act of ['pin', 'read', 'mute', 'delete']) {
+      assert(labels.some((l) => l.startsWith(act + ':')), `menu missing ${act}: ${labels.join(',')}`);
+    }
+    assert(labels.some((l) => l.startsWith('pin:Pin')), `pin should read Pin when unpinned: ${labels.join(',')}`);
+    assert(labels.some((l) => l.startsWith('mute:Mute')), `mute should read Mute when unmuted: ${labels.join(',')}`);
+    // Menu stays inside the viewport.
+    const menuBox = await menu.boundingBox();
+    assert(menuBox && menuBox.x >= 0 && menuBox.y >= 0 && menuBox.x + menuBox.width <= 1280 && menuBox.y + menuBox.height <= 900,
+      `menu outside the viewport: ${JSON.stringify(menuBox)}`);
+    await p.keyboard.press('Escape');
+    await menu.waitFor({ state: 'hidden', timeout: 15000 });
+
+    // Mute: toggles row icon + aria and persists after reload.
+    await row.locator('.conversation-item').click({ button: 'right' });
+    await menu.waitFor({ state: 'visible', timeout: 15000 });
+    await p.locator('#conversationContextMenu [data-conversation-action="mute"]').click();
+    await p.waitForFunction((r) => {
+      const rowEl = document.querySelector(`.conversation-row[data-room-id="${r}"]`);
+      const btn = rowEl?.querySelector('.conversation-mute-btn');
+      return rowEl?.getAttribute('data-muted') === 'true' && btn?.getAttribute('aria-pressed') === 'true';
+    }, roomId, { timeout: 15000 });
+    await p.reload({ waitUntil: 'load' });
+    await p.waitForFunction((r) => document.querySelector(`.conversation-row[data-room-id="${r}"]`)?.getAttribute('data-muted') === 'true',
+      roomId, { timeout: 15000 });
+    // Menu now offers Unmute (state label toggled).
+    await p.locator(`.conversation-row[data-room-id="${roomId}"] .conversation-item`).click({ button: 'right' });
+    await menu.waitFor({ state: 'visible', timeout: 15000 });
+    labels = await itemLabels();
+    assert(labels.some((l) => l.startsWith('mute:Unmute')), `mute should read Unmute when muted: ${labels.join(',')}`);
+    // Unpin/mute updates via the menu (pin first).
+    await p.locator('#conversationContextMenu [data-conversation-action="pin"]').click();
+    await p.waitForFunction((r) => {
+      const rowEl = document.querySelector(`.conversation-row[data-room-id="${r}"]`);
+      return rowEl?.getAttribute('data-pinned') === 'true'
+        && rowEl?.querySelector('[data-pin-room-id]')?.getAttribute('aria-pressed') === 'true';
+    }, roomId, { timeout: 15000 });
+    await p.locator(`.conversation-row[data-room-id="${roomId}"] .conversation-item`).click({ button: 'right' });
+    await menu.waitFor({ state: 'visible', timeout: 15000 });
+    labels = await itemLabels();
+    assert(labels.some((l) => l.startsWith('pin:Unpin')), `pin should read Unpin when pinned: ${labels.join(',')}`);
+    // Keyboard: Shift+F10 on the focused row opens the menu, Escape closes
+    // it and restores focus to the row item.
+    await p.keyboard.press('Escape');
+    await menu.waitFor({ state: 'hidden', timeout: 15000 });
+    await p.locator(`.conversation-row[data-room-id="${roomId}"] .conversation-item`).focus();
+    await p.keyboard.press('Shift+F10');
+    await menu.waitFor({ state: 'visible', timeout: 15000 });
+    assert((await itemLabels()).length > 0, 'Shift+F10 opened an empty menu');
+    await p.keyboard.press('Escape');
+    await menu.waitFor({ state: 'hidden', timeout: 15000 });
+    assert(await p.evaluate(() => document.activeElement?.classList.contains('conversation-item')),
+      'Escape did not restore focus to the row item');
+    // Existing row rail actions are still there.
+    assert(await p.locator(`.conversation-row[data-room-id="${roomId}"] [data-pin-room-id]`).count() === 1,
+      'row pin rail button lost');
+    // Real delete through the menu removes the saved room row.
+    p.on('dialog', (dlg) => dlg.accept());
+    await p.locator(`.conversation-row[data-room-id="${roomId}"] .conversation-item`).click({ button: 'right' });
+    await menu.waitFor({ state: 'visible', timeout: 15000 });
+    await p.locator('#conversationContextMenu [data-conversation-action="delete"]').click();
+    await p.waitForFunction((r) => !document.querySelector(`.conversation-row[data-room-id="${r}"]`), roomId, { timeout: 15000 });
+    await c.context.close();
+  }
+
+  // ---- Mobile (real touch context): open the nav pane via the back button,
+  // long-press a row to open the menu, an outside tap closes it ----
+  {
+    const c = await openPage({ hash: SHELL_HASH, lang: 'en', viewport: { width: 375, height: 812 }, touch: true });
+    const p = c.page;
+    await p.waitForFunction(() => document.querySelectorAll('#conversationList .conversation-row').length >= 1);
+    // Neighbouring tests: the nav pane is the mobile root; the back button
+    // returns to the session list before touching a row.
+    const back = p.locator('#conversationBackBtn');
+    if (await back.isVisible().catch(() => false)) {
+      await back.tap();
+      await waitPanelState(p, '#conversationList', true);
+    }
+    const row = p.locator('#conversationList .conversation-row').first();
+    await row.waitFor({ state: 'visible', timeout: 15000 });
+    const menu = p.locator('#conversationContextMenu');
+    const box = await row.boundingBox();
+    const cdp = await c.context.newCDPSession(p);
+    // Long-press the row's text body (controls keep their native tap).
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: box.x + box.width / 2, y: box.y + box.height / 2 }] });
+    await new Promise((r) => setTimeout(r, 700));
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await menu.waitFor({ state: 'visible', timeout: 15000 });
+    const geom = await p.evaluate(() => {
+      const m = document.getElementById('conversationContextMenu').getBoundingClientRect();
+      const items = Array.from(document.querySelectorAll('#conversationContextMenu .conversation-context-item'))
+        .map((el) => Math.round(el.getBoundingClientRect().height));
+      return { m: { left: m.left, right: m.right, top: m.top, bottom: m.bottom }, items, overflow: document.documentElement.scrollWidth - innerWidth };
+    });
+    assert(geom.m.left >= 0 && geom.m.right <= 375 && geom.m.top >= 0 && geom.m.bottom <= 812,
+      `mobile menu outside the viewport: ${JSON.stringify(geom)}`);
+    assert(geom.items.every((h) => h >= 36), `mobile menu items below 36px: ${JSON.stringify(geom.items)}`);
+    assert(geom.overflow <= 0, `mobile menu causes ${geom.overflow}px horizontal overflow`);
+    // Real touch outside the menu (a point in the nav list, away from the
+    // menu rectangle): closes it.
+    const outside = await p.evaluate(() => ({ x: Math.round(innerWidth / 2), y: Math.round(innerHeight - 24) }));
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [outside] });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await menu.waitFor({ state: 'hidden', timeout: 15000 });
     await c.context.close();
   }
 }
