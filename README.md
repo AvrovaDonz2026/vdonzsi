@@ -392,52 +392,52 @@ vendor/
 
 ## 本地测试
 
-浏览器端到端测试在 `tests/` 下，只用 Node 22+ 和 Playwright；应用本身仍是静态文件，不参与构建。
+端到端测试在 `tests/` 下，用 Node 22 与 Playwright 驱动真实 Chromium（存储测试另用 Firefox）；应用本身是静态文件，不参与构建。
+
+**怎么测**（`meeting.e2e.mjs`）：起 4 个相互隔离的 Chrome 进程，摄像头是假设备、屏幕共享是真实的标签页采集。
+
+- 四人共 12 路远端画面，按 presented 帧计数持续增加（不是只看有没有画面）。
+- 文件阶段两人各发一个文件，其余人共 6 份下载，逐份比对 SHA-256 与原件一致。
+- P4 主动离开、P3 被强制关闭浏览器后，其他人对应的视频窗口随之消失。
+
+跨通道顺序的验证可以看 `test:ordering` 的 O2：在接收方扣住最后一个分片，同时让 `file-done` 先到达 ctrl，确认此时没有提前完成；释放分片后只完成一次并按摘要校验。
+
+**快速与完整**（在 `tests/` 下顺序执行，避免并发负载造成不稳）：
+
+先装浏览器：存储测试要 Firefox，其余用 Chromium。
 
 ```bash
 cd tests
 npm ci
 npx playwright install --no-shell chromium
-npm test
-```
-
-`npm test` 在本地回环信令和真实浏览器中依次运行会议、Tracker、聊天和文件扇出场景；定时/手动触发的 Production smoke 只以 `VDS_BASE_URL` 对已部署页面运行会议场景，不运行本地的聊天与文件扇出阶段。CI 里还会执行下面这些单项：
-
-| 命令 | 内容 |
-| --- | --- |
-| `npm test` | `meeting.e2e.mjs`：会议、Tracker、聊天、文件扇出、CSP |
-| `npm run test:chat` | 只跑聊天场景（`meeting.e2e.mjs --chat`） |
-| `npm run test:late-join` | 后加入成员的名称/设备信息同步 |
-| `npm run test:tombstone` | 本机删除/清空后的历史排除与期限迁移、超过 200 条淘汰时不打断进行中的附件接收 |
-| `npm run test:ordering` | O1–O20 选定的有限确定性竞态：只覆盖协议导出的合法跨通道类（卡片先于字节、done 先于尾片或中间片、早 done-ack、早/晚 abort、零字节回放、回放通道关闭、同 aid 实时先完成后历史回放、同 aid 实时未完成时历史回放、accept 阶段的零分片中止、finalize 后 abort 先于 done-ack、历史完成后实时元信息、历史进行中时实时元信息、当前无 fa1 的旧路径分支、能力未知时拉取历史并释放被扣住的 file-pc-answer、旧捐赠者进行中数据与另一路回放重叠等），不覆盖所有交错。 |
-| `npm run test:storage` | IndexedDB 过期清理、配额修剪、跨标签页期限、加载期合并与 pagehide 写入、v4 附件往返/旧行/篡改拒绝（需要 Chromium 和 Firefox） |
-| `npm run test:signaling-media` | 本地 MQTT broker 上的发现、CSP 下原生定时器发送真实 PINGREQ、Nostr 资格筛选与去重、观看端码率请求、独立语音连接；应用已保存节点后已建立对端的聊天/文件/语音与媒体继续，其中一次真实文件分片读取在 Apply 期间被暂停、释放后按 SHA-256 校验完整字节，对端异常消失后仍会被清理 |
-| `npm run test:manual` | 手动码交接、15 秒看门狗、错房/损坏码拒绝、被浏览器拒绝的应答码不消耗邀请；随后重试真正的应答码完成直连，邀请方能看到应答方摄像头且画面帧持续推进 |
-| `npm run test:ui` | `ui.e2e.mjs`：界面与无障碍回归（会话式导航与房间详情/媒体区开合、双主题对比度、布局换行、键盘焦点、触控目标、OBS 纯净 HUD、主题与语言切换后的按钮名称与持久化、退出纯净模式保留路由参数、移动宽度下的控件尺寸与模式网格布局；只在 PR/push 运行） |
-| `npm run test:receipts` | `chat-receipts.e2e.mjs`：两真实对端的 ✓→✓✓ 送达标记（ACK 在接收方被扣住，断言 ✓ 后手动释放）、反方向、刷新后持久、对端气泡无标记、离线发送无标记；只在 PR/push 运行 |
-| `npm run test:enhancements` | `chat-enhancements.e2e.mjs`：两真实对端的表情回应添加/取消同步、编辑同步 + 已编辑标记 + 刷新持久、本机置顶条与取消、正在输入提示出现与消失、右键菜单新动作；只在 PR/push 运行 |
-
-文件扇出没有独立命令：`file-fanout.e2e.mjs` 是被 `meeting.e2e.mjs` 导入执行的用例模块，`npm test` 的默认本地流程已经运行它；只想跑这一段时用 `node meeting.e2e.mjs --fanout`（仅本地）。
-
-只有存储测试还需要 Firefox（其余单项与 `test:ui` 都用 Chromium）：
-
-```bash
 npx playwright install firefox
-npm run test:storage
 ```
 
-**测试已部署页面：**
+12 组 = 主测试 + 11 条单项：
 
 ```bash
-cd tests
-VDS_BASE_URL=https://v.donz.si/ npm test
+# 快速：主测试（含本地聊天与文件扇出）
+VDS_BASE_URL= VDS_EVIDENCE_PATH=./meeting-local.json npm test
+# 完整：其余 11 条（identity 只在本地，不在 CI）
+npm run test:late-join && npm run test:identity && npm run test:tombstone \
+  && npm run test:ordering && npm run test:manual && npm run test:ui \
+  && npm run test:receipts && npm run test:enhancements && npm run test:multiroom \
+  && npm run test:storage && npm run test:signaling-media
 ```
 
-设置 `VDS_BASE_URL` 后，测试针对线上页面运行会议场景，不再启动本地回环信令。
+`npm test` 已包含聊天与文件扇出；某次提前中止时，可用 `npm run test:chat` 或 `node meeting.e2e.mjs --fanout`（仅本地）单独补齐。
 
-**CI：** 在 PR 和推送到 `main` 时依次运行 `npm test`（含本地文件扇出）、`test:late-join`、`test:tombstone`、`test:ordering`、`test:manual`，并在 PR/push 额外安装 Firefox、运行 `test:storage`（唯一使用 Firefox 的用例），同时用 Chromium 运行 `test:signaling-media`、`test:ui` 与 `test:multiroom`（`test:ui` 使用本地静态服务器，不连接信令；`test:multiroom` 覆盖同一标签页内 A+B 双房间与后台 `#push` C 房间同时在线、切换可见房间时不断连、后台房间未读标记、独立离房与重进，以及刷新后外层 URL 房间自动重连、其余已保存房间须重新点击且各自仅恢复本房间历史）。定时（每天 03:17 UTC）或手动触发的“Production smoke”则用 `VDS_BASE_URL=https://v.donz.si/` 对已部署页面运行 `npm test`，此时只有会议场景针对线上页面，不含本地文件扇出。
+**生产冒烟**：只把会议场景指向已部署页面（不跑本地聊天与扇出），证据写在不同文件：
 
-回环测试验证协议行为，不代表公共节点、真实旧版本兼容性或跨网络 NAT 在生产可用。
+```bash
+VDS_BASE_URL=https://v.donz.si/ VDS_EVIDENCE_PATH=./meeting-live.json npm test
+```
+
+**CI 范围**（`.github/workflows/ci.yml`）：每次运行先跑 `npm test`、`test:late-join`、`test:tombstone`、`test:ordering`、`test:manual`；PR/push 再跑 `test:signaling-media`、`test:ui`、`test:receipts`、`test:enhancements`、`test:multiroom`、`test:storage`（唯一用 Firefox）。每天 03:17 UTC 或手动触发时，只有 `npm test` 的会议场景改对线上页面（`VDS_BASE_URL`），其余四项（late-join、tombstone、ordering、manual）仍在本地跑。
+
+**边界**：回环测试验证协议行为，不代表公共节点、真实旧版本兼容性或跨网络 NAT 在生产可用；`test:ordering` 只覆盖选定的确定性竞态，不覆盖所有交错。
+
+想自己动手在两端复测，见 [共享内容双端复测](./ARCHITECTURE.md#共享内容双端复测)。
 
 ## 已知限制
 
