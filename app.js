@@ -207,7 +207,7 @@ import {
           conversationCollapsed: false,
         // In-room chat find: purely local and never persisted. mediaHidden
         // remembers a media pane this search hid so closing restores it.
-        chatSearch: { open: false, query: '', matches: [], index: -1, mediaHidden: false },
+        chatSearch: { open: false, query: '', matches: [], index: -1, mediaHidden: false, resultsOpen: false },
         // Embed frames only: visibility handed over by the shell parent and
         // unread records accumulated while hidden (posted to the parent).
         // A fresh framed instance starts hidden; the parent's VISIBLE message
@@ -477,6 +477,8 @@ import {
         chatSearchPrev: $('chatSearchPrev'),
         chatSearchNext: $('chatSearchNext'),
         chatSearchCount: $('chatSearchCount'),
+        chatSearchResultsBtn: $('chatSearchResultsBtn'),
+        chatSearchResults: $('chatSearchResults'),
         chatSearchClose: $('chatSearchClose'),
         chatUrlInput: $('chatUrlInput'),
         copyChatUrlBtn: $('copyChatUrlBtn')
@@ -4352,10 +4354,186 @@ import {
         refreshChatSearch();
       }
       // ---------- in-room chat find (local only, no persistence) ----------
+      const CHAT_SEARCH_HIGHLIGHT_NAME = 'chat-search-match';
       function chatSearchState() { return state.roomUi.chatSearch; }
-      function chatSearchHaystack(rec) {
-        const parts = [rec && rec.text, rec && rec.file && rec.file.name];
-        return parts.filter((p) => typeof p === 'string' && p).join('\n').toLowerCase();
+      function chatSearchQuery() { return chatSearchState().query.trim(); }
+      function chatSearchLiteralRegExp(query, flags = 'giu') {
+        const escaped = String(query).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(escaped, flags);
+      }
+      function chatSearchRecordMatches(rec, regex) {
+        if (!rec || !regex) return false;
+        const text = typeof rec.text === 'string' ? rec.text : '';
+        const fileName = rec.kind === 'file' && rec.file && typeof rec.file.name === 'string' ? rec.file.name : '';
+        return (!!text && regex.test(text)) || (!!fileName && regex.test(fileName));
+      }
+      function clearChatSearchHighlights() {
+        try {
+          if (window.CSS && CSS.highlights) CSS.highlights.delete(CHAT_SEARCH_HIGHLIGHT_NAME);
+        } catch (_) {}
+      }
+      function chatSearchMatchRanges(node, query) {
+        const targets = node ? [node.querySelector('.chat-text'), node.querySelector('.chat-file-meta')].filter(Boolean) : [];
+        if (!targets.length || !query) return [];
+        const re = chatSearchLiteralRegExp(query);
+        const ranges = [];
+        for (const target of targets) {
+          const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
+          let textNode;
+          while ((textNode = walker.nextNode())) {
+            const value = textNode.nodeValue || '';
+            for (const match of value.matchAll(re)) {
+              const range = document.createRange();
+              range.setStart(textNode, match.index);
+              range.setEnd(textNode, match.index + match[0].length);
+              ranges.push(range);
+            }
+          }
+        }
+        return ranges;
+      }
+      function updateChatSearchHighlights() {
+        const ui = chatSearchState();
+        const query = ui.open ? chatSearchQuery() : '';
+        if (!query || !els.chatList) { clearChatSearchHighlights(); return null; }
+        const node = chatSearchSelectedNode();
+        const ranges = chatSearchMatchRanges(node, query);
+        if (!ranges.length) { clearChatSearchHighlights(); return null; }
+        if (window.CSS && CSS.highlights && typeof window.Highlight === 'function') {
+          try {
+            const highlight = new window.Highlight();
+            for (const range of ranges) highlight.add(range);
+            CSS.highlights.set(CHAT_SEARCH_HIGHLIGHT_NAME, highlight);
+          } catch (_) { clearChatSearchHighlights(); }
+        } else clearChatSearchHighlights();
+        return ranges[0];
+      }
+      function appendChatSearchSnippet(el, source, query) {
+        const text = String(source || '');
+        if (!query) { el.textContent = text; return; }
+        let pos = 0;
+        for (const match of text.matchAll(chatSearchLiteralRegExp(query))) {
+          const hit = match.index;
+          if (hit > pos) el.appendChild(document.createTextNode(text.slice(pos, hit)));
+          const mark = document.createElement('mark');
+          mark.textContent = match[0];
+          el.appendChild(mark);
+          pos = hit + match[0].length;
+        }
+        if (pos < text.length) el.appendChild(document.createTextNode(text.slice(pos)));
+        if (!el.childNodes.length) el.textContent = text;
+      }
+      function chatSearchSnippet(rec, query) {
+        const text = typeof rec.text === 'string' ? rec.text : '';
+        const fileName = rec.kind === 'file' && rec.file && typeof rec.file.name === 'string' ? rec.file.name : '';
+        let source = text || fileName;
+        const re = chatSearchLiteralRegExp(query);
+        const textMatch = text ? re.exec(text) : null;
+        if (textMatch) source = text;
+        else if (fileName && re.exec(fileName)) source = fileName;
+        re.lastIndex = 0;
+        const match = re.exec(source);
+        if (!match) return source.slice(0, 120) + (source.length > 120 ? '…' : '');
+        const start = Math.max(0, match.index - 12);
+        const end = Math.min(source.length, match.index + match[0].length + 72);
+        return (start > 0 ? '…' : '') + source.slice(start, end) + (end < source.length ? '…' : '');
+      }
+      function createChatSearchResultRow(rec, query, activeId) {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'chat-search-result';
+        row.dataset.searchId = rec.id;
+        if (rec.id === activeId) row.setAttribute('aria-current', 'true');
+        const head = document.createElement('span');
+        head.className = 'chat-search-result-head';
+        const sender = document.createElement('span');
+        sender.className = 'chat-search-result-sender';
+        sender.textContent = chatRecordAuthorName(rec);
+        const time = document.createElement('span');
+        time.className = 'chat-search-result-time';
+        const d = new Date(rec.ts || Date.now());
+        time.textContent = Number.isFinite(d.getTime()) ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+        head.appendChild(sender);
+        head.appendChild(document.createTextNode(' '));
+        head.appendChild(time);
+        const snippet = document.createElement('span');
+        snippet.className = 'chat-search-result-snippet';
+        appendChatSearchSnippet(snippet, chatSearchSnippet(rec, query), query);
+        row.appendChild(head);
+        row.appendChild(snippet);
+        return row;
+      }
+      function renderChatSearchResults() {
+        const host = els.chatSearchResults;
+        if (!host) return;
+        const ui = chatSearchState();
+        const query = chatSearchQuery();
+        const activeId = ui.index >= 0 ? ui.matches[ui.index] || null : null;
+        const scrollTop = host.scrollTop;
+        host.replaceChildren();
+        if (!ui.open || !ui.resultsOpen || !query || !ui.matches.length) return;
+        const wanted = new Set(ui.matches);
+        for (let i = state.chatRecords.length - 1; i >= 0; i--) {
+          const rec = state.chatRecords[i];
+          if (!rec || !wanted.has(rec.id)) continue;
+          host.appendChild(createChatSearchResultRow(rec, query, activeId));
+        }
+        host.scrollTop = scrollTop;
+      }
+      function syncChatSearchResultsActive(scroll = false) {
+        const host = els.chatSearchResults;
+        if (!host) return;
+        const ui = chatSearchState();
+        const activeId = ui.index >= 0 ? ui.matches[ui.index] || null : null;
+        let activeRow = null;
+        host.querySelectorAll('.chat-search-result').forEach((row) => {
+          if (activeId && row.dataset.searchId === activeId) {
+            row.setAttribute('aria-current', 'true');
+            activeRow = row;
+          } else row.removeAttribute('aria-current');
+        });
+        if (!scroll || !activeRow) return;
+        const hostRect = host.getBoundingClientRect();
+        const rowRect = activeRow.getBoundingClientRect();
+        if (rowRect.top < hostRect.top) host.scrollTop -= hostRect.top - rowRect.top + 4;
+        else if (rowRect.bottom > hostRect.bottom) host.scrollTop += rowRect.bottom - hostRect.bottom + 4;
+      }
+      function selectChatSearchResult(id) {
+        const ui = chatSearchState();
+        const index = ui.matches.indexOf(id);
+        if (index < 0) return false;
+        ui.index = index;
+        setChatSearchResultsOpen(false);
+        applyChatSearchCurrent(true);
+        if (els.chatSearchInput) els.chatSearchInput.focus({ preventScroll: true });
+        return true;
+      }
+      function setChatSearchTimelineInert(open) {
+        const inert = !!open;
+        if (els.chatList) els.chatList.toggleAttribute('inert', inert);
+        if (els.chatJumpLatestBtn) els.chatJumpLatestBtn.toggleAttribute('inert', inert);
+      }
+      function setChatSearchResultsOpen(open, { focus = false } = {}) {
+        const ui = chatSearchState();
+        const next = !!(open && ui.open && ui.matches.length);
+        ui.resultsOpen = next;
+        setChatSearchTimelineInert(next);
+        const host = els.chatSearchResults;
+        if (host) {
+          host.classList.toggle('hidden', !next);
+          if (!next) { host.replaceChildren(); host.scrollTop = 0; }
+        }
+        if (els.chatSearchResultsBtn) {
+          els.chatSearchResultsBtn.disabled = !ui.matches.length;
+          els.chatSearchResultsBtn.setAttribute('aria-expanded', next ? 'true' : 'false');
+        }
+        if (next) {
+          renderChatSearchResults();
+          syncChatSearchResultsActive(false);
+        } else if (focus && els.chatSearchInput) {
+          els.chatSearchInput.focus({ preventScroll: true });
+        }
+        return next;
       }
       function chatSearchSelectedNode() {
         const ui = chatSearchState();
@@ -4367,8 +4545,13 @@ import {
         const has = ui.matches.length > 0;
         if (els.chatSearchPrev) els.chatSearchPrev.disabled = !has;
         if (els.chatSearchNext) els.chatSearchNext.disabled = !has;
+        if (els.chatSearchResultsBtn) {
+          els.chatSearchResultsBtn.disabled = !has;
+          els.chatSearchResultsBtn.setAttribute('aria-expanded', ui.resultsOpen && has ? 'true' : 'false');
+        }
+        if (els.chatSearchResults) els.chatSearchResults.classList.toggle('hidden', !(ui.resultsOpen && has));
         if (!els.chatSearchCount) return;
-        if (!ui.query.trim()) { els.chatSearchCount.textContent = ''; els.chatSearchCount.removeAttribute('aria-label'); return; }
+        if (!chatSearchQuery()) { els.chatSearchCount.textContent = ''; els.chatSearchCount.removeAttribute('aria-label'); return; }
         if (!has) { els.chatSearchCount.textContent = t('chat.search.none'); els.chatSearchCount.removeAttribute('aria-label'); return; }
         els.chatSearchCount.textContent = `${ui.index + 1}/${ui.matches.length}`;
         els.chatSearchCount.setAttribute('aria-label', t('chat.search.count.aria', { current: ui.index + 1, total: ui.matches.length }));
@@ -4379,27 +4562,40 @@ import {
         list.querySelectorAll('.chat-msg.search-current').forEach((node) => node.classList.remove('search-current'));
         const node = chatSearchSelectedNode();
         renderChatSearchStatus();
-        if (!node) return;
-        node.classList.add('search-current');
-        if (!scroll) return;
-        // Keep the hit inside the timeline only; never scroll the page.
-        const listRect = list.getBoundingClientRect();
-        const nodeRect = node.getBoundingClientRect();
-        if (nodeRect.top < listRect.top) list.scrollTop -= listRect.top - nodeRect.top + 8;
-        else if (nodeRect.bottom > listRect.bottom) list.scrollTop += nodeRect.bottom - listRect.bottom + 8;
+        if (node) node.classList.add('search-current');
+        const firstRange = updateChatSearchHighlights();
+        if (node && scroll) {
+          // Keep the hit inside the timeline only; never scroll the page.
+          const listRect = list.getBoundingClientRect();
+          let rect = firstRange ? firstRange.getBoundingClientRect() : null;
+          if (!rect || (!rect.width && !rect.height)) rect = node.getBoundingClientRect();
+          if (rect.top < listRect.top) list.scrollTop -= listRect.top - rect.top + 8;
+          else if (rect.bottom > listRect.bottom) list.scrollTop += rect.bottom - listRect.bottom + 8;
+        }
+        syncChatSearchResultsActive(scroll);
       }
       function refreshChatSearch(scroll = false) {
         const ui = chatSearchState();
         if (!ui.open) return;
-        const query = ui.query.trim().toLowerCase();
+        const query = chatSearchQuery();
         const selectedId = ui.matches[ui.index] || null;
-        ui.matches = !query ? [] : state.chatRecords
-          .filter((rec) => rec && typeof rec.id === 'string' && chatSearchHaystack(rec).includes(query))
-          .map((rec) => rec.id);
+        if (!query) {
+          ui.matches = [];
+        } else {
+          const testRe = chatSearchLiteralRegExp(query, 'iu');
+          ui.matches = [];
+          for (const rec of state.chatRecords) {
+            if (rec && typeof rec.id === 'string' && chatSearchRecordMatches(rec, testRe)) ui.matches.push(rec.id);
+          }
+        }
         if (!ui.matches.length) ui.index = -1;
         else {
           const kept = selectedId ? ui.matches.indexOf(selectedId) : -1;
           ui.index = kept >= 0 ? kept : ui.matches.length - 1;
+        }
+        if (ui.resultsOpen) {
+          if (ui.matches.length) renderChatSearchResults();
+          else setChatSearchResultsOpen(false);
         }
         applyChatSearchCurrent(scroll);
       }
@@ -4416,6 +4612,7 @@ import {
         if (els.chatSearchBtn) els.chatSearchBtn.setAttribute('aria-expanded', next ? 'true' : 'false');
         if (next) {
           ui.open = true;
+          setChatSearchResultsOpen(false);
           // The find bar shares the column with media + timeline: give it the
           // room by hiding media while it is open, and restore it on close.
           if (!ui.mediaHidden && state.roomUi.mediaVisible) { ui.mediaHidden = true; setMediaVisible(false); }
@@ -4427,6 +4624,7 @@ import {
         ui.query = '';
         ui.matches = [];
         ui.index = -1;
+        setChatSearchResultsOpen(false);
         if (els.chatSearchInput) els.chatSearchInput.value = '';
         applyChatSearchCurrent(false);
         if (ui.mediaHidden) {
@@ -12568,6 +12766,8 @@ import {
         state.roomUi.chatUnreadPending = null;
         state.roomUi.chatUnreadShown = null;
         resetChatScrollUI();
+        clearChatSearchHighlights();
+        if (chatSearchState().open) setChatSearchOpen(false, { restoreMedia: false, focus: false });
         state.chatExclusions = null;
         state.chatLastStatus = '';
         state.chatLastStatusKey = '';
@@ -13378,6 +13578,18 @@ import {
       els.chatSearchBtn.addEventListener('click', () => {
         setChatSearchOpen(!chatSearchState().open);
       });
+      els.chatSearchResultsBtn.addEventListener('click', () => {
+        if (els.chatSearchResultsBtn.disabled) return;
+        const ui = chatSearchState();
+        if (!ui.open) return;
+        setChatSearchResultsOpen(!ui.resultsOpen);
+      });
+      els.chatSearchResults.addEventListener('click', (ev) => {
+        const row = ev.target && ev.target.closest ? ev.target.closest('.chat-search-result') : null;
+        if (!row) return;
+        const id = row.getAttribute('data-search-id');
+        if (id) selectChatSearchResult(id);
+      });
       els.chatSearchClose.addEventListener('click', () => setChatSearchOpen(false));
       els.chatSearchPrev.addEventListener('click', () => chatSearchStep(-1));
       els.chatSearchNext.addEventListener('click', () => chatSearchStep(1));
@@ -13389,7 +13601,8 @@ import {
         if (ev.isComposing || ev.keyCode === 229) return;
         if (ev.key === 'Escape') {
           ev.preventDefault();
-          setChatSearchOpen(false);
+          if (chatSearchState().resultsOpen) setChatSearchResultsOpen(false, { focus: true });
+          else setChatSearchOpen(false);
           return;
         }
         if (ev.key === 'Enter') {
@@ -13558,6 +13771,18 @@ import {
           && !ev.target.closest('#chatContextMenu')) hideChatContextMenu(false);
       }, true);
       document.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape' && chatSearchState().resultsOpen) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          setChatSearchResultsOpen(false, { focus: true });
+          return;
+        }
+        if (ev.key === 'Escape' && chatSearchState().open && els.chatSearchBar && els.chatSearchBar.contains(document.activeElement)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          setChatSearchOpen(false);
+          return;
+        }
         if (ev.key === 'Escape' && state.roomUi.chatSelection instanceof Set) {
           ev.preventDefault();
           ev.stopPropagation();

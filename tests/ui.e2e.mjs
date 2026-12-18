@@ -1641,6 +1641,106 @@ async function testShellDraftAndRoomSearch() {
     !Array.from(document.querySelectorAll('#chatList .chat-msg .chat-text')).some((el) => (el.textContent || '').includes(t)),
     `${needle} first`, { timeout: 15000 });
   await push.waitForFunction(() => document.querySelectorAll('#chatList .chat-msg.search-current').length === 1, null, { timeout: 15000 });
+
+  // Results overlay: newest first with marked snippets, a specific
+  // non-current row selects its original and collapses the list, Escape is
+  // two-stage, no hits disables the toggle, and deletes leave no stale row.
+  const edge = 'searchresmark';
+  await send(`${edge} older one`);
+  await send(`plain middle line`);
+  await send(`${edge} newer two`);
+  await searchInput.fill(edge);
+  const resultsBtn = push.locator('#chatSearchResultsBtn');
+  await resultsBtn.waitFor({ state: 'visible', timeout: 15000 });
+  assert(!(await resultsBtn.isDisabled()), 'results toggle disabled with hits');
+  const hBefore = await push.evaluate(() => document.getElementById('chatList').clientHeight);
+  await resultsBtn.click();
+  const results = push.locator('#chatSearchResults');
+  await results.waitFor({ state: 'visible', timeout: 15000 });
+  // Snippet rows keep their <mark> elements.
+  const rows = await push.evaluate(() => Array.from(document.querySelectorAll('#chatSearchResults .chat-search-result')).map((r) => ({
+    text: r.querySelector('.chat-search-result-snippet')?.textContent || '',
+    marks: Array.from(r.querySelectorAll('.chat-search-result-snippet mark')).map((m) => m.textContent),
+    head: !!r.querySelector('.chat-search-result-head .chat-search-result-sender')
+      && !!r.querySelector('.chat-search-result-head .chat-search-result-time'),
+    current: r.getAttribute('aria-current') === 'true',
+  })));
+  assert(rows.length === 2, `expected 2 result rows, got ${rows.length}`);
+  assert(rows.every((r) => r.head), 'result rows lack a head (sender/time)');
+  assert(rows.every((r) => r.marks.length > 0 && r.marks.every((m) => m === edge)),
+    `snippet marks are not exactly the query: ${JSON.stringify(rows)}`);
+  assert(rows[0].text.includes('newer two') && rows[1].text.includes('older one'),
+    `results are not newest first: ${JSON.stringify(rows.map((r) => r.text))}`);
+  assert(rows.filter((r) => r.current).length === 1, `expected exactly one aria-current row: ${JSON.stringify(rows)}`);
+  // Inline highlighting is only the CURRENT original via CSS.highlights,
+  // so exactly one range is registered (never one per match).
+  const hlSupported = await push.evaluate(() => typeof CSS !== 'undefined' && !!CSS.highlights && typeof Highlight !== 'undefined');
+  if (hlSupported) {
+    await push.waitForFunction(() => {
+      const hl = CSS.highlights.get('chat-search-match');
+      return hl && hl.size === 1;
+    }, null, { timeout: 15000 });
+    const ranges = await push.evaluate(() => Array.from(CSS.highlights.get('chat-search-match')).map((rg) => rg.toString()));
+    assert(ranges.length === 1 && ranges[0] === edge, `inline highlight is not exactly the current query: ${JSON.stringify(ranges)}`);
+  }
+  // Which row is current depends on the app's cycle direction: pick the other.
+  const currentRow = rows.findIndex((r) => r.current);
+  const targetIdx = currentRow === 0 ? 1 : 0;
+  const targetText = rows[targetIdx].text;
+  // The overlay leaves the list height untouched.
+  const hAfter = await push.evaluate(() => document.getElementById('chatList').clientHeight);
+  assert(Math.abs(hAfter - hBefore) <= 1, `results overlay changed the list height ${hBefore} -> ${hAfter}`);
+  // Click the specific non-current row -> that original becomes current and the list collapses.
+  await push.locator('#chatSearchResults .chat-search-result').nth(targetIdx).click();
+  await push.waitForFunction((want) => {
+    const res = document.getElementById('chatSearchResults');
+    const cur = document.querySelector('#chatList .chat-msg.search-current .chat-text');
+    return res.classList.contains('hidden') && cur && (cur.textContent || '') === want;
+  }, targetText, { timeout: 15000 });
+  // Two-stage Escape: while results are open, first Escape hides them and
+  // keeps the query; the second closes the search.
+  await resultsBtn.click();
+  await results.waitFor({ state: 'visible', timeout: 15000 });
+  await searchInput.press('Escape');
+  await results.waitFor({ state: 'hidden', timeout: 15000 });
+  assert((await searchInput.inputValue()) === edge, 'first Escape cleared the query');
+  assert(await searchInput.isVisible(), 'first Escape closed the search instead of only the results list');
+  await searchInput.press('Escape');
+  await searchInput.waitFor({ state: 'hidden', timeout: 15000 });
+  if (hlSupported) {
+    await push.waitForFunction(() => {
+      const hl = CSS.highlights.get('chat-search-match');
+      return !hl || hl.size === 0;
+    }, null, { timeout: 15000 });
+  }
+  // No hits: toggle exists but is disabled.
+  await push.locator('#chatSearchBtn').click();
+  await searchInput.waitFor({ state: 'visible', timeout: 15000 });
+  await searchInput.fill('searchres-absent-zzz');
+  await push.waitForFunction(() => {
+    const btn = document.getElementById('chatSearchResultsBtn');
+    return btn && btn.disabled && btn.getAttribute('aria-expanded') === 'false';
+  }, null, { timeout: 15000 });
+  await searchInput.press('Escape');
+  await searchInput.waitFor({ state: 'hidden', timeout: 15000 });
+  // Deletion: no stale result row survives.
+  await push.locator('#chatSearchBtn').click();
+  await searchInput.waitFor({ state: 'visible', timeout: 15000 });
+  await searchInput.fill(edge);
+  await resultsBtn.click();
+  await push.waitForFunction(() => document.querySelectorAll('#chatSearchResults .chat-search-result').length === 2, null, { timeout: 15000 });
+  // The overlay covers the timeline: close it before using the bubble UI.
+  await searchInput.press('Escape');
+  await results.waitFor({ state: 'hidden', timeout: 15000 });
+  await push.locator(`#chatList .chat-msg:has(.chat-text:text-is("${edge} older one"))`).locator("[data-chat-del]").click();
+  await push.waitForFunction((t) => !Array.from(document.querySelectorAll('#chatList .chat-text'))
+    .some((el) => (el.textContent || '').includes(t)), `${edge} older one`, { timeout: 15000 });
+  // Reopen: no stale result row survives.
+  await resultsBtn.click();
+  await results.waitFor({ state: 'visible', timeout: 15000 });
+  await push.waitForFunction(() => document.querySelectorAll('#chatSearchResults .chat-search-result').length === 1, null, { timeout: 15000 });
+  const rowsLeft = await push.locator('#chatSearchResults .chat-search-result').count();
+  assert(rowsLeft === 1, `stale result rows after delete: ${rowsLeft}`);
   await context.close();
 }
 

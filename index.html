@@ -325,12 +325,19 @@
             data-i18n-placeholder="chat.search.placeholder" placeholder="在聊天记录中查找"
             data-i18n-aria-label="chat.search.aria" aria-label="在聊天记录中查找"
             autocomplete="off" spellcheck="false" enterkeyhint="search">
-          <span class="chat-search-count" id="chatSearchCount" role="status" aria-live="polite"></span>
+          <button type="button" class="btn btn-sm chat-search-results-btn" id="chatSearchResultsBtn"
+            data-i18n-title="chat.search.results" data-i18n-aria-label="chat.search.results"
+            title="匹配结果" aria-label="匹配结果" aria-controls="chatSearchResults" aria-expanded="false" disabled>
+            <span class="chat-search-count" id="chatSearchCount" role="status" aria-live="polite"></span>
+            <svg class="chat-search-results-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>
+          </button>
           <button type="button" class="btn btn-sm chat-search-step" id="chatSearchPrev" data-i18n-title="chat.search.prev" title="上一个匹配" data-i18n-aria-label="chat.search.prev" aria-label="上一个匹配" disabled>↑</button>
           <button type="button" class="btn btn-sm chat-search-step" id="chatSearchNext" data-i18n-title="chat.search.next" title="下一个匹配" data-i18n-aria-label="chat.search.next" aria-label="下一个匹配" disabled>↓</button>
           <button type="button" class="btn btn-sm chat-search-step" id="chatSearchClose" data-i18n-title="chat.search.close" title="关闭查找" data-i18n-aria-label="chat.search.close" aria-label="关闭查找">×</button>
         </div>
         <div class="chat-scroll-area">
+          <div class="chat-search-results hidden" id="chatSearchResults" role="region"
+            data-i18n-aria-label="chat.search.results" aria-label="匹配结果"></div>
           <div class="chat-list" id="chatList" role="log" aria-live="polite" data-i18n-aria-label="chat.title" aria-label="房间聊天">
             <div class="chat-empty" id="chatEmpty" data-i18n="chat.empty">暂无消息。发送一条开始聊天。</div>
           </div>

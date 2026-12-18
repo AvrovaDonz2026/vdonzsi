@@ -2667,13 +2667,127 @@
       color: var(--muted);
     }
     .chat-search-step { flex: none; min-width: 32px; padding: 4px 6px; }
+    /* Compact toolbar: the results toggle wraps the existing count and stays
+       disabled with no hits; the list-icon stays 36px on touch. */
+    .chat-search-results-btn {
+      flex: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      min-height: 32px;
+      padding: 3px 8px;
+      background: var(--panel);
+      border: 1px solid var(--rule-2);
+      border-radius: 8px;
+      color: var(--ink-2);
+      font-family: var(--font-mono);
+      font-size: 10px;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .chat-search-results-btn:hover:not(:disabled) { border-color: var(--seal); color: var(--seal); }
+    .chat-search-results-btn:disabled { opacity: 0.55; cursor: default; }
+    .chat-search-results-btn svg { flex: none; width: 12px; height: 12px; }
+    .chat-search-results-btn .chat-search-count { min-width: 0; }
+    /* Results overlay: absolutely positioned inside .chat-scroll-area, so it
+       covers the timeline without changing its height. Scrolls on its own. */
+    .chat-search-results {
+      position: absolute;
+      inset: 6px 8px 8px;
+      z-index: 6;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding: 4px;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      background: var(--panel);
+      border: 1px solid var(--rule-2);
+      border-radius: 10px;
+      box-shadow: 0 10px 28px -12px rgba(21, 20, 15, 0.45);
+    }
+    .chat-search-results.hidden { display: none; }
+    .chat-search-result {
+      flex: none; /* rows never shrink: the overlay scrolls instead */
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      width: 100%;
+      min-width: 0;
+      min-height: 36px;
+      padding: 5px 8px;
+      background: none;
+      border: none;
+      border-radius: 6px;
+      color: var(--ink);
+      text-align: left;
+      cursor: pointer;
+    }
+    .chat-search-result:hover, .chat-search-result:focus-visible { background: var(--panel-3); }
+    .chat-search-result[aria-current="true"] {
+      background: color-mix(in srgb, var(--seal) 10%, var(--panel));
+      box-shadow: inset 2px 0 0 var(--seal);
+    }
+    .chat-search-result-head {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      min-width: 0;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--seal);
+    }
+    .chat-search-result-sender {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .chat-search-result-time { flex: none; margin-left: auto; color: var(--muted); }
+    .chat-search-result-snippet {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 13px;
+      color: var(--ink-2);
+    }
+    /* Inline matches use the CSS Custom Highlight API (::highlight), leaving
+       the message DOM untouched. */
+    /* UA default for <mark> is bright yellow; use the warm signal token so
+       matches read as amber in both themes and stay visibly distinct. */
+    .chat-search-result-snippet mark {
+      padding: 0 1px;
+      border-radius: 2px;
+      background-color: color-mix(in srgb, var(--signal) 44%, transparent);
+      color: inherit;
+    }
+    ::highlight(chat-search-match) {
+      background-color: color-mix(in srgb, var(--signal) 44%, transparent);
+      color: inherit;
+    }
+    html[data-mode="night"] .chat-search-results {
+      box-shadow: 0 10px 28px -12px rgba(0, 0, 0, 0.7);
+    }
+    @media (pointer: coarse) {
+      .chat-search-results-btn, .chat-search-step { min-width: 36px; min-height: 36px; }
+      .chat-search-result { min-height: 44px; }
+    }
     .chat-msg.search-current {
       outline: 2px solid var(--seal);
       outline-offset: 1px;
     }
     @media (max-width: 720px) {
       .chat-search-bar { padding: 6px 8px; }
-      .chat-search-input { flex-basis: 100%; }
+      /* Keep the toolbar on one row at 375px: the input gives up width
+         (basis 0, min-width 0) instead of wrapping. */
+      .chat-search-input { flex: 1 1 0; min-width: 0; }
+      /* Reserve the open toolbar's height in the card, so the list minimum
+         plus the search bar can never clip the composer or voice controls. */
+      .chat-card.conversation-chat:has(#chatSearchBar:not(.hidden)) {
+        min-height: calc(min(160px, 30vh) + 170px);
+      }
+      .chat-search-results { inset: 4px 4px 6px; }
     }
 
     /* Chat enhancements: reactions, react button, emoji picker, edited
