@@ -870,8 +870,11 @@ async function testLandingPrimaryAction() {
   }));
   assert(joined.frame, `primary entry did not join a shell room frame: ${joined.hash}`);
   const roomId = decodeURIComponent(joined.hash).split('=')[1].split('&')[0];
-  assert(await roomFrameOf(page, roomId).then((f) => f.locator('#chatInput').isVisible()).catch(() => false),
-    'chat composer not reachable after primary entry');
+  const frame = await roomFrameOf(page, roomId);
+  const draft = 'primary-entry-draft';
+  await frame.locator('#chatInput').fill(draft);
+  assert(await frame.locator('#chatInput').inputValue() === draft,
+    'chat composer not usable after primary entry');
   await context.close();
 }
 
@@ -881,7 +884,9 @@ async function testLandingPrimaryAction() {
 // the embed route; below they are applied to the room frame instead.
 async function roomFrameOf(page, room) {
   const frame = page.frameLocator(`iframe[data-room-frame][data-room-id="${room}"]`);
-  await frame.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
+  // Before CSS/app init the unstyled frame briefly exposes #chatInput while
+  // #studioView is still .hidden; wait for the initialized embed document.
+  await frame.locator('body.embed-framed #studioView:not(.hidden) #chatInput').waitFor({ state: 'visible', timeout: 30000 });
   return frame;
 }
 
