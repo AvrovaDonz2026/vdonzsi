@@ -89,7 +89,12 @@ export function createChatHarness(log = () => {}) {
     wssHandle = relay.wss;
     return { relayUrl: `ws://127.0.0.1:${relay.port}`, baseUrl: `http://127.0.0.1:${stat.port}/` };
   }
-  async function createPage(relayUrl, { browserName = 'chromium' } = {}) {
+  async function createPage(relayUrl, {
+    browserName = 'chromium',
+    headless = !process.env.VDS_HEADED,
+    firefoxUserPrefs = {},
+    chromiumArgs = [],
+  } = {}) {
     if (browserName !== 'chromium' && browserName !== 'firefox') {
       throw new Error(`unknown chat harness browser: ${browserName}`);
     }
@@ -99,10 +104,11 @@ export function createChatHarness(log = () => {}) {
       // Host-only loopback: avoid mDNS-obfuscated host candidates that may not
       // resolve across engines inside an isolated CI container.
       launchOpts = {
-        headless: !process.env.VDS_HEADED,
+        headless,
         firefoxUserPrefs: {
           'media.peerconnection.ice.obfuscate_host_addresses': false,
           'media.peerconnection.ice.loopback': true,
+          ...firefoxUserPrefs,
         },
       };
     } else {
@@ -111,9 +117,10 @@ export function createChatHarness(log = () => {}) {
         '--use-fake-device-for-media-stream',
         '--autoplay-policy=no-user-gesture-required',
         '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
-        '--window-size=1280,900'
+        '--window-size=1280,900',
+        ...chromiumArgs,
       ];
-      launchOpts = { headless: !process.env.VDS_HEADED, args, ignoreDefaultArgs: ['--use-fake-ui-for-media-stream'] };
+      launchOpts = { headless, args, ignoreDefaultArgs: ['--use-fake-ui-for-media-stream'] };
       if (process.env.VDS_CHROME_PATH) launchOpts.executablePath = process.env.VDS_CHROME_PATH;
       else launchOpts.channel = 'chromium';
     }

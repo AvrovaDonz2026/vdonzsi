@@ -12,6 +12,7 @@
     "test:ordering": "node chat-ordering.e2e.mjs",
     "test:storage": "node storage.e2e.mjs",
     "test:firefox": "node firefox.e2e.mjs",
+    "test:firefox-media": "xvfb-run -a -s \"-screen 0 1920x1080x24\" env VDS_ISOLATED_XVFB=1 node firefox-media.e2e.mjs",
     "test:signaling-media": "node signaling-media.e2e.mjs",
     "test:manual": "node manual-handoff.e2e.mjs",
     "test:ui": "node ui.e2e.mjs",

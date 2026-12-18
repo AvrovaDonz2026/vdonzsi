@@ -82,3 +82,7 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps --no-shell chromium firefox
       - run: npm run test:firefox
+      # Headed Firefox (Chromium stays headless) needs a virtual X display
+      # for native getDisplayMedia; xmessage comes from x11-utils.
+      - run: sudo apt-get update && sudo apt-get install -y xvfb xauth x11-utils
+      - run: npm run test:firefox-media
