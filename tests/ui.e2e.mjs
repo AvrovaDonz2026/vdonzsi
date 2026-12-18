@@ -1211,6 +1211,53 @@ async function testScrollPositionPreserved() {
   await page.evaluate(() => { document.getElementById('chatList').scrollTop = 0; });
   await page.waitForTimeout(50);
   const before = await page.evaluate(() => document.getElementById('chatList').scrollTop);
+  // Edge: scroll up (real scrollTop) with no incoming message -> return
+  // button WITHOUT a count badge, transient date pill showing the same date
+  // as the inline divider, stable list height, and a real click returns.
+  const jumpBtn = page.locator('#chatJumpLatestBtn');
+  const dateText = page.evaluate(() => document.querySelector('#chatList .chat-date-divider')?.textContent || '');
+  const midScroll = await page.evaluate(() => {
+    const l = document.getElementById('chatList');
+    l.scrollTop = Math.max(1, Math.min(100, Math.floor((l.scrollHeight - l.clientHeight) / 2)));
+    return l.scrollTop;
+  });
+  assert(midScroll > 0, 'could not scroll the timeline up');
+  await jumpBtn.waitFor({ state: 'visible', timeout: 5000 });
+  assert(await page.locator('#chatJumpCount').isHidden(), 'count badge shown with no unread');
+  await page.waitForFunction((want) => {
+    const date = document.getElementById('chatScrollDate');
+    return date && !date.classList.contains('hidden') && (date.textContent || '').trim() === want;
+  }, (await dateText).trim(), { timeout: 5000 });
+  const geometry = await page.evaluate(() => {
+    const btn = document.getElementById('chatJumpLatestBtn');
+    const list = document.getElementById('chatList');
+    const br = btn.getBoundingClientRect();
+    const lr = list.getBoundingClientRect();
+    return {
+      clientHeight: list.clientHeight,
+      btn: { w: Math.round(br.width), h: Math.round(br.height), right: br.right, bottom: br.bottom },
+      list: { right: lr.right, bottom: lr.bottom },
+      pointer: getComputedStyle(document.getElementById('chatScrollDate')).pointerEvents,
+      overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    };
+  });
+  assert(geometry.pointer === 'none', 'date pill takes pointer events');
+  assert(geometry.btn.w >= 40 && geometry.btn.h >= 40, `jump button ${geometry.btn.w}x${geometry.btn.h} < 40`);
+  assert(geometry.btn.right <= geometry.list.right + 1 && geometry.btn.bottom <= geometry.list.bottom + 1,
+    `jump button escapes the list viewport: ${JSON.stringify(geometry)}`);
+  assert(geometry.overflow <= 0, `page overflows horizontally: ${geometry.overflow}px`);
+  await jumpBtn.click();
+  await page.waitForFunction(() => {
+    const l = document.getElementById('chatList');
+    return Math.abs(l.scrollHeight - l.clientHeight - l.scrollTop) <= 4
+      && document.getElementById('chatJumpLatestBtn').classList.contains('hidden')
+      && document.getElementById('chatScrollDate').classList.contains('hidden');
+  }, null, { timeout: 5000 });
+  const heightAfter = await page.evaluate(() => document.getElementById('chatList').clientHeight);
+  assert(Math.abs(heightAfter - geometry.clientHeight) <= 1, `list height shifted ${geometry.clientHeight} -> ${heightAfter}`);
+  // Restore the original reading position before the locale retention check.
+  await page.evaluate(() => { document.getElementById('chatList').scrollTop = 0; });
+  await page.waitForFunction(() => document.getElementById('chatList').scrollTop === 0, null, { timeout: 5000 });
   // Retention across a full re-render (locale switch re-renders the
   // timeline anchored by distance-from-bottom, not a jump to the end).
   await setLanguage(page, 'zh-CN');

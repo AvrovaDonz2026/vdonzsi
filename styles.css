@@ -1157,7 +1157,10 @@
       border-bottom: 1px solid var(--rule);
       background: var(--panel);
       overflow-y: auto;
-      max-height: 62vh;
+      /* Capped so the chat card's reading minimum (list + composer +
+         actions) stays inside the frame at 720-900px heights; the pane
+         still scrolls its stage and controls. */
+      max-height: 50vh;
       min-height: 0;
     }
 
@@ -1367,8 +1370,6 @@
       .chat-composer { padding: 6px 10px 4px; }
 
       .chat-actions { padding: 6px 10px 8px; }
-
-      .chat-jump-latest { bottom: 120px; }
     }
 
     .video-stage {
@@ -2187,7 +2188,10 @@
     /* Conversation chat column: fills the space between header and composer. */
     .chat-card.conversation-chat {
       flex: 1 1 auto;
-      min-height: 0;
+      /* Reserve the reading minimum (scroll area + composer) so the list is
+         never collapsed to a sliver while media is expanded; the media pane
+         shrinks instead and stays scrollable. */
+      min-height: calc(min(160px, 30vh) + 120px);
       overflow: hidden;
       display: flex;
       flex-direction: column;
@@ -2268,21 +2272,100 @@
     @media (prefers-reduced-motion: reduce) {
       .chat-msg { transition: none; }
     }
+    /* Scroll area: the positioned viewport holding the timeline, the
+       transient date pill and the floating return-to-bottom button; it is
+       the one shrinking row (composer/actions keep their height). A fixed
+       flex basis + contain:size keep incoming message content out of the
+       card's intrinsic sizing, so #chatCard no longer grows (and the media
+       pane no longer shrinks) when records arrive; the list keeps its
+       shrinkability for short viewports and the composer is untouched.
+       A zero basis plus a min-height of min(160px, 30vh) reserves reading
+       space while the media pane is expanded. */
+    .chat-scroll-area {
+      flex: 1 1 0;
+      /* At least ~160px of reading area (capped on short screens), so the
+         jump button always fits; the card below reserves the space. */
+      min-height: min(160px, 30vh);
+      contain: size;
+      position: relative;
+      display: flex;
+      flex-direction: column;
+    }
+    .chat-scroll-area .chat-list { flex: 1 1 auto; }
+    /* Transient date pill: centred at the top of the viewport while the
+       reader scrolls. Purely informational, so it never takes pointer or
+       focus and cannot shift the timeline. */
+    .chat-scroll-date {
+      position: absolute;
+      top: 6px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 4;
+      max-width: calc(100% - 24px);
+      padding: 2px 10px;
+      border: 1px solid var(--rule);
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--panel-3) 88%, transparent);
+      color: var(--ink-2);
+      font-family: var(--font-mono);
+      font-size: 10px;
+      line-height: 1.4;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      pointer-events: none;
+      backdrop-filter: blur(2px);
+    }
+    .chat-scroll-date.hidden { display: none; }
+    /* Floating circular return-to-bottom: bottom-right INSIDE the list
+       viewport, clear of the composer. >=40px (44px on touch), square, with
+       a small count badge; the chevron is a down arrow from the markup. */
     .chat-jump-latest {
       position: absolute;
-      left: 50%;
-      bottom: 132px;
-      transform: translateX(-50%);
+      right: 10px;
+      bottom: 10px;
       z-index: 5;
-      border: 1px solid var(--seal);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 40px;
+      height: 40px;
+      padding: 0;
+      border: 1px solid var(--rule-2);
+      border-radius: 50%;
       background: var(--panel);
       color: var(--seal);
+      box-shadow: 0 6px 18px -8px rgba(21, 20, 15, 0.45);
+      cursor: pointer;
+    }
+    .chat-jump-latest.hidden { display: none; }
+    .chat-jump-latest:hover { background: var(--panel-3); border-color: var(--seal); }
+    .chat-jump-latest:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+    .chat-jump-latest svg { width: 16px; height: 16px; pointer-events: none; }
+    .chat-jump-count {
+      position: absolute;
+      top: -6px;
+      right: -6px;
+      min-width: 18px;
+      height: 18px;
+      padding: 0 4px;
+      border-radius: 999px;
+      background: var(--seal);
+      color: var(--panel);
       font-family: var(--font-mono);
       font-size: 11px;
-      padding: 5px 12px;
-      white-space: nowrap;
+      line-height: 18px;
+      text-align: center;
+      pointer-events: none;
     }
-    .chat-jump-latest:hover { background: var(--seal); color: var(--panel); }
+    .chat-jump-count.hidden { display: none; }
+    @media (pointer: coarse) {
+      .chat-jump-latest { width: 44px; height: 44px; }
+    }
+    html[data-mode="night"] .chat-jump-latest {
+      background: var(--panel-2);
+      box-shadow: 0 6px 18px -8px rgba(0, 0, 0, 0.7);
+    }
     .chat-head {
       display: flex;
       align-items: center;

@@ -469,6 +469,8 @@ import {
         roomMemberList: $('roomMemberList'),
         roomVoiceSummary: $('roomVoiceSummary'),
         chatJumpLatestBtn: $('chatJumpLatestBtn'),
+        chatJumpCount: $('chatJumpCount'),
+        chatScrollDate: $('chatScrollDate'),
         chatSearchBtn: $('chatSearchBtn'),
         chatSearchBar: $('chatSearchBar'),
         chatSearchInput: $('chatSearchInput'),
@@ -4247,6 +4249,16 @@ import {
         return state.chatRecords.find((r) => r && r.id === b.id)
           || state.chatRecords.find((r) => r && (Number(r.ts) || 0) >= b.ts) || null;
       }
+      // Live HTMLCollection of inline date dividers in DOM order; the browser
+      // keeps it current across render/append/trim without manual resync.
+      const chatDateDividerNodes = els.chatList
+        ? els.chatList.getElementsByClassName('chat-date-divider')
+        : null;
+      let chatScrollDateTimer = 0;
+      let chatScrollDateText = '';
+      let chatScrollDateRaf = 0;
+      let chatJumpUiKey = '';
+      const CHAT_SCROLL_DATE_HIDE_MS = 1100;
       // Swipe-left-to-reply gesture state, kept with the timeline it belongs to.
       let chatSwipe = null;
       const resetChatSwipe = () => {
@@ -4281,8 +4293,10 @@ import {
           list.appendChild(chatRecordElement(rec, !newDay && !unread && chatCanGroup(prevRec, rec)));
           prevRec = rec;
         }
-        if (nearBottom) list.scrollTop = list.scrollHeight;
-        else list.scrollTop = Math.max(0, list.scrollHeight - list.clientHeight - fromBottom);
+        if (nearBottom) {
+          list.scrollTop = list.scrollHeight;
+          state.roomUi.unread = 0;
+        } else list.scrollTop = Math.max(0, list.scrollHeight - list.clientHeight - fromBottom);
         updateChatEmptyState();
         refreshChatFileCards();
         applyChatPinnedUI();
@@ -4292,6 +4306,8 @@ import {
           const focused = list.querySelector('[data-chat-id="' + CSS.escape(focusedSelectionId) + '"]');
           if (focused) focused.focus({ preventScroll: true });
         }
+        hideChatScrollDate();
+        updateChatJump();
         notifyRoomSharedChanged();
       }
       // Latest-message summary for the shell sidebar: the latest record's text
@@ -4738,6 +4754,7 @@ import {
         // settles count; own messages and already-read replayed records
         // never count.
         const chatCtx = state.chatRoomCtx;
+        const isLiveIncoming = !rec.mine && rec.from !== state.peerId && rec.read !== true;
         const isHiddenUnread = !rec.mine && rec.read !== true && embedMode
           && !state.roomUi.shellVisible && !(chatCtx && chatCtx.loading);
         if (isHiddenUnread) embedCountUnread();
@@ -4757,9 +4774,12 @@ import {
           list.appendChild(chatRecordElement(rec, !newDay && !unreadDividerNew && chatCanGroup(prevRec, rec)));
           if (nearBottom) {
             list.scrollTop = list.scrollHeight;
-          } else if (!rec.mine) {
-            // Reading older messages: keep position and offer an explicit
-            // jump-to-latest instead of yanking the timeline.
+            state.roomUi.unread = 0;
+            updateChatJump(true);
+            hideChatScrollDate();
+          } else if (isLiveIncoming && state.roomUi.shellVisible) {
+            // Count only distinct real-time peer arrivals while the reader
+            // is above the bottom; replay is read:true and edits never append.
             state.roomUi.unread++;
             updateChatJump();
           }
@@ -6417,7 +6437,9 @@ import {
           banner.className = 'chat-pinned-banner hidden';
           const card = els.chatCard;
           const list = els.chatList;
-          if (card && list && list.parentElement === card) card.insertBefore(banner, list);
+          const scrollArea = list && list.closest ? list.closest('.chat-scroll-area') : null;
+          if (card && scrollArea && scrollArea.parentElement === card) card.insertBefore(banner, scrollArea);
+          else if (card && list && list.parentElement === card) card.insertBefore(banner, list);
           else if (card) card.appendChild(banner);
           else document.body.appendChild(banner);
         }
@@ -7791,6 +7813,7 @@ import {
         unpinChatMessage(true);
         state.roomUi.chatUnreadPending = null;
         state.roomUi.chatUnreadShown = null;
+        resetChatScrollUI();
         state.chatRestoreFailed.clear();
         state.chatRestorePending.clear();
         for (const key of Array.from(state.chatSyncOut.keys())) state.chatSyncOut.delete(key);
@@ -11445,10 +11468,11 @@ import {
               // Land on the first unread instead of skipping many unread.
               els.chatList.scrollTop = Math.max(0, unreadEl.offsetTop - 8 - els.chatList.clientHeight * 0.25) || unreadEl.offsetTop;
             } else scrollChatToLatest();
-          } else if (typeof hideChatContextMenu === 'function') {
+          } else {
+            resetChatScrollUI();
             state.roomUi.chatUnreadShown = null;
             // Hidden by a room switch: no menu (or stale actions) may linger.
-            hideChatContextMenu(false);
+            if (typeof hideChatContextMenu === 'function') hideChatContextMenu(false);
           }
           applyShellMediaPolicy();
           updateChatJump();
@@ -12167,8 +12191,7 @@ import {
       }
       function resetConversationUi(mode) {
         state.roomUi.mediaUserChoice = false;
-        state.roomUi.unread = 0;
-        updateChatJump();
+        resetChatScrollUI();
         // Media auto-opens for the media-first modes and stays hidden for the
         // chat/file default; the header button always toggles it back.
         setMediaVisible(mode === 'push' || mode === 'view' || state.cleanMode);
@@ -12193,25 +12216,119 @@ import {
         renderConversationIdentity();
         renderRoomMembers();
       }
-      function updateChatJump() {
-        const btn = els.chatJumpLatestBtn;
-        if (!btn) return;
-        // The shell's unread badge is the parent's; a hidden frame never
-        // shows the in-room jump pill.
-        const n = embedMode && !state.roomUi.shellVisible ? 0 : state.roomUi.unread;
-        btn.classList.toggle('hidden', n <= 0);
-        btn.setAttribute('aria-label', t('conversation.jump.latest.aria', { n }));
-      }
       function chatNearBottom() {
         const list = els.chatList;
         if (!list) return true;
         return list.scrollHeight - list.scrollTop - list.clientHeight < 48;
       }
+      function updateChatJump(nearBottom = chatNearBottom()) {
+        const btn = els.chatJumpLatestBtn;
+        if (!btn) return;
+        // The shell's unread badge is the parent's; a hidden frame never
+        // shows the in-room jump pill.
+        const hiddenFrame = embedMode && !state.roomUi.shellVisible;
+        if (!hiddenFrame && nearBottom && state.roomUi.unread) state.roomUi.unread = 0;
+        const count = hiddenFrame ? 0 : Math.max(0, state.roomUi.unread || 0);
+        const scrolledUp = !hiddenFrame && !nearBottom;
+        const show = !hiddenFrame && (scrolledUp || count > 0);
+        const key = `${show ? 'show' : 'hide'}:${count}:${getLanguage()}`;
+        if (chatJumpUiKey === key) return;
+        chatJumpUiKey = key;
+        btn.classList.toggle('hidden', !show);
+        const countEl = els.chatJumpCount;
+        if (countEl) {
+          const countText = count > 0 ? String(count) : '';
+          if (countEl.textContent !== countText) countEl.textContent = countText;
+          countEl.classList.toggle('hidden', count <= 0);
+        }
+        const label = count > 0
+          ? (count === 1 ? t('conversation.jump.latest.one.aria') : t('conversation.jump.latest.aria', { n: count }))
+          : t('conversation.jump.down.aria');
+        if (btn.getAttribute('aria-label') !== label) btn.setAttribute('aria-label', label);
+        if (btn.getAttribute('title') !== label) btn.setAttribute('title', label);
+      }
       function scrollChatToLatest() {
         const list = els.chatList;
         if (list) list.scrollTop = list.scrollHeight;
         state.roomUi.unread = 0;
-        updateChatJump();
+        hideChatScrollDate();
+        updateChatJump(true);
+      }
+      function hideChatScrollDate() {
+        if (chatScrollDateRaf) { cancelAnimationFrame(chatScrollDateRaf); chatScrollDateRaf = 0; }
+        if (chatScrollDateTimer) { clearTimeout(chatScrollDateTimer); chatScrollDateTimer = 0; }
+        chatScrollDateText = '';
+        const el = els.chatScrollDate;
+        if (!el) return;
+        if (!el.classList.contains('hidden')) el.classList.add('hidden');
+        if (el.textContent !== '') el.textContent = '';
+      }
+      function resetChatScrollUI() {
+        state.roomUi.unread = 0;
+        hideChatScrollDate();
+        chatJumpUiKey = '';
+        const btn = els.chatJumpLatestBtn;
+        if (btn) btn.classList.add('hidden');
+        const countEl = els.chatJumpCount;
+        if (countEl) {
+          countEl.textContent = '';
+          countEl.classList.add('hidden');
+        }
+      }
+      function chatDateDividerAtTop() {
+        const list = els.chatList;
+        const dividers = chatDateDividerNodes;
+        if (!list || !dividers || !dividers.length) return null;
+        const listRect = list.getBoundingClientRect();
+        if (listRect.height <= 0) return null;
+        // First inline date divider not completely scrolled above the viewport.
+        let lo = 0, hi = dividers.length - 1, first = -1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          const node = dividers[mid];
+          if (!node || !node.isConnected) return null;
+          if (node.getBoundingClientRect().bottom > listRect.top) { first = mid; hi = mid - 1; }
+          else lo = mid + 1;
+        }
+        if (first < 0) return dividers[dividers.length - 1];
+        const firstRect = dividers[first].getBoundingClientRect();
+        // Inline date pill at the top of the timeline: suppress the floating
+        // chip so the two date labels never overlap/duplicate.
+        if (firstRect.top < listRect.top + 48) return null;
+        return first > 0 ? dividers[first - 1] : null;
+      }
+      function updateChatScrollDate() {
+        const el = els.chatScrollDate;
+        if (!el) return;
+        if (!state.chatRecords.length) { hideChatScrollDate(); return; }
+        const divider = chatDateDividerAtTop();
+        const label = divider ? divider.textContent : '';
+        if (!label) { hideChatScrollDate(); return; }
+        if (chatScrollDateText !== label) {
+          chatScrollDateText = label;
+          el.textContent = label;
+        }
+        if (el.classList.contains('hidden')) el.classList.remove('hidden');
+        if (el.getAttribute('aria-hidden') !== 'true') el.setAttribute('aria-hidden', 'true');
+        if (chatScrollDateTimer) clearTimeout(chatScrollDateTimer);
+        chatScrollDateTimer = setTimeout(() => {
+          chatScrollDateTimer = 0;
+          hideChatScrollDate();
+        }, CHAT_SCROLL_DATE_HIDE_MS);
+      }
+      function onChatListScroll() {
+        const nearBottom = chatNearBottom();
+        updateChatJump(nearBottom);
+        if (nearBottom || !state.chatRecords.length) {
+          hideChatScrollDate();
+          return;
+        }
+        if (chatScrollDateRaf) return;
+        chatScrollDateRaf = requestAnimationFrame(() => {
+          chatScrollDateRaf = 0;
+          if (!state.chatRecords.length) { hideChatScrollDate(); return; }
+          updateChatScrollDate();
+        });
       }
       // ---------- reply bar (per-frame state; no persistence) ----------
       function chatReplyExcerpt(rec) {
@@ -12450,6 +12567,7 @@ import {
         resetRoomSharedState({ clearQuery: true });
         state.roomUi.chatUnreadPending = null;
         state.roomUi.chatUnreadShown = null;
+        resetChatScrollUI();
         state.chatExclusions = null;
         state.chatLastStatus = '';
         state.chatLastStatusKey = '';
@@ -13283,9 +13401,7 @@ import {
       // Crossing the 720px breakpoint changes which panes are overlays: keep
       // inert/focus rules in sync (desktop clears every inert flag).
       window.addEventListener('resize', () => syncMobileInert());
-      els.chatList.addEventListener('scroll', () => {
-        if (chatNearBottom()) { state.roomUi.unread = 0; updateChatJump(); }
-      });
+      els.chatList.addEventListener('scroll', onChatListScroll, { passive: true });
       if (els.copyChatUrlBtn) els.copyChatUrlBtn.addEventListener('click', () => copyText(els.chatUrlInput.value, t('share.copied.chat')));
 
       // Chat & voice controls (shared conversation card; hidden under OBS clean)

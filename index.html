@@ -330,12 +330,17 @@
           <button type="button" class="btn btn-sm chat-search-step" id="chatSearchNext" data-i18n-title="chat.search.next" title="下一个匹配" data-i18n-aria-label="chat.search.next" aria-label="下一个匹配" disabled>↓</button>
           <button type="button" class="btn btn-sm chat-search-step" id="chatSearchClose" data-i18n-title="chat.search.close" title="关闭查找" data-i18n-aria-label="chat.search.close" aria-label="关闭查找">×</button>
         </div>
-        <div class="chat-list" id="chatList" role="log" aria-live="polite" data-i18n-aria-label="chat.title" aria-label="房间聊天">
-          <div class="chat-empty" id="chatEmpty" data-i18n="chat.empty">暂无消息。发送一条开始聊天。</div>
+        <div class="chat-scroll-area">
+          <div class="chat-list" id="chatList" role="log" aria-live="polite" data-i18n-aria-label="chat.title" aria-label="房间聊天">
+            <div class="chat-empty" id="chatEmpty" data-i18n="chat.empty">暂无消息。发送一条开始聊天。</div>
+          </div>
+          <div class="chat-scroll-date hidden" id="chatScrollDate" aria-hidden="true"></div>
+          <button type="button" class="chat-jump-latest hidden" id="chatJumpLatestBtn"
+            aria-label="回到底部" title="回到底部">
+            <svg class="chat-jump-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            <span class="chat-jump-count hidden" id="chatJumpCount"></span>
+          </button>
         </div>
-        <button type="button" class="chat-jump-latest hidden" id="chatJumpLatestBtn" data-i18n-aria-label="conversation.jump.latest" aria-label="有新消息，回到底部">
-          <span data-i18n="conversation.jump.latest">有新消息 · 回到底部</span>
-        </button>
 
         <div class="chat-reply-bar hidden" id="chatReplyBar" role="status" aria-live="polite">
           <div class="chat-reply-info">

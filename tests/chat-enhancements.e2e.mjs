@@ -156,6 +156,59 @@ try {
   await b.page.locator('#chatInput').fill('');
   await typingA.waitFor({ state: 'hidden', timeout: 20000 });
 
+  // ---- Return-to-bottom with a real second peer: while A reads history,
+  // INCOMING messages increment the count (own do not), A's reading position
+  // stays put, and clicking the button resets it. ----
+  for (let i = 0; i < 18; i++) await send(a.page, `unread-fill-${String(i).padStart(2, '0')}-${TOK}`);
+  await until(() => a.page.evaluate(() => {
+    const l = document.getElementById('chatList');
+    return l.scrollHeight > l.clientHeight + 40;
+  }), 'A timeline is scrollable');
+  const jumpA = a.page.locator('#chatJumpLatestBtn');
+  await a.page.evaluate(() => { const l = document.getElementById('chatList'); l.scrollTop = 0; });
+  await until(() => a.page.evaluate(() => !document.getElementById('chatJumpLatestBtn').classList.contains('hidden')),
+    'button shown after scrolling up');
+  const posBefore = await a.page.evaluate(() => document.getElementById('chatList').scrollTop);
+  const heightBefore = await a.page.evaluate(() => document.getElementById('chatList').clientHeight);
+  await send(b.page, `incoming-one-${TOK}`);
+  await waitText(a.page, `incoming-one-${TOK}`, 'A receives incoming one');
+  await send(b.page, `incoming-two-${TOK}`);
+  await waitText(a.page, `incoming-two-${TOK}`, 'A receives incoming two');
+  const unread = await until(() => a.page.evaluate(() => {
+    const c = document.getElementById('chatJumpCount');
+    if (!c || c.classList.contains('hidden')) return null;
+    const n = Number((c.textContent || '').match(/\d+/)?.[0] || 0);
+    return n >= 2 ? n : null;
+  }), 'count badge shows incoming unread');
+  const posAfter = await a.page.evaluate(() => document.getElementById('chatList').scrollTop);
+  const heightAfter = await a.page.evaluate(() => document.getElementById('chatList').clientHeight);
+  assert(unread === 2, `count is not exactly the 2 incoming messages (badge=${unread})`);
+  assert(Math.abs(posAfter - posBefore) <= 6, `reading position moved ${posBefore} -> ${posAfter} on incoming`);
+  assert(Math.abs(heightAfter - heightBefore) <= 1, `list height shifted ${heightBefore} -> ${heightAfter}`);
+  await jumpA.click();
+  await until(() => a.page.evaluate(() => {
+    const l = document.getElementById('chatList');
+    const c = document.getElementById('chatJumpCount');
+    return Math.abs(l.scrollHeight - l.clientHeight - l.scrollTop) <= 4
+      && document.getElementById('chatJumpLatestBtn').classList.contains('hidden')
+      && (!c || c.classList.contains('hidden'));
+  }), 'button and count reset after returning to latest');
+
+  // Own send while reading history must NOT count: it jumps to the latest
+  // and leaves the button hidden with a zero badge.
+  await a.page.evaluate(() => { const l = document.getElementById('chatList'); l.scrollTop = 0; });
+  await until(() => a.page.evaluate(() => !document.getElementById('chatJumpLatestBtn').classList.contains('hidden')),
+    'button shown before own send');
+  await send(a.page, `own-while-reading-${TOK}`);
+  await waitText(a.page, `own-while-reading-${TOK}`, 'own message appended');
+  await until(() => a.page.evaluate(() => {
+    const l = document.getElementById('chatList');
+    const c = document.getElementById('chatJumpCount');
+    return Math.abs(l.scrollHeight - l.clientHeight - l.scrollTop) <= 4
+      && document.getElementById('chatJumpLatestBtn').classList.contains('hidden')
+      && (!c || c.classList.contains('hidden'));
+  }), 'own send returns to latest with zero count');
+
   // ---- Multi-select basics: select enters with the TARGET already selected,
   // deselecting the last one EXITS, Escape keeps the composer draft ----
   const selList = '#chatList.chat-selecting';
