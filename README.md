@@ -392,7 +392,7 @@ vendor/
 
 ## 本地测试
 
-端到端测试在 `tests/` 下，用 Node 22 与 Playwright 驱动真实 Chromium（存储测试另用 Firefox）；应用本身是静态文件，不参与构建。
+端到端测试在 `tests/` 下，用 Node 22 与 Playwright 驱动真实浏览器（`test:storage` 与 `test:firefox` 需要 Chromium + Firefox，其余用 Chromium）；应用本身是静态文件，不参与构建。
 
 **怎么测**（`meeting.e2e.mjs`）：起 4 个相互隔离的 Chrome 进程，摄像头是假设备、屏幕共享是真实的标签页采集。
 
@@ -404,7 +404,7 @@ vendor/
 
 **快速与完整**（在 `tests/` 下顺序执行，避免并发负载造成不稳）：
 
-先装浏览器：存储测试要 Firefox，其余用 Chromium。
+先装浏览器：`test:storage` 与 `test:firefox` 要 Chromium + Firefox，其余用 Chromium。
 
 ```bash
 cd tests
@@ -413,17 +413,19 @@ npx playwright install --no-shell chromium
 npx playwright install firefox
 ```
 
-12 组 = 主测试 + 11 条单项：
+13 组 = 主测试 + 12 条单项：
 
 ```bash
 # 快速：主测试（含本地聊天与文件扇出）
 VDS_BASE_URL= VDS_EVIDENCE_PATH=./meeting-local.json npm test
-# 完整：其余 11 条（identity 只在本地，不在 CI）
+# 完整：其余 12 条（identity 只在本地，不在 CI）
 npm run test:late-join && npm run test:identity && npm run test:tombstone \
   && npm run test:ordering && npm run test:manual && npm run test:ui \
   && npm run test:receipts && npm run test:enhancements && npm run test:multiroom \
-  && npm run test:storage && npm run test:signaling-media
+  && npm run test:storage && npm run test:signaling-media && npm run test:firefox
 ```
+
+`test:firefox`（`firefox.e2e.mjs`）让 Firefox 与 Chromium 两个真实浏览器互为对端：双向聊天、在 Firefox 里下载文件并核对 SHA-256、刷新后历史仍在（房间走本地 Nostr 转发器）。它只验证 Chromium ↔ Firefox 之间的互通，不涉及任何移动设备。
 
 `npm test` 已包含聊天与文件扇出；某次提前中止时，可用 `npm run test:chat` 或 `node meeting.e2e.mjs --fanout`（仅本地）单独补齐。
 
@@ -433,7 +435,7 @@ npm run test:late-join && npm run test:identity && npm run test:tombstone \
 VDS_BASE_URL=https://v.donz.si/ VDS_EVIDENCE_PATH=./meeting-live.json npm test
 ```
 
-**CI 范围**（`.github/workflows/ci.yml`）：每次运行先跑 `npm test`、`test:late-join`、`test:tombstone`、`test:ordering`、`test:manual`；PR/push 再跑 `test:signaling-media`、`test:ui`、`test:receipts`、`test:enhancements`、`test:multiroom`、`test:storage`（唯一用 Firefox）。每天 03:17 UTC 或手动触发时，只有 `npm test` 的会议场景改对线上页面（`VDS_BASE_URL`），其余四项（late-join、tombstone、ordering、manual）仍在本地跑。
+**CI 范围**（`.github/workflows/ci.yml`）：`browser-e2e` 作业每次运行先跑 `npm test`、`test:late-join`、`test:tombstone`、`test:ordering`、`test:manual`；PR/push 再跑 `test:signaling-media`、`test:ui`、`test:receipts`、`test:enhancements`、`test:multiroom`、`test:storage`（需要 Chromium + Firefox，仍在同一作业里）。PR/push 另有一个独立的并行作业 `firefox-interop`（Chromium + Firefox，只跑 `test:firefox`）。每天 03:17 UTC 或手动触发时，只有 `npm test` 的会议场景改对线上页面（`VDS_BASE_URL`），其余四项（late-join、tombstone、ordering、manual）仍在本地跑，互操作作业不运行。
 
 **边界**：回环测试验证协议行为，不代表公共节点、真实旧版本兼容性或跨网络 NAT 在生产可用；`test:ordering` 只覆盖选定的确定性竞态，不覆盖所有交错。
 

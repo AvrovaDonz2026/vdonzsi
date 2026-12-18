@@ -1,10 +1,10 @@
 // tests/chat-harness.mjs — shared fixture for the two-peer chat e2e suites
 // (chat-receipts / chat-enhancements). Imported, never run directly.
 // Local static server for the app, a minimal Nostr relay (EVENT fan-out
-// only: the rooms use Nostr signaling), Chromium page creation with host-only
-// ICE and blocked offsite requests, room entry and small wait helpers.
+// only: the rooms use Nostr signaling), Chromium/Firefox page creation with
+// host-only ICE and blocked offsite requests, room entry and small wait helpers.
 
-import { chromium } from 'playwright';
+import { chromium, firefox } from 'playwright';
 import { WebSocketServer } from 'ws';
 import http from 'node:http';
 import fs from 'node:fs/promises';
@@ -89,23 +89,42 @@ export function createChatHarness(log = () => {}) {
     wssHandle = relay.wss;
     return { relayUrl: `ws://127.0.0.1:${relay.port}`, baseUrl: `http://127.0.0.1:${stat.port}/` };
   }
-  async function createPage(relayUrl) {
-    const args = [
-      '--no-sandbox', '--disable-dev-shm-usage',
-      '--use-fake-device-for-media-stream',
-      '--autoplay-policy=no-user-gesture-required',
-      '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
-      '--window-size=1280,900'
-    ];
-    const launchOpts = { headless: !process.env.VDS_HEADED, args, ignoreDefaultArgs: ['--use-fake-ui-for-media-stream'] };
-    if (process.env.VDS_CHROME_PATH) launchOpts.executablePath = process.env.VDS_CHROME_PATH;
-    else launchOpts.channel = 'chromium';
-    const browser = await chromium.launch(launchOpts);
+  async function createPage(relayUrl, { browserName = 'chromium' } = {}) {
+    if (browserName !== 'chromium' && browserName !== 'firefox') {
+      throw new Error(`unknown chat harness browser: ${browserName}`);
+    }
+    const engine = browserName === 'firefox' ? firefox : chromium;
+    let launchOpts;
+    if (browserName === 'firefox') {
+      // Host-only loopback: avoid mDNS-obfuscated host candidates that may not
+      // resolve across engines inside an isolated CI container.
+      launchOpts = {
+        headless: !process.env.VDS_HEADED,
+        firefoxUserPrefs: {
+          'media.peerconnection.ice.obfuscate_host_addresses': false,
+          'media.peerconnection.ice.loopback': true,
+        },
+      };
+    } else {
+      const args = [
+        '--no-sandbox', '--disable-dev-shm-usage',
+        '--use-fake-device-for-media-stream',
+        '--autoplay-policy=no-user-gesture-required',
+        '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
+        '--window-size=1280,900'
+      ];
+      launchOpts = { headless: !process.env.VDS_HEADED, args, ignoreDefaultArgs: ['--use-fake-ui-for-media-stream'] };
+      if (process.env.VDS_CHROME_PATH) launchOpts.executablePath = process.env.VDS_CHROME_PATH;
+      else launchOpts.channel = 'chromium';
+    }
+    const browser = await engine.launch(launchOpts);
     browsers.push(browser);
-    const context = await browser.newContext({
-      permissions: ['camera', 'microphone'], acceptDownloads: true,
-      viewport: { width: 1280, height: 900 }
-    });
+    const contextOptions = {
+      acceptDownloads: true,
+      viewport: { width: 1280, height: 900 },
+    };
+    if (browserName === 'chromium') contextOptions.permissions = ['camera', 'microphone'];
+    const context = await browser.newContext(contextOptions);
     // Host-only ICE: strip public STUN from every RTCPeerConnection.
     await context.addInitScript(() => {
       const OrigPC = window.RTCPeerConnection;
@@ -130,7 +149,8 @@ export function createChatHarness(log = () => {}) {
     return { page, context, pageErrors };
   }
   // Mobile touch client: 375x812, hasTouch/isMobile so the coarse-pointer
-  // rules apply. Same relay/localStorage/route setup as createPage.
+  // rules apply. Same relay/localStorage/route setup as createPage (Chromium
+  // only: Playwright Firefox does not support isMobile).
   async function createTouchPage(relayUrl) {
     const browser = await chromium.launch({
       headless: !process.env.VDS_HEADED,

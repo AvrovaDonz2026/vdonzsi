@@ -63,3 +63,22 @@ jobs:
           path: ${{ runner.temp }}/vds-evidence.json
           if-no-files-found: ignore
           retention-days: 7
+
+  firefox-interop:
+    name: Firefox interop
+    if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: tests/package-lock.json
+      - run: npm ci
+      - run: npx playwright install --with-deps --no-shell chromium firefox
+      - run: npm run test:firefox
