@@ -14916,7 +14916,7 @@ import {
         // markup/tests that read the document body.
         document.documentElement.setAttribute('data-mode', next);
         document.body.setAttribute('data-mode', next);
-        themeColorMeta.setAttribute('content', next === 'night' ? '#17212b' : '#ffffff');
+        themeColorMeta.setAttribute('content', next === 'night' ? '#070706' : '#EDEAE0');
         if (themeToggleBtn) {
           // The label names the ACTION (switch to the other mode), so it must
           // stay tied to the current mode across reloads and language changes.
