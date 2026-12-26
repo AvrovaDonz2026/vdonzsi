@@ -4811,7 +4811,7 @@ import {
               const recFailed = tid && state.chatRecords.find((record) => record.file?.transferId === tid);
               const ctxFailed = state.chatRoomCtx;
               if (el.dataset.probed === tid) {
-                btn?.classList.toggle('hidden', el.dataset.downloadAvailable !== '1');
+                btn?.classList.toggle('hidden', state.chatRestoreFailed.has(tid) || el.dataset.downloadAvailable !== '1');
                 return;
               }
               btn?.classList.add('hidden');
@@ -5283,7 +5283,7 @@ import {
               els.chatColumn.inert || !els.chatSearchResults.classList.contains('hidden') ||
               document.querySelector('dialog[open]') || document.body.classList.contains('obs-clean')) return;
           // The actual frame can be hidden before its visibility message arrives.
-          if (embedFramed && window.frameElement?.getAttribute('aria-hidden') === 'true') return;
+          if (embedFramed && window.frameElement?.matches('[aria-hidden="true"], [data-covered]')) return;
           const list = els.chatList.getBoundingClientRect();
           top = Math.max(0, list.top);
           bottom = Math.min(innerHeight, list.bottom);
@@ -6574,7 +6574,10 @@ import {
       }
       function hideChatEmojiPicker() {
         const picker = document.querySelector('.chat-emoji-picker');
-        if (picker) picker.classList.add('hidden');
+        if (picker) {
+          picker.classList.add('hidden');
+          scheduleChatReadRefresh();
+        }
         chatEmojiPickerId = null;
       }
       function openChatEmojiPicker(id, anchor) {
@@ -8760,7 +8763,7 @@ import {
       function transferPct(tObj) {
         if (tObj.histAwait) return 0;
         const size = transferTotalBytes(tObj);
-        if (size <= 0) return 100;
+        if (size === 0) return tObj.done ? 100 : 0;
         return Math.min(100, Math.floor(transferDoneBytes(tObj) * 100 / size));
       }
       function transferSpeed(tObj) {
@@ -11803,13 +11806,12 @@ import {
         if (!room || !room.iframe) return;
         try { room.iframe.contentWindow.postMessage(msg, window.location.origin); } catch (_) {}
       }
-      // Read visibility: a visible frame is still covered while the shell's
-      // mobile conversation sidebar overlays it. Frames own the actual read
-      // visibility logic; the parent only reports this cover state.
+      // The child cannot hit-test overlays in the parent document. Mark the
+      // frame synchronously, then notify it so uncovering retries pending reads.
       function shellPostReadCoverage(room) {
         if (!room || !room.iframe) return;
-        const covered = isMobileConversation() && state.roomUi.mobilePane === 'nav'
-          && room.roomId === state.shell.visibleRoom;
+        const covered = els.signalConfigDialog.open || (isMobileConversation() && state.roomUi.mobilePane === 'nav');
+        room.iframe.toggleAttribute('data-covered', covered);
         shellPost(room, { type: SHELL_MSG.COVERED, covered });
       }
       function shellSyncReadCoverage() {
@@ -11970,6 +11972,7 @@ import {
         hideConversationContextMenu(false);
         cancelConversationLongPress();
         state.shell.rooms.forEach((room) => {
+          room.iframe.setAttribute('aria-hidden', 'true');
           shellPost(room, { type: SHELL_MSG.LEAVE });
           setTimeout(() => { try { room.iframe.remove(); } catch (_) {} }, 1200);
         });
@@ -13410,9 +13413,11 @@ import {
 
       let panelLoadSeq = 0; // Invalidate stale async fills after close/reopen
 
+      els.signalConfigDialog.addEventListener('close', shellSyncReadCoverage);
       function openSignalConfigPanel() {
         fillPanelInputs();
         els.signalConfigDialog.showModal();
+        shellSyncReadCoverage();
         const seq = ++panelLoadSeq;
         // Lazy module load for encrypted-group defaults; shows a real module
         // failure instead of empty faux defaults. A previously SAVED override
@@ -14129,6 +14134,7 @@ import {
         const menu = els.chatContextMenu;
         if (!menu || menu.classList.contains('hidden')) { chatMenuId = null; return; }
         menu.classList.add('hidden');
+        scheduleChatReadRefresh();
         chatMenuId = null;
         if (restoreFocus && chatMenuReturnFocus && chatMenuReturnFocus.isConnected) {
           chatMenuReturnFocus.focus({ preventScroll: true });

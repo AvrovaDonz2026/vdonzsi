@@ -577,8 +577,15 @@ try {
   await pairManual(viewA1, remoteAView, 'room A');
   await sendChat(viewA1, MSG.aLocal, 'A local->remote');
   await waitForChatText(remoteAView, MSG.aLocal, 'A local->remote received');
+  await local.click('#signalConfigBtn');
+  await local.locator('#signalConfigDialog[open]').waitFor({ state: 'visible' });
   await sendChat(remoteAView, MSG.aRemote, 'A remote->local');
   await waitForChatText(viewA1, MSG.aRemote, 'A remote->local received');
+  await waitForOwnReceipt(remoteAView, MSG.aRemote, 'delivered', 'parent modal covers chat');
+  await viewA1.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await assertOwnReceiptState(remoteAView, MSG.aRemote, 'delivered', 'still covered after paint');
+  await local.click('#signalConfigCloseBtn');
+  await waitForOwnReceipt(remoteAView, MSG.aRemote, 'read', 'parent modal closed');
   console.log('[chat] room A bidirectional');
 
   // --- 2. Join B from the sidebar without leaving A ---
