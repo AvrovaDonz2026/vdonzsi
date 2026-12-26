@@ -92,7 +92,7 @@ function assertWirePrivacy(framesByPage, ctx) {
           const isBack = rec.id === ctx.markerBackId || rec.text === ctx.markerBack;
           if (!isMarker && !isBack) continue;
           if (isMarker) markerHistorySeen = true; else markerBackHistorySeen = true;
-          for (const k of ['readers', 'recipientCount', 'readBy', 'readAt', 'delivery']) {
+          for (const k of ['readers', 'recipientCount', 'readBy', 'readAt', 'delivery', 'readReceipt', 'pendingReaders', 'readerId', 'mine', 'read']) {
             assert(!(k in rec), `${who}: replayed record leaked receipt field ${k}: ${JSON.stringify(rec)}`);
           }
           const recRaw = JSON.stringify(rec);

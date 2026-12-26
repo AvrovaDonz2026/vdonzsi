@@ -119,6 +119,8 @@
 
 多人视频是 Full-Mesh：每两个人之间各有一条媒体连接，因此人越多，每台上行和解码压力越大。本机最多持有 16 个基础 PeerConnection，这包括预生成和待完成的连接，所以它不是“保证 17 人入房”。
 
+已连上的成员意外断线时，房间会提前尝试重新发现对方，不必先点「强制重连」。其他成员之间的连接继续工作。恢复需要双方仍在同一房间且信令可用；手动配对仍需重新交换连接码。
+
 ## 观看与 OBS
 
 「观看端」只接收画面，不开启本地摄像头。点顶部媒体按钮打开媒体区，里面的控制卡片叫「播放控制」：
@@ -193,6 +195,7 @@
 - 「添加附件」可以发送文件，附件走同一条文件传输路径，单个附件同样最多 512 MiB。
 - 自己发送的文字会显示「✓ 已发送」（已发给至少一个在线成员）、「✓✓ 已送达」（至少一人确认收到）或「✓✓ 已读 1/2」（发送时的两位收件人中，一位已读）。点击已读人数可查看成员名、短 ID 和本机收到回执的时间。离线发送、附件和没有标记的旧记录不显示回执。
 - 实时文字在对方当前会话的可见区域显示，或对方主动选择「标为已读」后，才会向发送人返回已读回执。后台收到不算已读；旧版客户端可能只确认送达。已读名单随发送人的本机历史加密保存，不发给后来加入的成员。
+- 断线期间看过的消息、断线时没送到的已读回执，在双方使用原浏览器身份重新连上同一房间后会自动补发。双方需使用支持补发的版本并仍保留对应的本机记录。重连本身不算已读，清空、过期或仅从其他成员处补回的历史不会补发回执。
 - 聊天附件传输时显示进度条、百分比、已传大小 / 总大小和平均速度。发送进度按已交给传输通道的分片计算，发完后可能还要「等待确认」。小文件可能在一次屏幕刷新内传完。
 
 **表情、编辑、置顶与正在输入：**
@@ -427,10 +430,10 @@ npx playwright install firefox
 ```bash
 # 快速：主测试（含本地聊天与文件扇出）
 VDS_BASE_URL= VDS_EVIDENCE_PATH=./meeting-local.json npm test
-# 完整：其余 13 条（identity 只在本地，不在 CI）
+# 完整：其余 14 条（identity 只在本地，不在 CI）
 npm run test:late-join && npm run test:identity && npm run test:tombstone \
   && npm run test:ordering && npm run test:manual && npm run test:ui \
-  && npm run test:receipts && npm run test:enhancements && npm run test:multiroom \
+  && npm run test:receipts && npm run test:enhancements && npm run test:multiroom && npm run test:mesh \
   && npm run test:storage && npm run test:signaling-media && npm run test:firefox \
   && npm run test:firefox-media
 ```
@@ -447,7 +450,7 @@ npm run test:late-join && npm run test:identity && npm run test:tombstone \
 VDS_BASE_URL=https://v.donz.si/ VDS_EVIDENCE_PATH=./meeting-live.json npm test
 ```
 
-**CI 范围**（`.github/workflows/ci.yml`）：`browser-e2e` 作业每次运行先跑 `npm test`、`test:late-join`、`test:tombstone`、`test:ordering`、`test:manual`；PR/push 再跑 `test:signaling-media`、`test:ui`、`test:receipts`、`test:enhancements`、`test:multiroom`、`test:storage`（需要 Chromium + Firefox，仍在同一作业里）。PR/push 另有一个独立的并行作业 `firefox-interop`（Chromium + Firefox，先跑 `test:firefox`，再在 `xvfb`/`xauth`/`x11-utils` 上跑 `test:firefox-media`）。每天 03:17 UTC 或手动触发时，只有 `npm test` 的会议场景改对线上页面（`VDS_BASE_URL`），其余四项（late-join、tombstone、ordering、manual）仍在本地跑，互操作作业不运行。
+**CI 范围**（`.github/workflows/ci.yml`）：`browser-e2e` 作业每次运行先跑 `npm test`、`test:late-join`、`test:tombstone`、`test:ordering`、`test:manual`；PR/push 再跑 `test:signaling-media`、`test:ui`、`test:receipts`、`test:enhancements`、`test:multiroom`、`test:mesh`、`test:storage`（需要 Chromium + Firefox，仍在同一作业里）。PR/push 另有一个独立的并行作业 `firefox-interop`（Chromium + Firefox，先跑 `test:firefox`，再在 `xvfb`/`xauth`/`x11-utils` 上跑 `test:firefox-media`）。每天 03:17 UTC 或手动触发时，只有 `npm test` 的会议场景改对线上页面（`VDS_BASE_URL`），其余四项（late-join、tombstone、ordering、manual）仍在本地跑，互操作作业不运行。
 
 **边界**：回环测试验证协议行为，不代表公共节点、真实旧版本兼容性或跨网络 NAT 在生产可用；`test:ordering` 只覆盖选定的确定性竞态，不覆盖所有交错。
 

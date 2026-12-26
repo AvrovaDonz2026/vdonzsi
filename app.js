@@ -44,6 +44,9 @@ import {
       const ICE_DISCONNECT_GRACE_MS = 12000; // Sustained 'disconnected' longer than this is treated as a dead peer (transient blips recover inside the window).
       const CTRL_PING_INTERVAL_MS = 4000; // Ctrl heartbeat: one tiny dc-ping per tick; peer replies dc-pong (nothing else).
       const PING_GRACE_MS = 12000; // No dc-pong for this long (≈ two missed pings) → same failure path as the ICE grace.
+      const P2P_REPAIR_DELAY_MIN_MS = 600; // Coalesced fast re-discovery after an established edge dies (600-1000ms)
+      const P2P_REPAIR_DELAY_JITTER_MS = 400;
+      const P2P_REPAIR_RETRY_MS = 15500; // One bounded follow-up just past the 15s hello dedup window
       const TRACKER_CONNECT_TIMEOUT_MS = 10000; // Bounded per-attempt WS CONNECTING deadline
       const TRACKER_RETRY_BASE_MS = 2000; // Exponential backoff base on transport failure
       const TRACKER_RETRY_MAX_MS = 15000; // Backoff cap, plus 0~50% jitter
@@ -237,6 +240,7 @@ import {
         signalEntries: new Map(), // method -> Map(url -> { socket, timer, retryTimer, ... } for mqtt/nostr)
         signalRoom: null, // createSignalRoom() handle {topic, seal, open} for mqtt/nostr
         signalHellosSeen: new Map(), // peerId -> timestamp, dedup hello across endpoints
+        p2pRepair: null, // { runId, roomId, pending, fastTimer, retryDue, retryTimer } coalesced edge-death rediscovery
         pendingSignalOffers: new Map(), // remoteId -> { pc, dcCtrl, offerId, expiry, run }
         seenOfferIds: new Map(), // offerId -> timestamp, dedup one logical envelope across routes
         autoRun: null, // {id, timer}; null outside active auto discovery
@@ -1539,6 +1543,15 @@ import {
           session.pc.connectionState === 'connected';
       }
 
+      // Only a binding that actually carried traffic (ctrl opened or PC
+      // connected) earns fast rediscovery when it dies; provisional handshake
+      // reservations are dropped silently.
+      function wasPeerSessionEstablished(session) {
+        return !!(session && (session.everOpenedCtrl || session.connected ||
+          (session.dcCtrl && session.dcCtrl.readyState === 'open') ||
+          isPeerSessionEstablished(session)));
+      }
+
       function clearPeerConnectWatchdog(session) {
         clearTimeout(session.watchdog);
         session.watchdog = null;
@@ -1711,7 +1724,7 @@ import {
             broadcastDeviceInfo();
             scheduleDisplayNameSync(session);
             scheduleDeviceInfoSync(session);
-            sendChatHello(session);
+            if (!resumeChatReads(session)) sendChatHello(session);
             sendVoiceState(session);
           } else if (st === 'failed') {
             clearPeerConnectWatchdog(session);
@@ -1719,6 +1732,7 @@ import {
             session.disconnectTimer = null;
             triggerP2pFailure(session, t('p2p.fail.state'));
           } else if (st === 'disconnected') {
+            session.readSyncInterrupted = true;
             setGlobalStatus('status.p2p.recovering', 'warn');
             session.monitor = null;
             session.statsSample = null;
@@ -1738,7 +1752,13 @@ import {
               triggerP2pFailure(session, t('p2p.fail.state'));
             }, ICE_DISCONNECT_GRACE_MS);
           } else if (st === 'closed') {
+            // Unexpected transport close (manual cleanup/peer-leave delete the
+            // session first, so their own close never reaches here).
+            const repairRunId = state.runId;
+            const recoverable = !session.manual && state.signalMethod !== 'manual' &&
+              wasPeerSessionEstablished(session);
             cleanupPeer(remotePeerId, session);
+            if (recoverable) scheduleP2pFastRepair(remotePeerId, repairRunId);
           }
         });
         pc.addEventListener('connectionstatechange', () => {
@@ -1753,7 +1773,10 @@ import {
             // Grace is preserved: 'disconnected' connection state alone never
             // expires a peer, and delayed public presence packets never do.
             triggerP2pFailure(session, t('p2p.fail.state'));
+          } else if (cst === 'connected') {
+            resumeChatReads(session);
           } else if (cst === 'disconnected') {
+            session.readSyncInterrupted = true;
             // Chrome can report 'disconnected' on connectionState while the
             // ICE handler never fires (the two state machines disagree —
             // crbug 41453618), so a sustained disconnect reported HERE must
@@ -1821,11 +1844,15 @@ import {
 
       function triggerP2pFailure(session, reason) {
         if (!isCurrentPeerSession(session)) return;
+        const repairRunId = state.runId;
+        const recoverable = !session.manual && state.signalMethod !== 'manual' &&
+          wasPeerSessionEstablished(session);
         const otherConnected = Array.from(state.peers.values()).some((s) => s !== session && s.connected);
         const shortPeer = shortPeerId(session.remotePeerId);
         if (otherConnected) {
           showToast(t('peer.p2p.fail.toast', { id: shortPeer, reason }), 'err');
           cleanupPeer(session.remotePeerId, session);
+          if (recoverable) scheduleP2pFastRepair(session.remotePeerId, repairRunId);
           return;
         }
         setGlobalStatus('status.p2p.failed', 'error');
@@ -1839,6 +1866,7 @@ import {
         // then ALWAYS remove this dead session/tile — including single-peer
         // rooms — so a failed peer never lingers as a frozen window.
         cleanupPeer(session.remotePeerId, session);
+        if (recoverable) scheduleP2pFastRepair(session.remotePeerId, repairRunId);
       }
 
       // One receipt per capable in-flight send, keyed by seq on the sender
@@ -1890,7 +1918,6 @@ import {
         if (!session || (expectedSession && session !== expectedSession)) return;
         session.detached = true;
         state.peers.delete(remotePeerId);
-        dropChatReadForSession(session);
         updateAutoFallback(state.runId);
         if (state.manualAnswer?.session === session) state.manualAnswer = null;
         if (state.manualPublishedAnswer?.session === session) state.manualPublishedAnswer = null;
@@ -2156,6 +2183,9 @@ import {
       }
 
       function setupCtrlChannel(session) {
+        session.readSyncReady = false;
+        session.readSyncRequested = false;
+        session.readSyncInterrupted = false;
         const dc = session.dcCtrl;
         let ctrlOpenHandled = false;
         const handleCtrlOpen = () => {
@@ -2199,6 +2229,7 @@ import {
           // session pair (the peer's chat-hello reply re-checks the same
           // guard).
           sendChatHello(session);
+          requestMissingReads(session);
           sendVoiceState(session);
           if (!session.chatSyncRequested && state.chatRoomCtx) {
             maybeRequestChatHistory();
@@ -2386,6 +2417,11 @@ import {
             handleDeviceInfoReceived(session, msg);
           } else if (msg.type === 'chat-hello') {
             session.chatCapable = true;
+            if (msg.readSync === 1) {
+              session.readSyncReady = true;
+              if (msg.resumed === true) session.readSyncRequested = false;
+              requestMissingReads(session);
+            }
             session.voiceCapable = msg.voice === true;
             if (session.voiceCapable) session.remoteVoiceState = msg.voiceState === 'live' || msg.voiceState === 'muted' ? msg.voiceState : 'off';
             updateChatStatus();
@@ -2401,6 +2437,8 @@ import {
             }
           } else if (msg.type === 'chat-message') {
             handleChatMessage(session, msg);
+          } else if (msg.type === 'chat-read-request') {
+            handleChatReadRequest(session, msg);
           } else if (msg.type === 'chat-delivery-ack' || msg.type === 'chat-read-ack') {
             handleChatReceipt(session, msg);
           } else if (msg.type === 'chat-typing') {
@@ -4071,6 +4109,8 @@ import {
       //                   file:{name,size,mime}|null, replyTo:id}
       //                   (transferId is receiver-local, never sent; replyTo is the
       //                   original stable record id, never quoted text)
+      //   chat-read-request {type, v:1, ids}  author → original recipient after
+      //                   both have loaded their own local records (readSync:1).
       //   chat-delivery-ack / chat-read-ack {type, v:1, id}  live text only;
       //                   sent directly to the author, never into history replay.
       //   chat-typing    {type, v:1, from, on:boolean}  transient, no record/unread
@@ -4123,11 +4163,13 @@ import {
       function openCtrlSessions() {
         return Array.from(state.peers.values()).filter((se) => se.dcCtrl && se.dcCtrl.readyState === 'open');
       }
-      function sendChatHello(session) {
+      function sendChatHello(session, resumed = false) {
         if (!session || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
         try {
           session.dcCtrl.send(JSON.stringify({
             type: 'chat-hello', voice: true,
+            ...(!state.chatLoadStatusId && session.everOpenedCtrl ? { readSync: 1 } : {}),
+            ...(resumed ? { resumed: true } : {}),
             voiceState: state.voiceJoined ? (state.voiceMuted ? 'muted' : 'live') : 'off',
           }));
         } catch (_) {}
@@ -4187,6 +4229,12 @@ import {
         if (!id || id !== state.chatLoadStatusId) return;
         state.chatLoadStatusId = null;
         clearChatStatus('chat.history.loading');
+        // The channel may have opened while IndexedDB was still decrypting.
+        for (const session of state.peers.values()) {
+          if (session.dcCtrl?.readyState !== 'open') continue;
+          sendChatHello(session);
+          requestMissingReads(session);
+        }
       }
       document.addEventListener('vdonzsi:langchange', refreshChatStatusLanguage);
 
@@ -4302,6 +4350,8 @@ import {
           document.activeElement && list.contains(document.activeElement) && document.activeElement.closest
           ? ((document.activeElement.closest('.chat-msg[data-chat-id]') || {}).dataset || {}).chatId || null
           : null;
+        chatReadObserver.disconnect();
+        chatReadPending.clear();
         list.replaceChildren();
         resetChatSwipe();
         ensureChatEmptyElement();
@@ -4331,7 +4381,6 @@ import {
         hideChatScrollDate();
         updateChatJump();
         notifyRoomSharedChanged();
-        refreshChatReadTracking();
       }
       // Latest-message summary for the shell sidebar: the latest record's text
       // (or file name), truncated, never the full record. It READS current
@@ -4724,6 +4773,12 @@ import {
         textEl.className = 'chat-text';
         textEl.textContent = rec.text || '';
         wrap.appendChild(textEl);
+        // Only live incoming text can carry this local flag, including after
+        // a reload. Observe its actual node on both append and full render.
+        if (rec.readReceipt === 'pending') {
+          chatReadPending.set(rec.id, { rec, node: textEl });
+          chatReadObserver.observe(textEl);
+        }
         if (rec.kind === 'file' && rec.file) {
           const row = document.createElement('div');
           row.className = 'chat-file';
@@ -5205,21 +5260,56 @@ import {
             id: msg.id, from: msg.from, fromShort: chatPeerShort(msg.from),
             name: sanitizeChatName(msg.name), text: sanitizeChatText(msg.text),
             ts: msg.ts, kind: 'text', file: null, replyTo: sanitizeChatReplyTo(msg.replyTo),
-            mine: false, read: false,
+            mine: false, read: false, readReceipt: 'pending',
           };
-          const added = appendChatRecord(rec);
+          appendChatRecord(rec);
           // ACK the LIVE text only (history replay never reaches this handler;
           // own messages were rejected above). Pure control traffic: no
           // record, badge, divider or unread state is created by this frame.
           if (session.dcCtrl && session.dcCtrl.readyState === 'open') {
             try { session.dcCtrl.send(JSON.stringify({ type: 'chat-delivery-ack', v: 1, id: msg.id })); } catch (_) {}
-            if (added) trackChatRead(rec, session);
           }
         } catch (_) {}
       }
 
-      // Only fresh live text reaches trackChatRead. appendChatRecord already
-      // deduplicates by id, so removing the pending entry consumes its ACK.
+      // Reconcile on a new channel or recovery of an existing one, not on
+      // every hello (voice changes also send hello). Never broadcast a list.
+      function resumeChatReads(session) {
+        if (!session.readSyncInterrupted || session.dcCtrl?.readyState !== 'open') return false;
+        session.readSyncInterrupted = false;
+        session.readSyncRequested = false;
+        sendChatHello(session, true);
+        requestMissingReads(session);
+        return true;
+      }
+      function requestMissingReads(session) {
+        if (!session.readSyncReady || session.readSyncRequested || state.chatLoadStatusId ||
+            !chatEnhancementFrameCurrent(session) || session.dcCtrl?.readyState !== 'open') return;
+        const ids = [];
+        for (const rec of state.chatRecords) {
+          if (rec.pendingReaders?.includes(session.remotePeerId)) ids.push(rec.id);
+        }
+        if (ids.length) {
+          try { session.dcCtrl.send(JSON.stringify({ type: 'chat-read-request', v: 1, ids })); }
+          catch (_) { return; }
+        }
+        session.readSyncRequested = true;
+      }
+      function sendChatReadAck(rec) {
+        const session = state.peers.get(rec.from);
+        if (!chatEnhancementFrameCurrent(session) || session.dcCtrl?.readyState !== 'open') return;
+        try { session.dcCtrl.send(JSON.stringify({ type: 'chat-read-ack', v: 1, id: rec.id })); } catch (_) {}
+      }
+      function handleChatReadRequest(session, msg) {
+        if (!chatEnhancementFrameCurrent(session) || msg.v !== 1 || !Array.isArray(msg.ids) ||
+            !msg.ids.length || msg.ids.length > CHAT_RETENTION_MAX_RECORDS) return;
+        const ids = new Set(msg.ids.filter((id) => typeof id === 'string' && id.length <= 80));
+        for (const rec of state.chatRecords) {
+          if (rec.readReceipt === 'read' && rec.from === session.remotePeerId && ids.has(rec.id)) sendChatReadAck(rec);
+        }
+      }
+
+      // Pending reads belong to the live message, not to a transient connection.
       const chatReadPending = new Map();
       let chatReadShellCovered = false;
       let chatReadRefreshRaf = 0;
@@ -5227,26 +5317,11 @@ import {
         if (entries.some((e) => e.isIntersecting)) scheduleChatReadRefresh();
       }, { threshold: [0, 0.5] });
 
-      function observeChatRead(entry, bubble) {
-        if (entry.node) chatReadObserver.unobserve(entry.node);
-        entry.node = bubble.querySelector('.chat-text');
-        chatReadObserver.observe(entry.node);
-      }
-      function trackChatRead(rec, session) {
-        const entry = { session, rec, node: null };
-        chatReadPending.set(rec.id, entry);
-        observeChatRead(entry, els.chatList.lastElementChild);
-      }
       function untrackChatReadRecord(rec) {
         const entry = chatReadPending.get(rec.id);
         if (!entry) return;
         chatReadObserver.unobserve(entry.node);
         chatReadPending.delete(rec.id);
-      }
-      function dropChatReadForSession(session) {
-        for (const entry of chatReadPending.values()) {
-          if (entry.session === session) untrackChatReadRecord(entry.rec);
-        }
       }
       function resetChatReadTracking() {
         chatReadObserver.disconnect();
@@ -5254,19 +5329,6 @@ import {
         cancelAnimationFrame(chatReadRefreshRaf);
         chatReadRefreshRaf = 0;
         chatReadShellCovered = false;
-      }
-      // A complete timeline render replaces every node and may remove records.
-      // Wait for scroll restoration (notably the first-unread jump) before ACK.
-      function refreshChatReadTracking() {
-        if (!chatReadPending.size) return;
-        for (const { rec } of chatReadPending.values()) {
-          if (!state.chatSeen.has(rec.id)) untrackChatReadRecord(rec);
-        }
-        for (const bubble of els.chatList.children) {
-          const entry = chatReadPending.get(bubble.dataset.chatId);
-          if (entry) observeChatRead(entry, bubble);
-        }
-        scheduleChatReadRefresh();
       }
       function scheduleChatReadRefresh() {
         if (!chatReadPending.size || chatReadRefreshRaf) return;
@@ -5289,8 +5351,10 @@ import {
           bottom = Math.min(innerHeight, list.bottom);
           if (bottom <= top) return;
         }
-        for (const { rec, session, node } of chatReadPending.values()) {
+        let markedRead = false;
+        for (const { rec, node } of chatReadPending.values()) {
           if (!explicit) {
+            if (!node || !node.isConnected) continue;
             const rect = node.getBoundingClientRect();
             const start = Math.max(top, rect.top), end = Math.min(bottom, rect.bottom);
             // Half of the text, or half of the viewport for very tall messages.
@@ -5299,9 +5363,11 @@ import {
             if (!node.contains(document.elementFromPoint(x, y))) continue;
           }
           untrackChatReadRecord(rec);
-          if (!chatEnhancementFrameCurrent(session) || session.dcCtrl?.readyState !== 'open') continue;
-          try { session.dcCtrl.send(JSON.stringify({ type: 'chat-read-ack', v: 1, id: rec.id })); } catch (_) {}
+          rec.readReceipt = 'read';
+          markedRead = true;
+          sendChatReadAck(rec);
         }
+        if (markedRead) scheduleChatPersist();
       }
       document.addEventListener('visibilitychange', scheduleChatReadRefresh);
       document.addEventListener('fullscreenchange', scheduleChatReadRefresh);
@@ -6400,20 +6466,16 @@ import {
       function handleChatReceipt(session, msg) {
         if (!chatEnhancementFrameCurrent(session) || msg.v !== 1 || typeof msg.id !== 'string' || msg.id.length > 80) return;
         const rec = chatRecordById(msg.id);
-        if (!rec || rec._deliveryEpoch !== state.roomEpoch) return;
         const id = session.remotePeerId;
-        const index = rec._deliveryPeers.indexOf(id);
-        if (index < 0) return;
+        if (!rec?.pendingReaders?.includes(id) || !chatReceiptEligible(rec)) return;
         if (msg.type === 'chat-read-ack') {
-          // A read implies delivery, even if the earlier ACK was lost. Remove
-          // this peer from eligibility so a resend cannot increment the count.
-          rec._deliveryPeers.splice(index, 1);
+          // A read implies delivery, even if the earlier ACK was lost. Replace
+          // the array immutably so in-flight persistence snapshots stay intact.
+          const remaining = rec.pendingReaders.filter((peerId) => peerId !== id);
+          if (remaining.length) rec.pendingReaders = remaining;
+          else delete rec.pendingReaders;
           const reader = { id, name: sanitizeChatName(session.remoteDisplayName), at: Date.now() };
           rec.readers = rec.readers ? [...rec.readers, reader] : [reader];
-          if (!rec._deliveryPeers.length) {
-            delete rec._deliveryPeers;
-            delete rec._deliveryEpoch;
-          }
         } else if (rec.delivery !== 'sent') return;
         rec.delivery = 'delivered';
         refreshChatReceipt(rec);
@@ -6423,8 +6485,7 @@ import {
       function markChatDeliverySent(rec, peerIds) {
         rec.delivery = 'sent';
         rec.recipientCount = peerIds.length;
-        rec._deliveryPeers = peerIds;
-        rec._deliveryEpoch = state.roomEpoch;
+        rec.pendingReaders = peerIds;
         refreshChatReceipt(rec);
       }
 
@@ -7878,10 +7939,9 @@ import {
       }
       async function loadChatForRoom() {
         // Snapshot identity first; incoming live records during decrypt are
-        // preserved by merging (never wholesale replace after adoption). The
-        // guard is the ROOM epoch, not the signaling run: a keepEstablished
-        // settings apply must not abandon a load for the same room.
-        const myEpoch = state.roomEpoch;
+        // preserved by merging (never wholesale replace after adoption).
+        // A signaling restart can invalidate every PC without leaving the
+        // room. Only leaving or starting another load revokes the load token.
         const myRoom = state.roomId;
         const myMode = state.mode;
         // Clear-before-context marker: a clear can run while this load is
@@ -7902,14 +7962,15 @@ import {
         state.chatRoomCtx = null;
         if (myMode === 'home' || !myRoom) { renderChatMessages(); updateChatStatus(); return; }
         const loadStatusId = beginChatLoadStatus();
+        const currentLoad = () => state.chatLoadStatusId === loadStatusId && state.roomId === myRoom && state.mode === myMode;
         const finishLoadStatus = () => finishChatLoadStatus(loadStatusId);
         const db = await openChatDb();
         if (!db) { renderChatMessages(); updateChatStatus(); finishLoadStatus(); return; }
         let material = null;
         try { material = await deriveChatRoomMaterial(myRoom); } catch (_) { material = null; }
-        if (!material || state.roomEpoch !== myEpoch || state.roomId !== myRoom || state.mode !== myMode) { finishLoadStatus(); return; }
+        if (!material || !currentLoad()) { finishLoadStatus(); return; }
         try { await pruneChatRetention(material); } catch (_) {}
-        if (state.roomEpoch !== myEpoch || state.roomId !== myRoom || state.mode !== myMode) { finishLoadStatus(); return; }
+        if (!currentLoad()) { finishLoadStatus(); return; }
         // Adopt the durable-store context BEFORE the read/decrypt so live
         // attachments arriving during the load still target this room's
         // store — but mark it LOADING: record/exclusion flushes are deferred
@@ -7935,9 +7996,9 @@ import {
           const tx = db3.transaction(CHAT_IDB_MSGS, 'readonly');
           return idbRequest(tx.objectStore(CHAT_IDB_MSGS).get(material.fp));
         }).catch(() => null);
-        if (state.chatRoomCtx !== material || state.roomEpoch !== myEpoch || state.roomId !== myRoom || state.mode !== myMode) { abandonLoad(); return; }
+        if (state.chatRoomCtx !== material || !currentLoad()) { abandonLoad(); return; }
         let stored = entryBytes ? await decryptChatRecords(material, entryBytes) : null;
-        if (state.chatRoomCtx !== material || state.roomEpoch !== myEpoch || state.roomId !== myRoom || state.mode !== myMode) { abandonLoad(); return; }
+        if (state.chatRoomCtx !== material || !currentLoad()) { abandonLoad(); return; }
         // A clear that landed BEFORE this load's context adoption signals via
         // the room counter; an ADOPTED-context clear signals via the material
         // generation. Either way the stored snapshot is exactly what the user
@@ -8043,10 +8104,8 @@ import {
           try { await migrateLegacyCookieRoom(myRoom, material, loadGeneration); } catch (_) {}
         }
         // The ctx load is complete: fire the history request that a ctrl-open /
-        // chat-hello callback had to skip while loading. Cross-room async
-        // completion is guarded: the room/epoch identity was re-checked above
-        // (and the helper itself is a no-op otherwise).
-        if (state.roomEpoch === myEpoch && state.roomId === myRoom && state.mode === myMode
+        // chat-hello callback had to skip while loading.
+        if (currentLoad()
           && state.chatRoomCtx === material
           && (material.clearGeneration || 0) === loadGeneration
           && (state.chatClearGenerations.get(myRoom) || 0) === clearGenAtLoadStart) {
@@ -8413,6 +8472,8 @@ import {
           mine, read: !!rec.read,
           ...(delivery ? { delivery } : {}),
           ...(delivery && rec.recipientCount ? { recipientCount: rec.recipientCount, readers: rec.readers } : {}),
+          ...(delivery && rec.pendingReaders ? { pendingReaders: rec.pendingReaders } : {}),
+          ...(rec.readReceipt ? { readReceipt: rec.readReceipt, readerId: state.peerId } : {}),
           ...(reactions ? { reactions } : {}),
           ...(edited ? { edited: true } : {}),
         };
@@ -8446,6 +8507,18 @@ import {
             readers.push({ id: r.id, name: sanitizeChatName(r.name), at: r.at });
           }
         }
+        // Only a retained live record from this same local identity can
+        // participate. Do not infer eligibility from mine/read or a headcount.
+        const outstanding = recipientCount - (readers?.length || 0);
+        let pendingReaders;
+        if (outstanding > 0 && raw.from === state.peerId && Array.isArray(raw.pendingReaders) &&
+            raw.pendingReaders.length === outstanding && new Set(raw.pendingReaders).size === outstanding &&
+            raw.pendingReaders.every((id) => validPeerId(id) && id !== state.peerId && !readers?.some((r) => r.id === id))) {
+          pendingReaders = raw.pendingReaders;
+        }
+        const readReceipt = !mine && kind === 'text' && raw.readerId === state.peerId &&
+          validPeerId(raw.from) && raw.from !== state.peerId && (raw.readReceipt === 'read' || raw.readReceipt === 'pending')
+          ? raw.readReceipt : null;
         const reactions = sanitizeChatReactions(raw.reactions);
         const edited = raw.edited === true;
         return {
@@ -8460,6 +8533,8 @@ import {
           read: raw.mine === true ? true : raw.read === true,
           ...(delivery ? { delivery } : {}),
           ...(recipientCount ? { recipientCount, readers } : {}),
+          ...(pendingReaders ? { pendingReaders } : {}),
+          ...(readReceipt ? { readReceipt } : {}),
           ...(reactions ? { reactions } : {}),
           ...(edited ? { edited: true } : {}),
         };
@@ -9144,6 +9219,7 @@ import {
 
       // Pure closer for both socket families (no run bump; caller owns it).
       function stopAllSignalFamilies() {
+        clearP2pFastRepair();
         if (state.autoRun) {
           clearTimeout(state.autoRun.timer);
           clearTimeout(state.autoRun.evidenceTimer);
@@ -10599,6 +10675,114 @@ import {
       async function publishHello(runId) {
         if (!isCurrentRun(runId) || !state.signalRoom) return;
         await signalSend(AUTO_METHOD, helloEnvelope());
+      }
+
+      // --- Fast rediscovery after an established edge dies ---
+      // No polling: only a real failure schedules work. Failures inside one
+      // room coalesce into a single 0.6-1s jittered round (one hello + one
+      // tracker announce cover every still-missing member); each remaining
+      // member gets at most one bounded follow-up past the 15s hello dedup.
+      function clearP2pFastRepair() {
+        const repair = state.p2pRepair;
+        if (!repair) return;
+        clearTimeout(repair.fastTimer);
+        clearTimeout(repair.retryTimer);
+        state.p2pRepair = null;
+      }
+
+      function p2pRepairAlive(repair) {
+        return state.p2pRepair === repair &&
+          repair.runId === state.runId &&
+          repair.roomId === state.roomId &&
+          isCurrentRun(repair.runId) &&
+          roomTokenForRun(repair.runId) === state.roomId;
+      }
+
+      // Only announce over routes that are actually live right now: existing
+      // auto-fallback policy stays authoritative (encrypted fresh ⇒ tracker
+      // muted), and a dead/restarting socket is left to its own onReady path.
+      function p2pRepairLiveRoutes(runId) {
+        const encrypted = !!(state.signalRoom && countLiveEncryptedSockets() > 0);
+        let tracker = false;
+        if (state.trackerRoute && state.trackerRoute.runId === runId &&
+            !(state.autoRun && encryptedDiscoveryUsable())) {
+          for (const entry of state.sockets.values()) {
+            if (entry.runId === runId && entry.ws && entry.ws.readyState === WebSocket.OPEN) {
+              tracker = true;
+              break;
+            }
+          }
+        }
+        return { encrypted, tracker };
+      }
+
+      function armP2pRepairRetry(repair) {
+        if (repair.retryTimer !== null || !repair.retryDue.size || !p2pRepairAlive(repair)) return;
+        let nextDue = Infinity;
+        repair.retryDue.forEach((due) => { if (due < nextDue) nextDue = due; });
+        repair.retryTimer = setTimeout(() => {
+          repair.retryTimer = null;
+          runP2pFastRepair(repair, true);
+        }, Math.max(1, nextDue - Date.now()));
+      }
+
+      function runP2pFastRepair(repair, retry = false) {
+        if (!p2pRepairAlive(repair)) return;
+        const targets = new Set();
+        if (retry) {
+          const now = Date.now();
+          repair.retryDue.forEach((due, remoteId) => {
+            if (due <= now) { repair.retryDue.delete(remoteId); targets.add(remoteId); }
+          });
+        } else {
+          repair.pending.forEach((remoteId) => targets.add(remoteId));
+          repair.pending.clear();
+        }
+        // A peer that re-bound or already has a pending offer needs nothing.
+        targets.forEach((remoteId) => {
+          if (state.peers.has(remoteId) || state.pendingSignalOffers.has(remoteId)) targets.delete(remoteId);
+        });
+        const routes = p2pRepairLiveRoutes(repair.runId);
+        if (targets.size && (routes.encrypted || routes.tracker)) {
+          const now = Date.now();
+          targets.forEach((remoteId) => {
+            // Drop our stale reception dedup so the lost peer's hello is
+            // accepted immediately instead of waiting out the 15s window.
+            state.signalHellosSeen.delete(remoteId);
+            if (!retry) repair.retryDue.set(remoteId, now + P2P_REPAIR_RETRY_MS);
+          });
+          if (routes.encrypted) publishHello(repair.runId).catch(() => {});
+          if (routes.tracker) ensureOffersAndAnnounce(repair.runId).catch(() => {});
+        }
+        if (retry || repair.retryDue.size) armP2pRepairRetry(repair);
+      }
+
+      function scheduleP2pFastRepair(remoteId, runId) {
+        if (!remoteId || state.signalMethod === 'manual' || state.mode === 'home') return;
+        if (runId !== state.runId || !isCurrentRun(runId) || roomTokenForRun(runId) !== state.roomId) return;
+        state.signalHellosSeen.delete(remoteId);
+        if (!state.signalRoom && !state.trackerRoute) return;
+        let repair = state.p2pRepair;
+        if (!repair || repair.runId !== runId || repair.roomId !== state.roomId) {
+          clearP2pFastRepair();
+          repair = {
+            runId,
+            roomId: state.roomId,
+            pending: new Set(),
+            fastTimer: null,
+            retryDue: new Map(),
+            retryTimer: null
+          };
+          state.p2pRepair = repair;
+        }
+        repair.retryDue.delete(remoteId); // a fresh failure starts a new episode
+        repair.pending.add(remoteId);
+        if (repair.fastTimer === null) {
+          repair.fastTimer = setTimeout(() => {
+            repair.fastTimer = null;
+            runP2pFastRepair(repair);
+          }, P2P_REPAIR_DELAY_MIN_MS + Math.random() * P2P_REPAIR_DELAY_JITTER_MS);
+        }
       }
 
       function discardPendingSignalOffer(remoteId, entry, { keepPc = false } = {}) {
@@ -13116,8 +13300,6 @@ import {
         if (els.chatUrlInput) els.chatUrlInput.value = urls.chat;
 
         // One run bump per room entry: every family joins the same identity.
-        // This must precede loadChatForRoom — the load snapshots the room
-        // epoch and abandons itself if the room changes before its chain ends.
         const runId = ++state.runId;
         state.roomEpoch++;
         runRoomToken = state.roomId;

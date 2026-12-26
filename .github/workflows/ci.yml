@@ -49,6 +49,8 @@ jobs:
         if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
       - run: npm run test:multiroom
         if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+      - run: npm run test:mesh
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
       - run: npx playwright install --with-deps --no-shell firefox
         if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
       - run: npm run test:storage

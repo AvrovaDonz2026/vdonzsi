@@ -314,7 +314,7 @@ sequenceDiagram
 | 会话 | `peer-leave` | 主动离开；收到即清理该会话，不等 ICE 宽限期。 |
 | 身份 | `display-name`、`display-name-request`、`display-name-ack` | 名称同步与缺失重试（1.5 秒 × 最多 8 次）。 |
 | 设备信息 | `device-info`、`device-info-request`、`device-info-ack` | 发受控的 OS/浏览器/应用枚举、能力位与经控制字符清理、最长 200 字符的 UA；不发 IP 或设备 ID。 |
-| 聊天 | `chat-hello`、`chat-message`、`chat-delivery-ack`、`chat-read-ack`、`chat-sync-request`、`chat-sync-offer`、`chat-sync-pull`、`chat-history` | `chat-hello` 声明聊天能力，可带语音能力与语音状态；两种 `{type,v:1,id}` 回执只用于实时文字，是纯控制帧（不产生记录、徽标或未读分界）；其余见第 8 节。 |
+| 聊天 | `chat-hello`、`chat-message`、`chat-delivery-ack`、`chat-read-ack`、`chat-read-request`、`chat-sync-request`、`chat-sync-offer`、`chat-sync-pull`、`chat-history` | `chat-hello` 声明聊天和回执补发能力，可带语音能力与语音状态；两种 `{type,v:1,id}` 回执只用于实时文字，是纯控制帧（不产生记录、徽标或未读分界）；其余见第 8 节。 |
 | 语音 | `voice-state`、`voice-offer`、`voice-answer`、`voice-ice`、`voice-stop` | `voice-state` 为 `off`、`live` 或 `muted`；`voice-ice` 当前被忽略（语音用完整 SDP）；`voice-stop` 立即拆除该对语音。 |
 | 观看端画质 | `viewer-quality-request` / `viewer-quality-result` | 请求带 `requestId` 与白名单值；结果带 `applied`、`pending`、`unsupported`、`rejected` 或 `partial`。 |
 
@@ -322,7 +322,7 @@ sequenceDiagram
 
 ### 5.3 生命周期、计时器与所有权的实现约束
 
-- **两个身份：信令 run 与房间纪元**：`enterMode` 递增 `state.runId` 与 `state.roomEpoch`，并快照 `runRoomToken = state.roomId`。信令链（socket、握手、通告）用 run 守卫；与 PeerConnection 绑定的异步链（文件发送与回放、统计循环、语音加入、附件读取、聊天加载）用 `roomEpoch` 与房间身份守卫。`leaveCurrentRoom` 同时递增两者，使旧回调失效。房间内「应用已保存节点」等保留已建立会话的重寻址只递增 run、不改房间纪元，因此已接入对端的在途工作继续有效；完整重连递增两者。
+- **两个身份：信令 run 与房间纪元**：`enterMode` 递增 `state.runId` 与 `state.roomEpoch`，并快照 `runRoomToken = state.roomId`。信令链（socket、握手、通告）用 run 守卫；与 PeerConnection 绑定的异步链（文件发送与回放、统计循环、语音加入、附件读取）用 `roomEpoch` 与房间身份守卫。聊天历史加载用独立的加载令牌和房间身份守卫，同房间重连不取消加载。`leaveCurrentRoom` 同时递增两者，使旧回调失效。房间内「应用已保存节点」等保留已建立会话的重寻址只递增 run、不改房间纪元，因此已接入对端的在途工作继续有效；完整重连递增两者。
 - **状态所有权**：`state.peers` 是唯一的在线会话表；`session` 对象持有 pc、dc、文件/语音子连接与计时器。重新绑定（rebind）会把新对象放进 `state.peers`，旧对象的迟到帧只有在其通道仍是唯一可用通道时才被「收养」到新对象；否则丢弃。延时清理只允许删除它捕获的那个 session 对象，不能按 peerId 误删新会话。
 - **时长表**（均为代码常量，不是浏览器承诺）：
 
@@ -347,6 +347,7 @@ sequenceDiagram
   - 寻址发现提示：进入房间约 20 秒仍未发现对端时，按路径给出原因（无在线节点 / 无同房间对端），并继续寻址（连同节点重连退避）。
   - 建连超时：常规信令在绑定会话时开始 15 秒 ICE 看门狗，ICE `failed` 也会报告失败。手动码按上文的交接动作开始 15 秒计时，以控制通道打开为准；未开始计时时，控制通道在首次打开前关闭不会回收会话；计时期间提前关闭控制通道会报告失败。失败时，若房内还有已连对端，只提示并清理这条会话，其余不受影响；否则弹出诊断浮层（ICE/信令状态 + 本地候选类型如 `host`/`srflx`）。
   - 对端无通知死亡（如直接杀进程、断电）的回收：同一 12 秒断连宽限期内，ICE 连接状态机或 `connectionState` 状态机只要有一个持续处于 `disconnected`/`failed`，或 `ctrl` 通道关闭而传输尚未判死，就按同一宽限期升级为失败并回收该会话（两条状态机可能不一致，任一条报出即可）。控制通道另有有界心跳兜底：每约 4 秒发送一个极小 `dc-ping`，对端仅回 `dc-pong`；约 12 秒（≈两轮未获 pong）无回音即按同一失败路径回收——进程被直接杀死而不产生任何状态回调时也能在宽限期内检出。心跳计时器可能因会话重绑流失，统计循环（约 1 秒一跳、直接遍历当前对端表）是存活判定的最终权威：pong 超时、心跳计时器缺失（就地补装）与「已连接但通道在绑定期后仍不可用」三种情形都在这里收敛判定。
+  - 已建立连接意外失败后的补发现：同房间的故障合并为一次延迟 600–1000 ms 的补发，复用可用的 MQTT/Nostr hello 或当前 Tracker announce；已有新绑定或待处理 offer 的成员跳过。清除丢失成员的 hello 接收去重，仍缺失时在 15.5 秒后最多补一次。正常状态无额外轮询；手动码、正常退出及普通清理不触发。停止信令时取消全部恢复定时器，异步发送仍受运行身份和房间守卫约束。健康成员之间的连接不重建。
 - **连接预算**：本机最多持有 16 个基础 PeerConnection；Tracker 预生成和待应答的连接、加密信令及手动码待完成的连接都占位，因此不是「保证 17 人入房」。每位已接入的对端另可有一条文件连接和一条语音连接。`filePc` 在设置远端描述前最多排队 64 个候选；Trickle 加密信令同样以 64 个累计候选为上限。
 - **离开/切房**：先通知旧对端，并立即从本机成员表和界面移除旧会话，清空排队发送、临时下载链接和房间状态。旧连接仅为已排队的网络数据保留有限的排空时间；之后关闭，不等它排空才允许进入新房间。延迟回调不能更新新房间，连同名对端也不会被旧会话的清理误删。
 
@@ -490,7 +491,9 @@ sequenceDiagram
 
 自己的实时文字显示三种状态：`sent`（✓ 已发送）表示至少一个在线对端发送成功，`delivered`（✓✓ 已送达）表示至少一人确认收到，`read`（✓✓ 已读 n/N）表示 N 位原收件人中已有 n 位回了 `chat-read-ack`。接收端仅在文字进入当前可见会话的视口或用户明确标为已读时向原发送者回报。离线发送、附件和无回执的旧记录没有标记；历史回放不触发回执。
 
-发送方按房间纪元、当前连接和发送成功的成员列表校验回执，成员身份来自连接。每位成员仅计一次，已读隐含送达，迟到的送达回执不能降级。已读成员、收件人总数和本机收到回执的时间随本机加密历史保存；临时资格列表不落盘。历史同步只发送消息内容及相关元数据，不传播回执和已读名单。
+发送方按当前房间连接及原收件人列表校验回执，成员身份来自连接。每位成员仅计一次，已读隐含送达，迟到的送达回执不能降级。发送方加密保存待确认成员、收件人总数、已读成员及本机收到回执的时间；接收方加密保存实时文字的未读/已读状态。历史同步只发送消息内容及相关元数据，不传播这些字段。
+
+重连或连接恢复后，双方本机历史加载完毕才通过 `chat-hello` 声明 `readSync:1`。发送方只向仍欠回执的原收件人发送 `chat-read-request {v:1,ids}`（每次最多 200 条），不广播名单。接收方仅对原发送人请求的、自己实际读过的实时文字补回 `chat-read-ack`。本机尚未阅读的消息仍需进入视口或手动标为已读；断线期间也能记录阅读。旧端无此能力时仍沿用实时回执。
 
 增强控件共用同一套暖纸/夜间 token，触控目标 ≥36×36，焦点环来自全局 `:focus-visible` 规则，动画在 `prefers-reduced-motion` 下关闭：
 
@@ -692,12 +695,13 @@ Cookie 只用于旧版聊天记录的一次性迁移：进房时读取本房间�
 | --- | --- | --- | --- | --- |
 | `npm test` | `tests/meeting.e2e.mjs` | Chromium | 每次 CI（PR/push 本地；schedule/workflow_dispatch 为线上会议冒烟） | 会议、Tracker、聊天、文件扇出、CSP；`--tracker-only` / `--chat` / `--fanout` 可单跑阶段。文件扇出由 `meeting.e2e.mjs` 导入 `file-fanout.e2e.mjs` 执行，没有独立命令；设置 `VDS_BASE_URL` 的线上冒烟不运行聊天与文件扇出。 |
 | `npm run test:late-join` | `tests/late-join-name.e2e.mjs` | Chromium | 每次 CI | 进房后保存名称、首帧丢失后的重试同步。 |
+| `npm run test:mesh` | `tests/mesh-recovery.e2e.mjs`、`tests/mesh-tracker.e2e.mjs` | Chromium | PR/push | 三端 Mesh 单条连接断开后自动恢复、其余连接保持、已读回执补发；Tracker 快速重新通告与离房隔离。 |
 | `npm run test:tombstone` | `tests/chat-tombstone.e2e.mjs` | Chromium | 每次 CI | 本机删除/清空不被回放复活、零期限迁移、超过 200 条淘汰时不释放仍在进行的实时附件传输。 |
 | `npm run test:ordering` | `tests/chat-ordering.e2e.mjs` | Chromium | 每次 CI | O1–O20 选定的有限确定性竞态（ctrl 与文件通道的合法跨通道类；含同 aid 实时先完成与实时未完成时历史后到的去重类、accept 阶段中止、finalize 后 abort 先于 done-ack、历史与实时元信息的先后、当前无 fa1 的旧路径分支、能力未知时拉取历史并释放被扣住的 file-pc-answer（O19）、回放已结束后迟到的 file-pc-answer 不产生陈旧历史元信息/accept/done-ack 也不复活已清空卡片（O19b）、旧捐赠者进行中数据与另一路回放的重叠）。 |
 | `npm run test:manual` | `tests/manual-handoff.e2e.mjs` | Chromium | 每次 CI | 手动码交接计时、错房/损坏拒绝；被拒绝的应答码保留邀请，重试成功后远端画面帧持续推进；CRC 有效但解压失败的码归为损坏而不是超限，LF 换行的 SDP 也能应用。 |
 | `npm run test:storage` | `tests/storage.e2e.mjs` | Chromium + Firefox | PR/push（安装 Firefox 后） | 过期清理、旧条目、超限修剪、跨标签页、迁移下载；加载期合并与 pagehide 写入、v4 附件往返/旧行/篡改拒绝；加载状态在多语言切换后重译、加载期间清空不复活旧快照、versionchange 后并发写入重新打开连接。 |
 | `npm run test:signaling-media` | `tests/signaling-media.e2e.mjs` | Chromium | PR/push | 本地 ws MQTT 发现、CSP 下原生定时器发送真实 PINGREQ、Nostr 资格筛选与去重、画质请求、独立语音 PC、SUBACK 失败恢复；应用已保存节点后已建立对端的工作继续，其中一次真实分片读取在 Apply 期间被暂停、释放后按 SHA-256 校验完整字节；随后离开仍被清理；还覆盖采集取消与并发、语音重连关闭过期 PC、旧 Tracker 同时重协商时的礼貌回滚、纯点文件名本地拒绝。 |
-| `npm run test:receipts` | `tests/chat-receipts.e2e.mjs` | Chromium | PR/push | 分别扣住并释放送达、已读回执，验证状态、已读名单、双向发送和刷新恢复；对端气泡与离线发送无标记；回执不产生未读。 |
+| `npm run test:receipts` | `tests/chat-receipts.e2e.mjs`、`tests/receipt-reconnect.e2e.mjs`、`tests/offline-read.e2e.mjs` | Chromium | PR/push | 分别扣住并释放送达、已读回执，验证状态、已读名单、双向发送、刷新恢复、回执丢失和断线期间阅读后的定向补发；对端气泡与离线发送无标记。 |
 | `npm run test:enhancements` | `tests/chat-enhancements.e2e.mjs` | Chromium | PR/push | 多分片附件中间进度、完成状态与下载字节校验；表情回应添加/取消的双向同步与空容器隐藏、编辑同步 + `.chat-edited` + 刷新持久、本机置顶条与取消、`#chatTypingIndicator` 出现与隐藏、右键菜单 `edit/pin/react`；共享内容 Files/Links 标签、文件名/发送者（含本机显示名与本地化 `你`/`You`）/空结果搜索、跳转关闭抽屉且下载仍在、链接真实剪贴板复制与不安全 URL 排除、单条 51 链接首屏上限/跨页搜索/`#sharedMoreBtn` 分页、打开时编辑 URL；多选顺序复制与本机批量删除不复活；375 夜景触屏选择几何与共享长 URL 省略/触控目标。 |
 | `npm run test:multiroom` | `tests/multiroom.e2e.mjs` | Chromium | PR/push | 同标签页 A+B（及后台 `#push` C）多房间 iframe 同时在线；切换可见房间不断连；后台仅送达，手动标为已读或切回看到消息后才已读；未读筛选/分隔线/回复；独立离房与重进；刷新仅外层 URL 房间自动重连且各房间历史隔离。 |
 | `npm run test:firefox` | `tests/firefox.e2e.mjs` | Chromium + Firefox | PR/push（独立并行作业 `firefox-interop`） | Chromium ↔ Firefox 互操作：双向聊天、Firefox 端下载文件并按 SHA-256 核对、刷新后历史仍在（本地 Nostr 转发器）；不涉及移动设备。 |
