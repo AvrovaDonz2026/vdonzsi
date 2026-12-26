@@ -1,14 +1,24 @@
-// tests/chat-receipts.e2e.mjs — Telegram-style sent/delivered ticks on own
-// chat messages. Two real Chromium peers over the shared chat harness
-// (tests/chat-harness.mjs), plus a third page that joins no room to cover
-// the offline no-tick case. All assertions use ONLY the public DOM contract:
-//   #chatList .chat-msg(.chat-self) .chat-receipt[data-state]
-//   #chatList .chat-unread-divider
-//   .conversation-unread (sidecar badge)
-// No app internals are called; no synthetic MessageEvents are dispatched.
+// tests/chat-receipts.e2e.mjs — Telegram-style sent/delivered/read receipts on
+// own chat messages. Three real Chromium peers share a room over the local
+// Nostr chat harness (tests/chat-harness.mjs): A sends live text, B and C are
+// two real readers. A fourth page joins later as a replay newcomer, then is
+// reused for the offline (0 peers) no-tick case.
+//
+// Public DOM contract under test:
+//   #chatList .chat-msg(.chat-self) button.chat-receipt[data-state=sent|delivered|read]
+//     data-state=sent|delivered|read, disabled until read, aria-haspopup=dialog,
+//     visible localized label + tick(s), read count at read (e.g. Read 1/2).
+//   #chatReceiptDetails native <dialog> with visible <li> readers (display name
+//     + short UUID), closed by Escape.
+//   #chatList .chat-unread-divider / .conversation-unread sidecar badge.
+// Wire contract: chat-delivery-ack {type,v:1,id} unchanged; chat-read-ack
+// {type,v:1,id} (no display names); those control frames create no unread
+// state, and sender receipt data is never replayed to newcomers.
+// No app internals are called; held ACKs are real ctrl frames released manually
+// through a transport gate, not synthetic MessageEvents.
 
 import { randomBytes } from 'node:crypto';
-import { createChatHarness, enter, send, waitText, until } from './chat-harness.mjs';
+import { createChatHarness, enter, send, waitText, until, sleep } from './chat-harness.mjs';
 
 const TOK = randomBytes(3).toString('hex');
 const t0 = Date.now();
@@ -17,166 +27,324 @@ const assert = (c, m) => { if (!c) throw new Error(m); };
 const log = (stage, msg) => console.log(`[${stage} +${elapsed()}s] ${msg}`);
 const harness = createChatHarness(log);
 
-// Public-DOM receipt snapshot for one bubble identified by its text.
-const bubbleByText = (page, text) => page.evaluate((t) => {
-  const msgs = Array.from(document.querySelectorAll('#chatList .chat-msg'));
-  const msg = msgs.find((m) => (m.querySelector('.chat-text')?.textContent || '') === t);
-  if (!msg) return null;
-  const r = msg.querySelector('.chat-receipt');
-  return {
-    self: msg.classList.contains('chat-self'),
-    state: r ? (r.dataset.state || null) : null,
-    text: r ? (r.textContent || '') : null,
-    title: r ? r.getAttribute('title') : null,
-    i18nKey: r ? r.getAttribute('data-i18n-title') : null,
-    // Any tick-like glyph anywhere in an INCOMING bubble is a violation.
-    tickGlyphs: Array.from(msg.querySelectorAll('*')).filter((el) =>
-      !el.classList.contains('chat-receipt') && /[✓✔]/.test(el.textContent || '') &&
-      !Array.from(el.children).some((c) => /[✓✔]/.test(c.textContent || ''))).length,
-  };
-}, text);
-const waitReceipt = (page, text, state, label, timeout = 30000) => until(async () => {
-  const bubble = await bubbleByText(page, text);
-  return bubble && bubble.state === state ? bubble : null;
-}, label, timeout);
+import {
+  installWireTap, wireFrames, waitHeldAcks, gateState, releaseGate, replayReadAck,
+  closeRoomDetails, waitMemberNames, bubbleByText, waitReceipt, assertExactReceipt,
+  openReceiptDetails, closeReceiptDetails, assertDetails, getLang, langKey, labelFor,
+} from './receipt-harness.mjs';
+
+const waitPeers = (page, want, label, timeout = 30000) => until(() => page.evaluate((n) => {
+  const m = (document.querySelector('#peerCountLabel')?.textContent || '').match(/\d+/);
+  return !!m && Number(m[0]) === n;
+}, want), label, timeout);
+
+const countText = (page, text) => page.evaluate((t) => Array.from(
+  document.querySelectorAll('#chatList .chat-msg .chat-text')
+).filter((el) => (el.textContent || '') === t).length, text);
+
+const unreadSnapshot = (page) => page.evaluate(() => ({
+  badge: document.querySelectorAll('.conversation-unread').length,
+  divider: document.querySelectorAll('#chatList .chat-unread-divider').length,
+}));
+async function assertNoUnread(page, ctx) {
+  const snap = await unreadSnapshot(page);
+  assert(snap.badge === 0 && snap.divider === 0, `${ctx}: unread UI created: ${JSON.stringify(snap)}`);
+}
+
+function assertWirePrivacy(framesByPage, ctx) {
+  const names = [ctx.nameA, ctx.nameB, ctx.nameC];
+  const shorts = [ctx.shortA, ctx.shortB, ctx.shortC];
+  let markerHistorySeen = false;
+  let markerBackHistorySeen = false;
+  for (const [who, frames] of Object.entries(framesByPage)) {
+    for (const { raw, m } of frames) {
+      if (!m || typeof m !== 'object' || typeof m.type !== 'string') continue;
+      if (m.type === 'chat-delivery-ack' || m.type === 'chat-read-ack') {
+        const keys = Object.keys(m).sort().join(',');
+        assert(keys === 'id,type,v', `${who}: ${m.type} payload shape changed: ${JSON.stringify(m)}`);
+        assert(m.v === 1 && typeof m.id === 'string' && m.id.length > 0,
+          `${who}: ${m.type} bad v/id: ${JSON.stringify(m)}`);
+        for (const n of names) assert(!raw.includes(n), `${who}: ${m.type} carried display name ${JSON.stringify(n)}: ${raw}`);
+        for (const s of shorts) assert(!raw.toLowerCase().includes(s.toLowerCase()),
+          `${who}: ${m.type} carried short UUID ${JSON.stringify(s)}: ${raw}`);
+      } else if (m.type === 'chat-message') {
+        for (const k of ['readers', 'recipientCount', 'readBy', 'readAt', 'delivery', 'receipt']) {
+          assert(!(k in m), `${who}: chat-message injected receipt field ${k}: ${raw}`);
+        }
+        if (m.text === ctx.marker) {
+          for (const n of [ctx.nameB, ctx.nameC]) assert(!raw.includes(n), `${who}: marker payload leaked reader name ${JSON.stringify(n)}: ${raw}`);
+          for (const s of [ctx.shortB, ctx.shortC]) assert(!raw.toLowerCase().includes(s.toLowerCase()),
+            `${who}: marker payload leaked reader short UUID ${JSON.stringify(s)}: ${raw}`);
+        }
+        if (m.text === ctx.markerBack) {
+          for (const n of [ctx.nameA, ctx.nameC]) assert(!raw.includes(n), `${who}: reverse payload leaked reader name ${JSON.stringify(n)}: ${raw}`);
+          for (const s of [ctx.shortA, ctx.shortC]) assert(!raw.toLowerCase().includes(s.toLowerCase()),
+            `${who}: reverse payload leaked reader short UUID ${JSON.stringify(s)}: ${raw}`);
+        }
+      } else if (m.type.startsWith('chat-sync')) {
+        for (const n of names) assert(!raw.includes(n), `${who}: ${m.type} carried display name ${JSON.stringify(n)}: ${raw}`);
+        for (const s of shorts) assert(!raw.toLowerCase().includes(s.toLowerCase()),
+          `${who}: ${m.type} carried short UUID ${JSON.stringify(s)}: ${raw}`);
+      } else if (m.type === 'chat-history' && Array.isArray(m.batch)) {
+        for (const rec of m.batch) {
+          if (!rec || typeof rec !== 'object') continue;
+          const isMarker = rec.id === ctx.markerId || rec.text === ctx.marker;
+          const isBack = rec.id === ctx.markerBackId || rec.text === ctx.markerBack;
+          if (!isMarker && !isBack) continue;
+          if (isMarker) markerHistorySeen = true; else markerBackHistorySeen = true;
+          for (const k of ['readers', 'recipientCount', 'readBy', 'readAt', 'delivery']) {
+            assert(!(k in rec), `${who}: replayed record leaked receipt field ${k}: ${JSON.stringify(rec)}`);
+          }
+          const recRaw = JSON.stringify(rec);
+          const blockedNames = isMarker ? [ctx.nameB, ctx.nameC] : [ctx.nameA, ctx.nameC];
+          const blockedShorts = isMarker ? [ctx.shortB, ctx.shortC] : [ctx.shortA, ctx.shortC];
+          for (const n of blockedNames) assert(!recRaw.includes(n), `${who}: replayed record leaked reader name ${JSON.stringify(n)}: ${recRaw}`);
+          for (const s of blockedShorts) assert(!recRaw.toLowerCase().includes(s.toLowerCase()),
+            `${who}: replayed record leaked reader short UUID ${JSON.stringify(s)}: ${recRaw}`);
+        }
+      }
+    }
+  }
+  assert(markerHistorySeen, 'newcomer history replay did not contain the original marker record');
+  assert(markerBackHistorySeen, 'newcomer history replay did not contain the reverse marker record');
+}
 
 let ok = false;
-let a = null, b = null, c = null;
+let a = null, b = null, c = null, d = null;
 try {
   const { relayUrl, baseUrl } = await harness.setup();
   const room = `receipts-${TOK}`;
   const url = (mode) => `${baseUrl}?embed=1#${mode}=${encodeURIComponent(room)}&signal=nostr`;
+  const nameA = `A-${TOK}`, nameB = `B-${TOK}`, nameC = `C-${TOK}`;
 
   a = await harness.createPage(relayUrl);
   b = await harness.createPage(relayUrl);
-  log('launch', 'two peers up');
+  c = await harness.createPage(relayUrl);
+  // Hold ACKs on EVERY peer: B/C for A's message, then A/C for B's reverse
+  // message. A never receives live text until the reverse leg, so its gate is
+  // idle during the first leg.
+  await installWireTap(a.context, { hold: true, roomToken: room });
+  await installWireTap(b.context, { hold: true, roomToken: room });
+  await installWireTap(c.context, { hold: true, roomToken: room });
+  log('launch', 'three Chromium peers up');
 
-  await enter(a.page, url('push'), `A-${TOK}`);
-  const marker = `receipt-${TOK}`;
-  // The DOM shows 'sent' synchronously on send, while the ACK could arrive
-  // before the first probe. Hold the ACK at the RECEIVER's ctrl send boundary
-  // (RTCDataChannel.prototype.send, so both offerer and answerer are covered)
-  // and release it MANUALLY only after the sent assertion.
-  await b.context.addInitScript(() => {
-    if (!location.hash.includes('receipts-')) return;
-    const proto = window.RTCDataChannel && window.RTCDataChannel.prototype;
-    if (!proto || proto.__receiptHeld) return;
-    proto.__receiptHeld = true;
-    const nativeSend = proto.send;
-    proto.send = function patchedSend(data) {
-      let msg; try { msg = typeof data === 'string' ? JSON.parse(data) : null; } catch {}
-      if (this.label === 'ctrl' && msg && msg.type === 'chat-delivery-ack') {
-        const item = { id: msg.id, released: false, err: null };
-        (window.__receiptGate ||= []).push(item);
-        item.release = () => {
-          if (item.released) return;
-          item.released = true;
-          try { nativeSend.call(this, data); } catch (e) { item.err = String(e && e.message || e); }
-        };
-        return undefined;
-      }
-      return nativeSend.call(this, data);
-    };
+  await enter(a.page, url('push'), nameA);
+  await enter(b.page, url('view'), nameB);
+  await enter(c.page, url('view'), nameC);
+  // Setting a display name auto-opens room details; read tracking requires
+  // the message to be actually visible in the active chat, so close it.
+  await closeRoomDetails(a.page);
+  await closeRoomDetails(b.page);
+  await closeRoomDetails(c.page);
+  await waitPeers(a.page, 2, 'A sees two readers');
+  await waitPeers(b.page, 2, 'B sees A and C');
+  await waitPeers(c.page, 2, 'C sees A and B');
+  await waitMemberNames(a.page, [nameB, nameC], 'A resolves both reader display names');
+
+  const uuidOf = (page) => page.evaluate(() => {
+    try { return localStorage.getItem('v_donz_si_identity_uuid_v1') || ''; } catch { return ''; }
   });
-  // Install the hold BEFORE entering B (addInitScript runs on navigation).
-  await enter(b.page, url('view'), `B-${TOK}`);
-  // One connected peer each: presence is the sidecar "n" in the members count.
-  // `until` awaits the probe, so return the evaluate promise itself.
-  const waitOnePeer = (page, label) => until(() => page.evaluate(() =>
-    Number((document.querySelector('#peerCountLabel')?.textContent || '').match(/\d+/)?.[0]) === 1
-  ), label, 30000);
-  await waitOnePeer(a.page, 'A sees B');
-  await waitOnePeer(b.page, 'B sees A');
+  const uuidA = await uuidOf(a.page), uuidB = await uuidOf(b.page), uuidC = await uuidOf(c.page);
+  assert(uuidA.length >= 8 && uuidB.length >= 8 && uuidC.length >= 8,
+    `identity UUIDs missing: ${JSON.stringify({ uuidA, uuidB, uuidC })}`);
+  const shortA = uuidA.slice(0, 8), shortB = uuidB.slice(0, 8), shortC = uuidC.slice(0, 8);
+  const langA0 = await getLang(a.page), langB = await getLang(b.page);
+  log('identity', `short UUIDs A=${shortA} B=${shortB} C=${shortC} lang=${langA0}`);
 
+  const marker = `receipt-${TOK}`;
   await send(a.page, marker);
-  // A's own bubble appears immediately with the single sent tick.
-  const sent = await waitReceipt(a.page, marker, 'sent', 'A shows sent tick', 15000);
-  assert(sent.self === true, 'A bubble is not a self/own bubble');
-  assert(sent.text === '✓', `A sent tick glyph wrong: ${JSON.stringify(sent)}`);
-  assert(sent.i18nKey === 'chat.receipt.sent', `sent tooltip key wrong: ${JSON.stringify(sent)}`);
-  assert(sent.title && sent.title.length > 0, 'sent tooltip has no translated text');
-  log('sent', `A own bubble shows ${sent.text} (title="${sent.title}")`);
+  const markerBubble = await waitReceipt(a.page, marker, 'sent',
+    labelFor(langA0, 'sent'), 'A shows localized sent receipt', 15000);
+  assertExactReceipt(markerBubble, 'sent', labelFor(langA0, 'sent'), false, 'A sent');
+  const markerId = markerBubble.id;
+  assert(markerId && markerId.length > 0, `A sent bubble has no stable chat id: ${JSON.stringify(markerBubble)}`);
+  log('sent', `A shows button.chat-receipt[data-state=sent] "${markerBubble.receipt.text}" (disabled)`);
+  await assertNoUnread(a.page, 'A before ACK release');
 
-  // B receives the message; its ACK is held at the ctrl send boundary.
+  // Both real readers receive LIVE text and queue delivery + read ACKs; both
+  // frames are held before they can reach A.
   await waitText(b.page, marker, 'B receives A message');
-  await until(() => b.page.evaluate(() => (window.__receiptGate || []).length === 1),
-    'B held exactly one ACK', 15000);
-  let ackStatus = await b.page.evaluate(() => (window.__receiptGate || []).map((x) => ({ id: x.id, released: x.released, err: x.err })));
-  assert(ackStatus.length === 1, `expected exactly one ACK, got ${ackStatus.length}`);
-  assert(ackStatus[0].released === false, 'ACK was released before the manual release');
+  await waitText(c.page, marker, 'C receives A message');
+  const heldB = await waitHeldAcks(b.page, markerId, 'B holds delivery + read ACK');
+  const heldC = await waitHeldAcks(c.page, markerId, 'C holds delivery + read ACK');
+  assert(heldB.delivery.length === 1 && heldB.read.length === 1,
+    `B should hold exactly one delivery and one read ACK: ${JSON.stringify([...heldB.delivery, ...heldB.read].map((x) => x.type))}`);
+  assert(heldC.delivery.length === 1 && heldC.read.length === 1,
+    `C should hold exactly one delivery and one read ACK: ${JSON.stringify([...heldC.delivery, ...heldC.read].map((x) => x.type))}`);
+  await assertNoUnread(a.page, 'A after ACK queued');
+  await assertNoUnread(b.page, 'B after ACK queued');
+  await assertNoUnread(c.page, 'C after ACK queued');
 
-  // No unread badge or divider was created by the ACK.
-  const unreadSnapshot = (page) => page.evaluate(() => ({
-    badge: document.querySelectorAll('.conversation-unread').length,
-    divider: document.querySelectorAll('#chatList .chat-unread-divider').length,
-  }));
-  let snap = await unreadSnapshot(a.page);
-  assert(snap.badge === 0 && snap.divider === 0, `A unread UI before ACK delivery: ${JSON.stringify(snap)}`);
+  // Delivery ACKs alone (2 recipients) advance to delivered, never read.
+  await releaseGate(b.page, markerId, ['chat-delivery-ack'], 'B delivery ACK');
+  await releaseGate(c.page, markerId, ['chat-delivery-ack'], 'C delivery ACK');
+  const delivered = await waitReceipt(a.page, marker, 'delivered',
+    labelFor(langA0, 'delivered'), 'A advances to localized delivered after both delivery ACKs', 15000);
+  assertExactReceipt(delivered, 'delivered', labelFor(langA0, 'delivered'), false, 'A delivered');
+  assert(await a.page.locator('#chatReceiptDetails').isHidden(), 'receipt details opened before any read ACK');
+  for (const [who, page] of [['B', b.page], ['C', c.page]]) {
+    const gate = await gateState(page, markerId);
+    assert(gate.find((x) => x.type === 'chat-read-ack')?.released === false,
+      `${who} read ACK was released with delivery ACK`);
+  }
+  log('delivered', `A shows "${delivered.receipt.text}" with both read ACKs still held (delivered alone is not read)`);
 
-  // Manual release AFTER the sent assertion above.
-  log('release', 'releasing the held ACK');
-  await b.page.evaluate(() => { for (const x of window.__receiptGate || []) x.release(); });
-  ackStatus = await until(() => b.page.evaluate(() => {
-    const g = window.__receiptGate || [];
-    return g.length === 1 && g[0].released === true ? g.map((x) => ({ id: x.id, released: x.released, err: x.err })) : null;
-  }), 'B ACK released', 15000);
-  assert(!ackStatus[0].err, `receiver ACK send threw: ${ackStatus[0].err}`);
-  const delivered = await waitReceipt(a.page, marker, 'delivered', 'A advances to delivered tick', 15000);
-  assert(delivered.text === '✓✓', `A delivered tick glyph wrong: ${JSON.stringify(delivered)}`);
-  assert(delivered.i18nKey === 'chat.receipt.delivered', `delivered tooltip key wrong: ${JSON.stringify(delivered)}`);
-  assert(delivered.title && delivered.title.length > 0, 'delivered tooltip has no translated text');
-  log('delivered', `A own bubble advanced to ${delivered.text} (title="${delivered.title}")`);
+  // First reader: read 1/2, clickable button opens details with only B.
+  await releaseGate(b.page, markerId, ['chat-read-ack'], 'B read ACK');
+  const readOne = await waitReceipt(a.page, marker, 'read',
+    labelFor(langA0, 'read', 1, 2), 'A advances to read 1/2 after B read ACK', 15000);
+  assertExactReceipt(readOne, 'read', labelFor(langA0, 'read', 1, 2), true, 'A read 1/2');
+  const gateCAfterB = await gateState(c.page, markerId);
+  assert(gateCAfterB.find((x) => x.type === 'chat-read-ack')?.released === false,
+    'C read ACK escaped before its reader was released');
+  let details = await openReceiptDetails(a.page, marker, 'A');
+  assertDetails(details, [{ name: nameB, short: shortB }], [{ name: nameC, short: shortC }],
+    'A read 1/2 details');
+  log('read1', `A shows "${readOne.receipt.text}"; details lists ${nameB} + ${shortB} only`);
+  await closeReceiptDetails(a.page, 'A read 1/2');
 
-  // B's incoming bubble has NO tick of any kind.
-  const incoming = await bubbleByText(b.page, marker);
-  assert(incoming && incoming.self === false, `B incoming bubble missing: ${JSON.stringify(incoming)}`);
-  assert(incoming.state === null && incoming.text === null && incoming.tickGlyphs === 0,
-    `B incoming bubble must have no receipt: ${JSON.stringify(incoming)}`);
+  // Duplicate read ACK from B is a no-op (same 1/2, no duplicate reader row).
+  await replayReadAck(b.page, markerId, 'duplicate B read ACK');
+  await sleep(800);
+  const afterDup = await bubbleByText(a.page, marker);
+  assertExactReceipt(afterDup, 'read', labelFor(langA0, 'read', 1, 2), true, 'A after duplicate B read ACK');
+  assert((await countText(a.page, marker)) === 1, `duplicate read ACK changed bubble count for ${marker}`);
+  details = await openReceiptDetails(a.page, marker, 'A');
+  assertDetails(details, [{ name: nameB, short: shortB }], [{ name: nameC, short: shortC }],
+    'A details after duplicate B read ACK');
+  await closeReceiptDetails(a.page, 'A after duplicate');
+  log('duplicate', 'replayed B chat-read-ack stayed read 1/2 with a single B row');
 
-  // ACK frames are pure control traffic: no unread badge/divider on either side.
-  snap = await unreadSnapshot(a.page);
-  assert(snap.badge === 0 && snap.divider === 0, `A unread UI after ACK: ${JSON.stringify(snap)}`);
-  snap = await unreadSnapshot(b.page);
-  assert(snap.badge === 0 && snap.divider === 0, `B unread UI after ACK: ${JSON.stringify(snap)}`);
+  // Second reader: read 2/2 and both names/short UUIDs visible in details.
+  await releaseGate(c.page, markerId, ['chat-read-ack'], 'C read ACK');
+  const readTwo = await waitReceipt(a.page, marker, 'read',
+    labelFor(langA0, 'read', 2, 2), 'A advances to read 2/2 after C read ACK', 15000);
+  assertExactReceipt(readTwo, 'read', labelFor(langA0, 'read', 2, 2), true, 'A read 2/2');
+  details = await openReceiptDetails(a.page, marker, 'A');
+  assertDetails(details,
+    [{ name: nameB, short: shortB }, { name: nameC, short: shortC }], [],
+    'A read 2/2 details');
+  log('read2', `A shows "${readTwo.receipt.text}"; details lists both readers with short UUIDs`);
+  await closeReceiptDetails(a.page, 'A read 2/2');
+  await assertNoUnread(a.page, 'A after read ACKs');
+  await assertNoUnread(b.page, 'B after read ACKs');
+  await assertNoUnread(c.page, 'C after read ACKs');
 
-  // Idempotence: a duplicate ACK for the same id must be a no-op (state stays
-  // 'delivered', no new record/badge). Re-release is impossible (resolved
-  // promise), so this is exercised by asserting the single bubble count and
-  // the stable DOM node identity across the transition.
-  const count = await a.page.evaluate((t) => Array.from(document.querySelectorAll('#chatList .chat-msg .chat-text'))
-    .filter((el) => (el.textContent || '') === t).length, marker);
-  assert(count === 1, `expected exactly one own bubble for ${marker}, got ${count}`);
+  // Incoming bubbles on both readers carry NO receipt/tick of any kind.
+  for (const [who, page] of [['B', b.page], ['C', c.page]]) {
+    const incoming = await bubbleByText(page, marker);
+    assert(incoming && incoming.self === false, `${who} incoming bubble missing: ${JSON.stringify(incoming)}`);
+    assert(incoming.receipt === null && incoming.tickGlyphs === 0,
+      `${who} incoming bubble must have no receipt: ${JSON.stringify(incoming)}`);
+  }
 
-  // Reverse direction: B (not gated) sends, A receives. B's bubble goes
-  // delivered via A's ACK; A's incoming bubble has no tick.
+  // Reverse direction: B sends; A and C are held delivery+read so delivered
+  // alone is again separate from read for the Firefox/Chromium path parity.
   const markerBack = `receipt-back-${TOK}`;
   await send(b.page, markerBack);
-  const bDelivered = await waitReceipt(b.page, markerBack, 'delivered', 'B advances to delivered tick', 15000);
-  assert(bDelivered.self === true && bDelivered.text === '✓✓', `B delivered tick wrong: ${JSON.stringify(bDelivered)}`);
-  await waitText(a.page, markerBack, 'A receives B message');
-  const aIncoming = await bubbleByText(a.page, markerBack);
-  assert(aIncoming && aIncoming.self === false && aIncoming.state === null && aIncoming.tickGlyphs === 0,
-    `A incoming bubble must have no receipt: ${JSON.stringify(aIncoming)}`);
+  const backBubble = await waitReceipt(b.page, markerBack, 'sent',
+    labelFor(langB, 'sent'), 'B shows localized sent receipt', 15000);
+  assertExactReceipt(backBubble, 'sent', labelFor(langB, 'sent'), false, 'B reverse sent');
+  const markerBackId = backBubble.id;
+  assert(markerBackId && markerBackId.length > 0, 'B reverse bubble has no stable chat id');
+  await waitText(a.page, markerBack, 'A receives B reverse message');
+  await waitText(c.page, markerBack, 'C receives B reverse message');
+  const heldBackA = await waitHeldAcks(a.page, markerBackId, 'A holds reverse delivery + read ACK');
+  const heldBackC = await waitHeldAcks(c.page, markerBackId, 'C holds reverse delivery + read ACK');
+  assert(heldBackA.delivery.length === 1 && heldBackA.read.length === 1,
+    `A reverse ACK counts wrong: ${JSON.stringify([...heldBackA.delivery, ...heldBackA.read].map((x) => x.type))}`);
+  assert(heldBackC.delivery.length === 1 && heldBackC.read.length === 1,
+    `C reverse ACK counts wrong: ${JSON.stringify([...heldBackC.delivery, ...heldBackC.read].map((x) => x.type))}`);
 
-  // Reload persistence: delivery state survives from local history.
+  await releaseGate(a.page, markerBackId, ['chat-delivery-ack'], 'A reverse delivery ACK');
+  await releaseGate(c.page, markerBackId, ['chat-delivery-ack'], 'C reverse delivery ACK');
+  const backDelivered = await waitReceipt(b.page, markerBack, 'delivered',
+    labelFor(langB, 'delivered'), 'B reverse advances to delivered only', 15000);
+  assertExactReceipt(backDelivered, 'delivered', labelFor(langB, 'delivered'), false, 'B reverse delivered');
+  await releaseGate(a.page, markerBackId, ['chat-read-ack'], 'A reverse read ACK');
+  const backReadOne = await waitReceipt(b.page, markerBack, 'read',
+    labelFor(langB, 'read', 1, 2), 'B reverse advances to read 1/2', 15000);
+  assertExactReceipt(backReadOne, 'read', labelFor(langB, 'read', 1, 2), true, 'B reverse read 1/2');
+  await releaseGate(c.page, markerBackId, ['chat-read-ack'], 'C reverse read ACK');
+  const backReadTwo = await waitReceipt(b.page, markerBack, 'read',
+    labelFor(langB, 'read', 2, 2), 'B reverse advances to read 2/2', 15000);
+  assertExactReceipt(backReadTwo, 'read', labelFor(langB, 'read', 2, 2), true, 'B reverse read 2/2');
+  for (const [who, page] of [['A', a.page], ['C', c.page]]) {
+    const incomingBack = await bubbleByText(page, markerBack);
+    assert(incomingBack && incomingBack.self === false, `${who} reverse incoming bubble missing`);
+    assert(incomingBack.receipt === null && incomingBack.tickGlyphs === 0,
+      `${who} reverse incoming bubble must have no receipt: ${JSON.stringify(incomingBack)}`);
+  }
+  log('reverse', `B reverse reaches "${backReadTwo.receipt.text}"; A/C incoming bubbles tick-less`);
+
+  // Privacy/replay: a newcomer joins AFTER the room has read receipts. Replay
+  // payloads and every other chat payload must carry no reader display names
+  // or sender receipt fields; newcomer receives no receipt and sends no ACK.
+  d = await harness.createPage(relayUrl);
+  await installWireTap(d.context, { hold: false, roomToken: room });
+  await enter(d.page, url('view'));
+  await waitText(d.page, marker, 'newcomer D receives replayed marker', 60000);
+  await waitText(d.page, markerBack, 'newcomer D receives replayed reverse marker', 60000);
+  for (const text of [marker, markerBack]) {
+    const bub = await bubbleByText(d.page, text);
+    assert(bub && bub.self === false && bub.receipt === null && bub.tickGlyphs === 0,
+      `newcomer replay must have no receipt for ${text}: ${JSON.stringify(bub)}`);
+  }
+  const allReceiptsD = await d.page.evaluate(() => document.querySelectorAll('#chatList .chat-receipt').length);
+  assert(allReceiptsD === 0, `newcomer DOM contains ${allReceiptsD} receipt(s) for replayed messages`);
+  const frames = {
+    A: await wireFrames(a.page),
+    B: await wireFrames(b.page),
+    C: await wireFrames(c.page),
+    D: await wireFrames(d.page),
+  };
+  assertWirePrivacy(frames, {
+    nameA, nameB, nameC, shortA, shortB, shortC, marker, markerBack, markerId, markerBackId,
+  });
+  const dAcks = frames.D.map((x) => x.m).filter((m) => m && (m.type === 'chat-delivery-ack' || m.type === 'chat-read-ack') &&
+    (m.id === markerId || m.id === markerBackId));
+  assert(dAcks.length === 0, `newcomer sent ACK(s) for replayed history: ${JSON.stringify(dAcks)}`);
+  log('privacy', 'ACK shapes exact (type,v,id); replayed/chat payloads leak no reader names or receipt fields');
+
+  // Offline: reuse D in a manual room with 0 peers. Own text must have NO tick.
+  await d.page.goto('about:blank');
+  await enter(d.page, `${baseUrl}?embed=1#push=${encodeURIComponent(`receipts-offline-${TOK}`)}&signal=manual`);
+  const markerOffline = `receipt-offline-${TOK}`;
+  await send(d.page, markerOffline);
+  await waitText(d.page, markerOffline, 'D own offline message rendered');
+  const offline = await bubbleByText(d.page, markerOffline);
+  assert(offline && offline.self === true, `offline bubble missing: ${JSON.stringify(offline)}`);
+  assert(offline.receipt === null && offline.tickGlyphs === 0,
+    `offline own message must have NO receipt: ${JSON.stringify(offline)}`);
+  log('offline', 'offline 0-peer own message has no receipt');
+
+  // Localized labels: switch A to the other language; the visible receipt text
+  // must follow (not just a tooltip or internal attribute), and survive reload.
+  const switchedLang = langKey(langA0) === 'en' ? 'zh-CN' : 'en';
+  await a.page.selectOption('#languageSelect', switchedLang);
+  const readTwoSwitched = await waitReceipt(a.page, marker, 'read',
+    labelFor(switchedLang, 'read', 2, 2), `A receipt localized in ${switchedLang}`, 15000);
+  assertExactReceipt(readTwoSwitched, 'read', labelFor(switchedLang, 'read', 2, 2), true,
+    `A read 2/2 (${switchedLang})`);
+  log('i18n', `A visible receipt switches to "${readTwoSwitched.receipt.text}"`);
+
+  // Reload persistence: read state, reader count, and the reader names/short
+  // UUIDs in details survive from local storage.
   await a.page.reload({ waitUntil: 'load' });
   await a.page.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
-  const afterReload = await waitReceipt(a.page, marker, 'delivered', 'A delivered tick survives reload', 30000);
-  assert(afterReload.text === '✓✓', `delivered tick lost on reload: ${JSON.stringify(afterReload)}`);
+  const langRunner = await getLang(a.page);
+  const afterReload = await waitReceipt(a.page, marker, 'read',
+    labelFor(langRunner, 'read', 2, 2), 'A read 2/2 survives reload', 30000);
+  assertExactReceipt(afterReload, 'read', labelFor(langRunner, 'read', 2, 2), true, 'A after reload');
+  assert((await countText(a.page, marker)) === 1, `marker bubble duplicated after reload: ${marker}`);
+  details = await openReceiptDetails(a.page, marker, 'A after reload');
+  assertDetails(details,
+    [{ name: nameB, short: shortB }, { name: nameC, short: shortC }], [],
+    'A reloaded read 2/2 details');
+  await closeReceiptDetails(a.page, 'A after reload');
+  log('reload', `A restores "${afterReload.receipt.text}" with both stored readers after reload`);
 
-  // Offline: a third page joins NO room (0 peers) and sends in its own
-  // manual room. No ACK is possible, so the bubble must carry NO tick.
-  c = await harness.createPage(relayUrl);
-  await enter(c.page, `${baseUrl}?embed=1#push=${encodeURIComponent(`receipts-offline-${TOK}`)}&signal=manual`);
-  const markerOffline = `receipt-offline-${TOK}`;
-  await send(c.page, markerOffline);
-  await waitText(c.page, markerOffline, 'C own offline message rendered');
-  const offline = await bubbleByText(c.page, markerOffline);
-  assert(offline && offline.self === true, `C offline bubble missing: ${JSON.stringify(offline)}`);
-  assert(offline.state === null && offline.text === null && offline.tickGlyphs === 0,
-    `offline message must have NO tick: ${JSON.stringify(offline)}`);
-
-  log('result', 'PASS sent → delivered, reverse direction, reload persistence, offline no tick, no ACK-created unread');
+  log('result', 'PASS sent→delivered→read with 2 readers, delivered≠read, duplicate safe, Escape details, reload persistence, localized labels, reverse direction, replay privacy, offline no tick');
   ok = true;
 } catch (e) {
   console.error('FAIL', e && (e.stack || e.message || e));
@@ -185,23 +353,34 @@ try {
     const snap = async (label, p) => {
       if (!p || !p.page) return { label, error: 'page unavailable' };
       try {
-        return await p.page.evaluate(() => ({
-          messages: Array.from(document.querySelectorAll('#chatList .chat-msg')).map((m) => ({
-            self: m.classList.contains('chat-self'),
-            text: m.querySelector('.chat-text')?.textContent || '',
-            receipt: (() => {
-              const r = m.querySelector('.chat-receipt');
-              return r ? { state: r.dataset.state, text: r.textContent, title: r.getAttribute('title') } : null;
-            })(),
-          })),
-          badges: document.querySelectorAll('.conversation-unread').length,
-          dividers: document.querySelectorAll('#chatList .chat-unread-divider').length,
-          gate: (window.__receiptGate || []).map((x) => ({ id: x.id, released: x.released, err: x.err })),
-        }));
-      } catch (err) { return { label, error: String(err && err.message || err) }; }
+        return await p.page.evaluate(() => {
+          const d = document.querySelector('#chatReceiptDetails');
+          return {
+            messages: Array.from(document.querySelectorAll('#chatList .chat-msg')).map((m) => ({
+              id: m.getAttribute('data-chat-id'),
+              self: m.classList.contains('chat-self'),
+              text: m.querySelector('.chat-text')?.textContent || '',
+              receipt: (() => {
+                const r = m.querySelector('.chat-receipt');
+                return r ? {
+                  tag: r.tagName.toLowerCase(), state: r.dataset.state, text: r.textContent,
+                  disabled: 'disabled' in r ? r.disabled : null, ariaHaspopup: r.getAttribute('aria-haspopup'),
+                } : null;
+              })(),
+            })),
+            details: d ? { open: d.tagName === 'DIALOG' ? d.open : true, items: Array.from(d.querySelectorAll('li')).map((li) => li.innerText) } : null,
+            badges: document.querySelectorAll('.conversation-unread').length,
+            dividers: document.querySelectorAll('#chatList .chat-unread-divider').length,
+            gate: (window.__receiptGate || []).map((x) => ({ type: x.type, id: x.id, released: x.released, err: x.error })),
+          };
+        });
+      } catch (err) { return { label, error: String((err && err.message) || err) }; }
     };
-    console.error('RECEIPT-EVIDENCE ' + JSON.stringify({ error: String(e && e.message || e), a: await snap('A', a), b: await snap('B', b) }));
-  } catch (diagErr) { console.error('RECEIPT-EVIDENCE-ERROR ' + String(diagErr && diagErr.message || diagErr)); }
+    console.error('RECEIPT-EVIDENCE ' + JSON.stringify({
+      error: String((e && e.message) || e),
+      a: await snap('A', a), b: await snap('B', b), c: await snap('C', c), d: await snap('D', d),
+    }));
+  } catch (diagErr) { console.error('RECEIPT-EVIDENCE-ERROR ' + String((diagErr && diagErr.message) || diagErr)); }
 } finally {
   await harness.teardown();
 }

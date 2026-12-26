@@ -8,9 +8,11 @@
 //   #chatPinnedBanner(.hidden) .chat-pinned-text / #chatUnpinBtn, .chat-msg.chat-pinned
 //   #chatTypingIndicator(.hidden)
 //   #chatContextMenu [data-chat-action]
+//   .chat-file progress.chat-file-progress[max="100"] + [data-chat-file-status]
 // No app internals are called; no synthetic MessageEvents are dispatched.
 
-import { randomBytes } from 'node:crypto';
+import { randomBytes, createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { createChatHarness, enter, openRoomDetails, send, waitText, until, sleep } from './chat-harness.mjs';
 
 const TOK = randomBytes(3).toString('hex');
@@ -323,6 +325,78 @@ try {
   assert(copiedFile.includes(attachName), `filename missing from clipboard: ${JSON.stringify(copiedFile)}`);
   await b.page.keyboard.press('Escape');
   await until(() => b.page.evaluate(() => !document.querySelector('#chatList.chat-selecting')), 'selection cancelled after attachment');
+
+  // ---- Real multi-chunk chat attachment upload: a native determinate
+  // <progress class="chat-file-progress" max="100"> must show genuine
+  // intermediate values (not only 0/100), [data-chat-file-status] must update
+  // while bytes move, both cards must settle to Done, and the receiver's real
+  // download must contain the exact sent bytes. Loopback is fast, so pace
+  // ONLY this test's real Blob.slice chunk reads; production UI is untouched.
+  const progressName = `progress-${TOK}.bin`;
+  const progressBytes = randomBytes(4 * 1024 * 1024); // 64 chunks of 64 KiB
+  const progressHash = createHash('sha256').update(progressBytes).digest('hex');
+  const fileCard = (page) => page.locator('#chatList .chat-file').filter({ hasText: progressName });
+  await a.page.evaluate((name) => {
+    const original = Blob.prototype.arrayBuffer;
+    const slice = File.prototype.slice;
+    const chunks = new WeakSet();
+    const samples = new Map();
+    File.prototype.slice = function (...args) {
+      const blob = slice.apply(this, args);
+      if (this.name === name && blob.size <= 65536) chunks.add(blob);
+      return blob;
+    };
+    Blob.prototype.arrayBuffer = async function () {
+      if (chunks.has(this)) await new Promise((resolve) => setTimeout(resolve, 50));
+      return original.call(this);
+    };
+    let frame;
+    const sample = () => {
+      const progress = document.querySelector('#chatList .chat-self progress.chat-file-progress:not([hidden])');
+      if (progress && progress.getClientRects().length && progress.closest('.chat-file').textContent.includes(name)) {
+        samples.set(progress.value, {
+          max: progress.max,
+          text: progress.closest('.chat-file').querySelector('[data-chat-file-status]').innerText,
+        });
+      }
+      frame = requestAnimationFrame(sample);
+    };
+    sample();
+    window.finishProgressCapture = () => {
+      cancelAnimationFrame(frame);
+      delete File.prototype.slice;
+      Blob.prototype.arrayBuffer = original;
+      delete window.finishProgressCapture;
+      return [...samples];
+    };
+  }, progressName);
+  let samples;
+  try {
+    await a.page.setInputFiles('#chatFileInput', {
+      name: progressName, mimeType: 'application/octet-stream', buffer: progressBytes,
+    });
+    for (const page of [a.page, b.page]) {
+      const card = fileCard(page);
+      await card.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 30000 });
+      const done = await page.evaluate(() => window.VDonzI18n.t('file.tx.done'));
+      assert(await card.locator('[data-chat-file-status]').innerText() === done, 'attachment did not finish');
+      assert(await card.locator('progress.chat-file-progress').isHidden(), 'progress visible after completion');
+    }
+  } finally {
+    samples = await a.page.evaluate(() => window.finishProgressCapture());
+  }
+  const intermediate = samples.filter(([value]) => value > 0 && value < 100);
+  assert(intermediate.length >= 2, `expected multiple intermediate percentages: ${JSON.stringify(samples)}`);
+  for (const [value, { max, text }] of intermediate) {
+    assert(max === 100 && text.includes(`${value}%`) && text.includes('/s'), `progress mismatch: ${value}/${max} ${text}`);
+  }
+  const [download] = await Promise.all([
+    b.page.waitForEvent('download'), fileCard(b.page).locator('[data-chat-dl]').click(),
+  ]);
+  assert(download.suggestedFilename() === progressName, 'downloaded filename mismatch');
+  const downloaded = await readFile(await download.path());
+  assert(downloaded.length === progressBytes.length, 'downloaded attachment length mismatch');
+  assert(createHash('sha256').update(downloaded).digest('hex') === progressHash, 'downloaded attachment bytes differ');
 
   // ---- Shared content: B's drawer lists the RECEIVED attachment and a link
   // message. File search; jump closes the drawer; links search; real-clipboard
@@ -661,7 +735,7 @@ try {
   // No uncaught page errors anywhere in this run, including the touch page.
   for (const p of [a, b, touch]) assert(p.pageErrors.length === 0, `page errors: ${JSON.stringify(p.pageErrors)}`);
 
-  log('result', 'PASS reactions sync, edit sync + marker, local pin survives reload then unpins, typing appears/hides, edit only on own; multi-select enter/toggle/Escape+draft, timeline-order copy, confirm cancel/accept local delete without resurrection, attachment toggles without download and copies its name; mobile picker in viewport with 36px options, night selection geometry');
+  log('result', 'PASS reactions sync, edit sync + marker, local pin survives reload then unpins, typing appears/hides, edit only on own; multi-select enter/toggle/Escape+draft, timeline-order copy, confirm cancel/accept local delete without resurrection, attachment toggles without download and copies its name; real multi-chunk upload shows intermediate progress/status updates and settles Done with exact receiver download bytes; mobile picker in viewport with 36px options, night selection geometry');
   ok = true;
 } catch (e) {
   console.error('FAIL', e && (e.stack || e.message || e));

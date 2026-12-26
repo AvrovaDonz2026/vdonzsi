@@ -103,6 +103,7 @@ import {
         LEAVE: 'vds-room-leave',     // frame -> parent: room session ended itself
         VISIBLE: 'vds-room-visible', // parent -> frame: { visible }
         READ: 'vds-room-read',       // parent -> frame: clear accumulated unread
+        COVERED: 'vds-room-covered', // parent -> frame: { covered } mobile sidebar overlays the frame
       };
       // ?embed=1 runs the engine as a shell-owned room frame: no shell of its
       // own (recursion is structurally impossible), parent-owned lists and
@@ -408,6 +409,7 @@ import {
         chatFileInput: $('chatFileInput'),
         chatClearBtn: $('chatClearBtn'),
         chatContextMenu: $('chatContextMenu'),
+        chatReceiptDetails: $('chatReceiptDetails'),
         chatSelectionBar: $('chatSelectionBar'),
         chatSelectionCount: $('chatSelectionCount'),
         chatSelectionCopy: $('chatSelectionCopy'),
@@ -1888,6 +1890,7 @@ import {
         if (!session || (expectedSession && session !== expectedSession)) return;
         session.detached = true;
         state.peers.delete(remotePeerId);
+        dropChatReadForSession(session);
         updateAutoFallback(state.runId);
         if (state.manualAnswer?.session === session) state.manualAnswer = null;
         if (state.manualPublishedAnswer?.session === session) state.manualPublishedAnswer = null;
@@ -2398,8 +2401,8 @@ import {
             }
           } else if (msg.type === 'chat-message') {
             handleChatMessage(session, msg);
-          } else if (msg.type === 'chat-delivery-ack') {
-            handleChatDeliveryAck(session, msg);
+          } else if (msg.type === 'chat-delivery-ack' || msg.type === 'chat-read-ack') {
+            handleChatReceipt(session, msg);
           } else if (msg.type === 'chat-typing') {
             handleChatTyping(session, msg);
           } else if (msg.type === 'chat-reaction') {
@@ -3988,6 +3991,13 @@ import {
             if (!dc || dc.readyState !== 'open') { failRecipient(r); break; }
           }
         }
+        // Every chunk is dispatched. Until the receiver's done-ack (legacy
+        // recipients without a receipt finish immediately below) the panel
+        // and card show "waiting for confirmation" instead of a live bar.
+        if (ready.some((r) => !r.failed)) {
+          tObj.confirming = true;
+          scheduleTransferProgress(tObj);
+        }
         const doneMsg = JSON.stringify({ type: 'file-done', seq: tObj.seq, id: tObj.id });
         ready.forEach((r) => {
           if (r.failed) return;
@@ -4031,6 +4041,7 @@ import {
         const chatBlob = tObj.chat && tObj.chatAid && tObj.chatCtx ? tObj.file : null;
         const deliveredToAny = ready.some((r) => !r.failed);
         tObj.file = null;
+        tObj.confirming = false;
         if (!deliveredToAny) {
           tObj.failed = true;
           renderTransfers();
@@ -4060,9 +4071,8 @@ import {
       //                   file:{name,size,mime}|null, replyTo:id}
       //                   (transferId is receiver-local, never sent; replyTo is the
       //                   original stable record id, never quoted text)
-      //   chat-delivery-ack {type, v:1, id}  receiver → sender, for LIVE text only
-      //                   (control frame: delivered = at least one ACK, not read;
-      //                   never a chat record, badge, divider or unread state)
+      //   chat-delivery-ack / chat-read-ack {type, v:1, id}  live text only;
+      //                   sent directly to the author, never into history replay.
       //   chat-typing    {type, v:1, from, on:boolean}  transient, no record/unread
       //   chat-reaction  {type, v:1, from, id, emoji, op:'add'|'remove'}  synced toggle
       //   chat-edit      {type, v:1, from, id, text, ts}  synced text edit (author only)
@@ -4276,6 +4286,12 @@ import {
       function renderChatMessages() {
         const list = els.chatList;
         if (!list) return;
+        const dialog = els.chatReceiptDetails;
+        if (dialog.open) {
+          const rec = chatRecordById(dialog.dataset.recordId);
+          if (rec?.readers?.length) renderReceiptDetails(rec);
+          else dialog.close();
+        }
         // Preserve the reader's position when they are reading older messages:
         // anchor by distance from the bottom, which is stable across a full
         // re-render (append, trim or locale switch). Only auto-follow when the
@@ -4315,6 +4331,7 @@ import {
         hideChatScrollDate();
         updateChatJump();
         notifyRoomSharedChanged();
+        refreshChatReadTracking();
       }
       // Latest-message summary for the shell sidebar: the latest record's text
       // (or file name), truncated, never the full record. It READS current
@@ -4537,6 +4554,7 @@ import {
         } else if (focus && els.chatSearchInput) {
           els.chatSearchInput.focus({ preventScroll: true });
         }
+        scheduleChatReadRefresh();
         return next;
       }
       function chatSearchSelectedNode() {
@@ -4622,6 +4640,7 @@ import {
           if (!ui.mediaHidden && state.roomUi.mediaVisible) { ui.mediaHidden = true; setMediaVisible(false); }
           refreshChatSearch(true);
           if (focus && els.chatSearchInput) { els.chatSearchInput.focus(); els.chatSearchInput.select(); }
+          scheduleChatReadRefresh();
           return;
         }
         ui.open = false;
@@ -4636,6 +4655,7 @@ import {
           ui.mediaHidden = false;
         }
         if (focus && els.chatSearchBtn) els.chatSearchBtn.focus();
+        scheduleChatReadRefresh();
       }
       // Chat authors always resolve to the human display ID (never the raw
       // UUID). Records carry the sender's ID at send time; a record stored
@@ -4668,11 +4688,6 @@ import {
         const d = new Date(rec.ts || Date.now());
         timeEl.textContent = Number.isFinite(d.getTime()) ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
         head.appendChild(nameEl); head.appendChild(timeEl);
-        // Delivery ticks exist ONLY for own live text that reached at least
-        // one peer: file records, offline/local-only sends and legacy records
-        // without a known state (sent|delivered) stay tick-less. Updated IN
-        // PLACE when a live ACK arrives — never a bubble re-render.
-        if (chatReceiptEligible(rec)) head.appendChild(chatReceiptNode(rec));
         if (rec.edited === true) head.appendChild(chatEditedMarker());
         const del = document.createElement('button');
         del.type = 'button';
@@ -4719,12 +4734,18 @@ import {
           const status = document.createElement('span');
           status.className = 'chat-file-status';
           status.dataset.chatFileStatus = rec.file.transferId;
+          const progress = document.createElement('progress');
+          progress.className = 'chat-file-progress';
+          progress.setAttribute('max', '100');
+          progress.setAttribute('value', '0');
+          progress.hidden = true;
+          progress.setAttribute('aria-label', t('chat.file.progress.aria', { name: rec.file.name }));
           const btn = document.createElement('button');
           btn.type = 'button';
           btn.className = 'btn btn-sm hidden';
           btn.dataset.chatDl = rec.file.transferId;
           btn.textContent = t('chat.download');
-          row.appendChild(meta); row.appendChild(status); row.appendChild(btn);
+          row.appendChild(meta); row.appendChild(progress); row.appendChild(status); row.appendChild(btn);
           wrap.appendChild(row);
         }
         // Reactions host is always present inside the bubble; hidden when empty.
@@ -4750,6 +4771,7 @@ import {
         reactBtn.title = t('chat.react');
         reactBtn.textContent = '☺';
         head.insertBefore(reactBtn, replyBtn);
+        if (chatReceiptEligible(rec)) renderChatReceipt(wrap, rec);
         return wrap;
       }
       // Chat-file card state. Two independent truths:
@@ -4764,34 +4786,68 @@ import {
       // deleted/cleared (or a room switch) during the read is never revived.
       function refreshChatFileCards() {
         if (!els.chatList) return;
-        document.querySelectorAll('[data-chat-file-status]').forEach((el) => {
+        els.chatList.querySelectorAll('[data-chat-file-status]').forEach((el) => {
           const tid = el.getAttribute('data-chat-file-status');
           const item = tid ? state.transfers.get(tid) : null;
-          const btn = el.parentElement ? el.parentElement.querySelector('[data-chat-dl]') : null;
-          if (item && item.blobUrl) {
-            el.textContent = t('file.tx.done');
-            btn?.classList.remove('hidden');
-            return;
-          }
-          if (item && !item.done && !item.failed) {
-            // Bytes are still arriving (live send/receive or a replay
-            // placeholder): show that transfer's progress, not storage state.
-            const done = item.dir === 'send' ? item.sent : item.received;
-            const pct = item.size > 0 ? Math.min(100, Math.round((done / item.size) * 100)) : 100;
-            el.textContent = pct + '%';
-            if (btn) btn.classList.add('hidden');
-            return;
+          const row = el.parentElement;
+          const btn = row ? row.querySelector('[data-chat-dl]') : null;
+          const progress = row ? row.querySelector('progress.chat-file-progress') : null;
+          if (item) {
+            const itemState = transferState(item);
+            paintChatFileRow(row, item);
+            if (itemState === 'active' || itemState === 'confirming' || itemState === 'waiting') {
+              btn?.classList.add('hidden');
+              return;
+            }
+            if (itemState === 'done' && item.blobUrl) {
+              el.textContent = t('file.tx.done');
+              el.dataset.state = 'done';
+              btn?.classList.remove('hidden');
+              return;
+            }
+            if (itemState === 'failed') {
+              // Failed stays failed; only the sender's own durable copy (if
+              // one exists) may still offer a download.
+              const recFailed = tid && state.chatRecords.find((record) => record.file?.transferId === tid);
+              const ctxFailed = state.chatRoomCtx;
+              if (el.dataset.probed === tid) {
+                btn?.classList.toggle('hidden', el.dataset.downloadAvailable !== '1');
+                return;
+              }
+              btn?.classList.add('hidden');
+              delete el.dataset.downloadAvailable;
+              if (!ctxFailed || !recFailed?.file.aid || state.chatRestoreFailed.has(tid)) return;
+              el.dataset.probed = tid;
+              hasChatAttachmentBytes(ctxFailed, recFailed.file.aid).then((exists) => {
+                if (!el.isConnected || state.chatRoomCtx !== ctxFailed || el.dataset.chatFileStatus !== tid ||
+                    (state.transfers.get(tid) || null) !== item || recFailed.file.transferId !== tid) return;
+                if (state.chatRecords.find((record) => record.file?.transferId === tid) !== recFailed) return;
+                if (state.chatRestoreFailed.has(tid)) return;
+                if (exists) {
+                  el.dataset.downloadAvailable = '1';
+                  btn?.classList.remove('hidden');
+                }
+              });
+              return;
+            }
+          } else if (progress) {
+            progress.hidden = true;
+            if (row) row.removeAttribute('data-transfer-state');
           }
           const rec = tid && state.chatRecords.find((record) => record.file?.transferId === tid);
           const ctx = state.chatRoomCtx;
           if (!ctx || !rec?.file.aid || state.chatRestoreFailed.has(tid)) {
             el.textContent = t('chat.file.unavailable');
+            el.dataset.state = 'unavailable';
+            if (progress) progress.hidden = true;
             btn?.classList.add('hidden');
             return;
           }
           if (el.dataset.probed === tid) return;
           el.dataset.probed = tid;
           el.textContent = t('chat.history.loading');
+          el.dataset.state = 'loading';
+          if (progress) progress.hidden = true;
           btn?.classList.add('hidden');
           hasChatAttachmentBytes(ctx, rec.file.aid).then((exists) => {
             if (!el.isConnected || state.chatRoomCtx !== ctx || el.dataset.chatFileStatus !== tid ||
@@ -4801,6 +4857,7 @@ import {
             if (state.chatRecords.find((record) => record.file?.transferId === tid) !== rec) return;
             if (state.chatRestoreFailed.has(tid)) return;
             el.textContent = t(exists ? 'file.tx.done' : 'chat.file.unavailable');
+            el.dataset.state = exists ? 'done' : 'unavailable';
             btn?.classList.toggle('hidden', !exists);
           });
         });
@@ -4992,7 +5049,9 @@ import {
           const dropped = state.chatRecords.shift();
           if (!dropped) break;
           state.chatSeen.delete(dropped.id);
+          untrackChatReadRecord(dropped);
           if (dropped.id === state.roomUi.chatPinnedId) pinnedEvicted = true;
+          if (els.chatReceiptDetails.dataset.recordId === dropped.id) els.chatReceiptDetails.close();
           const node = list ? list.querySelector('[data-chat-id="' + CSS.escape(dropped.id) + '"]') : null;
           if (node) {
             const orphanDivider = node.previousElementSibling && node.previousElementSibling.classList.contains('chat-date-divider')
@@ -5142,20 +5201,113 @@ import {
           if (typeof msg.text !== 'string' || Array.from(msg.text).length > CHAT_TEXT_MAX_CODEPOINTS) return;
           if (typeof msg.name !== 'string' || Array.from(msg.name).length > CHAT_NAME_MAX_CODEPOINTS) return;
           if (!Number.isSafeInteger(msg.ts) || msg.ts <= 0) return;
-          appendChatRecord({
+          const rec = {
             id: msg.id, from: msg.from, fromShort: chatPeerShort(msg.from),
             name: sanitizeChatName(msg.name), text: sanitizeChatText(msg.text),
             ts: msg.ts, kind: 'text', file: null, replyTo: sanitizeChatReplyTo(msg.replyTo),
             mine: false, read: false,
-          });
+          };
+          const added = appendChatRecord(rec);
           // ACK the LIVE text only (history replay never reaches this handler;
           // own messages were rejected above). Pure control traffic: no
           // record, badge, divider or unread state is created by this frame.
           if (session.dcCtrl && session.dcCtrl.readyState === 'open') {
             try { session.dcCtrl.send(JSON.stringify({ type: 'chat-delivery-ack', v: 1, id: msg.id })); } catch (_) {}
+            if (added) trackChatRead(rec, session);
           }
         } catch (_) {}
       }
+
+      // Only fresh live text reaches trackChatRead. appendChatRecord already
+      // deduplicates by id, so removing the pending entry consumes its ACK.
+      const chatReadPending = new Map();
+      let chatReadShellCovered = false;
+      let chatReadRefreshRaf = 0;
+      const chatReadObserver = new IntersectionObserver((entries) => {
+        if (entries.some((e) => e.isIntersecting)) scheduleChatReadRefresh();
+      }, { threshold: [0, 0.5] });
+
+      function observeChatRead(entry, bubble) {
+        if (entry.node) chatReadObserver.unobserve(entry.node);
+        entry.node = bubble.querySelector('.chat-text');
+        chatReadObserver.observe(entry.node);
+      }
+      function trackChatRead(rec, session) {
+        const entry = { session, rec, node: null };
+        chatReadPending.set(rec.id, entry);
+        observeChatRead(entry, els.chatList.lastElementChild);
+      }
+      function untrackChatReadRecord(rec) {
+        const entry = chatReadPending.get(rec.id);
+        if (!entry) return;
+        chatReadObserver.unobserve(entry.node);
+        chatReadPending.delete(rec.id);
+      }
+      function dropChatReadForSession(session) {
+        for (const entry of chatReadPending.values()) {
+          if (entry.session === session) untrackChatReadRecord(entry.rec);
+        }
+      }
+      function resetChatReadTracking() {
+        chatReadObserver.disconnect();
+        chatReadPending.clear();
+        cancelAnimationFrame(chatReadRefreshRaf);
+        chatReadRefreshRaf = 0;
+        chatReadShellCovered = false;
+      }
+      // A complete timeline render replaces every node and may remove records.
+      // Wait for scroll restoration (notably the first-unread jump) before ACK.
+      function refreshChatReadTracking() {
+        if (!chatReadPending.size) return;
+        for (const { rec } of chatReadPending.values()) {
+          if (!state.chatSeen.has(rec.id)) untrackChatReadRecord(rec);
+        }
+        for (const bubble of els.chatList.children) {
+          const entry = chatReadPending.get(bubble.dataset.chatId);
+          if (entry) observeChatRead(entry, bubble);
+        }
+        scheduleChatReadRefresh();
+      }
+      function scheduleChatReadRefresh() {
+        if (!chatReadPending.size || chatReadRefreshRaf) return;
+        chatReadRefreshRaf = requestAnimationFrame(() => {
+          chatReadRefreshRaf = 0;
+          flushChatRead(false);
+        });
+      }
+      function flushChatRead(explicit) {
+        if (!chatReadPending.size) return;
+        let top, bottom;
+        if (!explicit) {
+          if (document.visibilityState !== 'visible' || !state.roomUi.shellVisible || chatReadShellCovered ||
+              els.chatColumn.inert || !els.chatSearchResults.classList.contains('hidden') ||
+              document.querySelector('dialog[open]') || document.body.classList.contains('obs-clean')) return;
+          // The actual frame can be hidden before its visibility message arrives.
+          if (embedFramed && window.frameElement?.getAttribute('aria-hidden') === 'true') return;
+          const list = els.chatList.getBoundingClientRect();
+          top = Math.max(0, list.top);
+          bottom = Math.min(innerHeight, list.bottom);
+          if (bottom <= top) return;
+        }
+        for (const { rec, session, node } of chatReadPending.values()) {
+          if (!explicit) {
+            const rect = node.getBoundingClientRect();
+            const start = Math.max(top, rect.top), end = Math.min(bottom, rect.bottom);
+            // Half of the text, or half of the viewport for very tall messages.
+            if (!rect.height || end - start < Math.min(rect.height, bottom - top) / 2) continue;
+            const x = rect.left + rect.width / 2, y = (start + end) / 2;
+            if (!node.contains(document.elementFromPoint(x, y))) continue;
+          }
+          untrackChatReadRecord(rec);
+          if (!chatEnhancementFrameCurrent(session) || session.dcCtrl?.readyState !== 'open') continue;
+          try { session.dcCtrl.send(JSON.stringify({ type: 'chat-read-ack', v: 1, id: rec.id })); } catch (_) {}
+        }
+      }
+      document.addEventListener('visibilitychange', scheduleChatReadRefresh);
+      document.addEventListener('fullscreenchange', scheduleChatReadRefresh);
+      document.addEventListener('close', scheduleChatReadRefresh, true);
+      window.addEventListener('pageshow', scheduleChatReadRefresh);
+      window.addEventListener('resize', scheduleChatReadRefresh, { passive: true });
 
       // ---------- history replay to a newly connected peer ----------
       // Existing members hold a durable 48h local copy (IndexedDB). A
@@ -5348,8 +5500,11 @@ import {
             const batches = [];
             let batch = [];
             let bytes2 = 0;
-            for (const r of all) {
-              const enc = new TextEncoder().encode(JSON.stringify(r));
+            // The donor's private receipts must never reach a newcomer.
+            const encoder = new TextEncoder();
+            for (const { id, from, fromShort, name, text, ts, kind, file, replyTo, reactions, edited } of all) {
+              const r = { id, from, fromShort, name, text, ts, kind, file, replyTo, reactions, edited };
+              const enc = encoder.encode(JSON.stringify(r));
               if (enc.length > CHAT_SYNC_BATCH_MAX_BYTES) continue; // malformed/oversized guard
               if (batch.length && (batch.length + 1 > CHAT_SYNC_BATCH_MAX_RECORDS || bytes2 + enc.length > CHAT_SYNC_BATCH_MAX_BYTES)) {
                 batches.push(batch); batch = []; bytes2 = 0;
@@ -6167,6 +6322,8 @@ import {
           return;
         }
         receipt.stage = 'done';
+        tObj.confirming = true;
+        scheduleTransferProgress(tObj);
         // Historical replay may wait for the receiver's bounded IDB commit
         // before it ACKs; the live 30-second confirmation bound is too short
         // for a large retained attachment. The replay deadline still bounds it.
@@ -6188,70 +6345,85 @@ import {
       }
 
       // ---------- sending ----------
-      // Delivery ticks are local-only state for own live TEXT successfully
-      // handed to at least one peer. 'delivered' means at least one recipient
-      // ACKed — it never means read.
+      // A receipt belongs to the author's local copy. Keep the original audience
+      // fixed: peers arriving later cannot claim to have read a replayed copy.
       function chatReceiptEligible(rec) {
-        return !!(rec && rec.mine === true && rec.kind === 'text' &&
-          (rec.delivery === 'sent' || rec.delivery === 'delivered'));
+        return rec.mine && rec.kind === 'text' && (rec.delivery === 'sent' || rec.delivery === 'delivered');
       }
-      function setChatReceipt(node, delivery) {
-        const delivered = delivery === 'delivered';
-        const key = delivered ? 'chat.receipt.delivered' : 'chat.receipt.sent';
-        node.textContent = delivered ? '✓✓' : '✓';
-        node.dataset.state = delivered ? 'delivered' : 'sent';
-        node.setAttribute('data-i18n-title', key);
-        node.title = t(key);
+      function readCountLabel(rec) {
+        return t('chat.receipt.read', { n: rec.readers.length, total: rec.recipientCount });
       }
-      function chatReceiptNode(rec) {
-        const node = document.createElement('span');
-        node.className = 'chat-receipt';
-        setChatReceipt(node, rec.delivery);
-        return node;
-      }
-      // In-place single-node refresh (no bubble re-render, no scroll jump):
-      // creates the tick after a successful live send, advances it on ACK.
-      function refreshChatReceipt(rec) {
-        const list = els.chatList;
-        const msg = list ? list.querySelector('[data-chat-id="' + CSS.escape(rec.id) + '"]') : null;
-        const head = msg ? msg.querySelector('.chat-head') : null;
-        if (!head) return;
-        let node = head.querySelector('.chat-receipt');
-        if (!node) {
-          node = chatReceiptNode(rec);
-          const timeEl = head.querySelector('.chat-time');
-          if (timeEl) timeEl.after(node); else head.appendChild(node);
-        } else {
-          setChatReceipt(node, rec.delivery);
+      function renderChatReceipt(msg, rec) {
+        let button = msg.querySelector('.chat-receipt');
+        if (!button) {
+          const stamp = document.createElement('div');
+          stamp.className = 'chat-stamp';
+          button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'chat-receipt';
+          stamp.append(msg.querySelector('.chat-time'), button);
+          msg.appendChild(stamp);
+        }
+        const read = !!rec.readers?.length;
+        button.dataset.state = read ? 'read' : rec.delivery;
+        button.disabled = !read;
+        const label = read ? readCountLabel(rec) : t('chat.receipt.' + rec.delivery);
+        button.textContent = (rec.delivery === 'sent' ? '✓ ' : '✓✓ ') + label;
+        button.title = read ? t('chat.receipt.details') : label;
+        if (read) {
+          button.setAttribute('aria-haspopup', 'dialog');
+          button.setAttribute('aria-label', label + ' · ' + button.title);
         }
       }
-      // Sender side: only a known own live-text record advances, and only
-      // from 'sent' → 'delivered' (idempotent: duplicates, unknown ids and
-      // late ACKs for deleted/cleared/evicted records are ignored). The
-      // transient eligibility list holds lightweight peer ids only (never
-      // session objects, never persisted) and lives on the bounded record.
-      function handleChatDeliveryAck(session, msg) {
-        try {
-          if (!session || !msg || !isCurrentPeerSession(session)) return;
-          if (msg.v !== 1 || typeof msg.id !== 'string' || !msg.id || msg.id.length > 80) return;
-          const rec = state.chatRecords.find((r) => r && r.id === msg.id && r.mine && r.kind === 'text');
-          if (!rec || rec.delivery !== 'sent') return;
-          // Current-room guard: the record must belong to this room epoch and
-          // the ACK must come from a peer the live send actually reached.
-          if (rec._deliveryEpoch !== state.roomEpoch) return;
-          if (!Array.isArray(rec._deliveryPeers) || !rec._deliveryPeers.includes(session.remotePeerId)) return;
-          rec.delivery = 'delivered';
-          delete rec._deliveryPeers;
-          delete rec._deliveryEpoch;
-          refreshChatReceipt(rec);
-          // Same immediate snapshot write live sends use: delivered survives
-          // reload with no extra pending tracker.
-          persistChatRecordForSend();
-        } catch (_) {}
+      function renderReceiptDetails(rec) {
+        const dialog = els.chatReceiptDetails;
+        dialog.querySelector('h2').textContent = readCountLabel(rec);
+        const list = dialog.querySelector('ul');
+        list.replaceChildren();
+        for (const reader of rec.readers) {
+          const row = document.createElement('li');
+          const name = document.createElement('strong');
+          const id = shortPeerId(reader.id);
+          name.textContent = reader.name || id;
+          const detail = document.createElement('small');
+          detail.textContent = (reader.name ? id + ' · ' : '') + formatSavedRoomTime(reader.at);
+          row.append(name, detail);
+          list.appendChild(row);
+        }
+      }
+      function refreshChatReceipt(rec) {
+        const msg = els.chatList.querySelector(`[data-chat-id="${CSS.escape(rec.id)}"]`);
+        if (msg) renderChatReceipt(msg, rec);
+        const dialog = els.chatReceiptDetails;
+        if (dialog.open && dialog.dataset.recordId === rec.id) renderReceiptDetails(rec);
+      }
+      function handleChatReceipt(session, msg) {
+        if (!chatEnhancementFrameCurrent(session) || msg.v !== 1 || typeof msg.id !== 'string' || msg.id.length > 80) return;
+        const rec = chatRecordById(msg.id);
+        if (!rec || rec._deliveryEpoch !== state.roomEpoch) return;
+        const id = session.remotePeerId;
+        const index = rec._deliveryPeers.indexOf(id);
+        if (index < 0) return;
+        if (msg.type === 'chat-read-ack') {
+          // A read implies delivery, even if the earlier ACK was lost. Remove
+          // this peer from eligibility so a resend cannot increment the count.
+          rec._deliveryPeers.splice(index, 1);
+          const reader = { id, name: sanitizeChatName(session.remoteDisplayName), at: Date.now() };
+          rec.readers = rec.readers ? [...rec.readers, reader] : [reader];
+          if (!rec._deliveryPeers.length) {
+            delete rec._deliveryPeers;
+            delete rec._deliveryEpoch;
+          }
+        } else if (rec.delivery !== 'sent') return;
+        rec.delivery = 'delivered';
+        refreshChatReceipt(rec);
+        // Several read receipts can arrive together when a room is opened.
+        scheduleChatPersist();
       }
       function markChatDeliverySent(rec, peerIds) {
         rec.delivery = 'sent';
-        rec._deliveryPeers = peerIds; // lightweight remote peer ids; transient
+        rec.recipientCount = peerIds.length;
+        rec._deliveryPeers = peerIds;
         rec._deliveryEpoch = state.roomEpoch;
         refreshChatReceipt(rec);
       }
@@ -8227,8 +8399,7 @@ import {
       // per-page transferId is transport-local and never serialized).
       function persistedChatRecord(rec) {
         const mine = !!rec.mine;
-        const delivery = mine && rec.kind === 'text' && (rec.delivery === 'sent' || rec.delivery === 'delivered')
-          ? rec.delivery : null;
+        const delivery = chatReceiptEligible(rec) ? rec.delivery : null;
         const reactions = sanitizeChatReactions(rec.reactions);
         const edited = rec.edited === true;
         return {
@@ -8237,8 +8408,8 @@ import {
           file: rec.file ? { aid: rec.file.aid || '', name: rec.file.name, size: rec.file.size, mime: rec.file.mime } : null,
           replyTo: sanitizeChatReplyTo(rec.replyTo),
           mine, read: !!rec.read,
-          // Transient delivery/eligibility/epoch fields are deliberately never written.
           ...(delivery ? { delivery } : {}),
+          ...(delivery && rec.recipientCount ? { recipientCount: rec.recipientCount, readers: rec.readers } : {}),
           ...(reactions ? { reactions } : {}),
           ...(edited ? { edited: true } : {}),
         };
@@ -8260,6 +8431,18 @@ import {
         const mine = raw.mine === true || fallbackMine === true;
         const delivery = mine && kind === 'text' && (raw.delivery === 'sent' || raw.delivery === 'delivered')
           ? raw.delivery : null;
+        const recipientCount = delivery && Number.isSafeInteger(raw.recipientCount) &&
+          raw.recipientCount > 0 && raw.recipientCount <= MAX_BASE_PCS ? raw.recipientCount : 0;
+        let readers;
+        if (delivery === 'delivered' && recipientCount && Array.isArray(raw.readers)) {
+          readers = [];
+          for (let i = 0; i < Math.min(raw.readers.length, recipientCount); i++) {
+            const r = raw.readers[i];
+            if (!r || !validPeerId(r.id) || readers.some((reader) => reader.id === r.id)) continue;
+            if (!Number.isSafeInteger(r.at) || r.at <= 0 || r.at > 8640000000000000) continue;
+            readers.push({ id: r.id, name: sanitizeChatName(r.name), at: r.at });
+          }
+        }
         const reactions = sanitizeChatReactions(raw.reactions);
         const edited = raw.edited === true;
         return {
@@ -8272,9 +8455,8 @@ import {
           replyTo: sanitizeChatReplyTo(raw.replyTo),
           mine,
           read: raw.mine === true ? true : raw.read === true,
-          // Legacy records without a known delivery state stay tick-less;
-          // file records never carry receipt state.
           ...(delivery ? { delivery } : {}),
+          ...(recipientCount ? { recipientCount, readers } : {}),
           ...(reactions ? { reactions } : {}),
           ...(edited ? { edited: true } : {}),
         };
@@ -8565,6 +8747,77 @@ import {
         renderRoomMembers();
       }
 
+      // Shared transfer presentation state: active bytes, sender awaiting the
+      // receiver's done-ack, history placeholder awaiting bytes, or terminal
+      // done/failed. Both the transfer panel and chat card read this one source.
+      function transferDoneBytes(tObj) {
+        const value = tObj.dir === 'send' ? tObj.sent : tObj.received;
+        return Number.isFinite(value) && value > 0 ? value : 0;
+      }
+      function transferTotalBytes(tObj) {
+        return Number.isFinite(tObj.size) && tObj.size > 0 ? tObj.size : 0;
+      }
+      function transferPct(tObj) {
+        if (tObj.histAwait) return 0;
+        const size = transferTotalBytes(tObj);
+        if (size <= 0) return 100;
+        return Math.min(100, Math.floor(transferDoneBytes(tObj) * 100 / size));
+      }
+      function transferSpeed(tObj) {
+        const done = transferDoneBytes(tObj);
+        const started = Number.isFinite(tObj.startedAt) ? tObj.startedAt : performance.now();
+        const elapsed = Math.max(0.05, (performance.now() - started) / 1000);
+        return formatBytes(done / elapsed) + '/s';
+      }
+      function transferState(tObj) {
+        if (!tObj) return 'none';
+        if (tObj.failed) return 'failed';
+        if (tObj.done) return 'done';
+        if (tObj.confirming) return 'confirming';
+        if (tObj.histAwait) return 'waiting';
+        return 'active';
+      }
+      function transferStateText(tObj) {
+        const st = transferState(tObj);
+        if (st === 'confirming') return t('file.tx.confirming');
+        if (st === 'waiting') return t('file.tx.waiting');
+        if (st === 'failed') return t('file.tx.failed');
+        if (st === 'done') return t('file.tx.done');
+        if (st === 'active') return transferSpeed(tObj);
+        return '';
+      }
+      function chatFileActiveText(tObj, pct) {
+        return t('chat.file.progress', {
+          pct,
+          done: formatBytes(transferDoneBytes(tObj)),
+          total: formatBytes(transferTotalBytes(tObj)),
+          speed: transferSpeed(tObj)
+        });
+      }
+      function setChatFileProgressBar(row, active, pct) {
+        const progress = row && row.querySelector('progress.chat-file-progress');
+        if (!progress) return;
+        if (active && progress.value !== pct) progress.value = pct;
+        if (progress.hidden === active) progress.hidden = !active;
+      }
+      function paintChatFileRow(row, tObj) {
+        if (!row || !tObj) return;
+        const status = row.querySelector('[data-chat-file-status]');
+        if (!status) return;
+        const st = transferState(tObj);
+        status.dataset.state = st;
+        row.dataset.transferState = st;
+        if (st === 'active') {
+          const pct = transferPct(tObj);
+          setChatFileProgressBar(row, true, pct);
+          status.textContent = chatFileActiveText(tObj, pct);
+          return;
+        }
+        setChatFileProgressBar(row, false, 0);
+        if (st !== 'done') status.textContent = transferStateText(tObj);
+        // done: refreshChatFileCards owns the Done / durable-probe wording.
+      }
+
       function renderTransfers() {
         els.transferList.innerHTML = '';
         const items = Array.from(state.transfers.values()).reverse();
@@ -8572,11 +8825,11 @@ import {
           const div = document.createElement('div');
           div.className = 'transfer-item';
           div.id = 'tx_' + item.id;
+          div.dataset.transferState = transferState(item);
 
-          const doneBytes = item.dir === 'send' ? item.sent : item.received;
-          const pct = item.size > 0 ? Math.min(100, Math.round((doneBytes / item.size) * 100)) : 100;
-          const elapsed = Math.max(0.05, (performance.now() - item.startedAt) / 1000);
-          const speed = formatBytes(doneBytes / elapsed) + '/s';
+          const doneBytes = transferDoneBytes(item);
+          const pct = transferPct(item);
+          const stateText = transferStateText(item);
           const dirTag = item.dir === 'send' ? t('file.tx.send') : t('file.tx.recv');
 
           div.innerHTML = `
@@ -8586,8 +8839,8 @@ import {
             </div>
             <div class="progress-bar"><div class="progress-fill" data-bar="${item.id}" style="width:${pct}%"></div></div>
             <div class="transfer-meta">
-              <span data-bytes="${item.id}">${formatBytes(doneBytes)} / ${formatBytes(item.size)}</span>
-              <span data-speed="${item.id}">${item.failed ? t('file.tx.failed') : item.done ? t('file.tx.done') : speed}</span>
+              <span data-bytes="${item.id}">${formatBytes(doneBytes)} / ${formatBytes(transferTotalBytes(item))}</span>
+              <span data-speed="${item.id}">${escapeHtml(stateText)}</span>
             </div>
           `;
           els.transferList.appendChild(div);
@@ -8612,19 +8865,27 @@ import {
       }
 
       function renderTransferProgress(tObj) {
-        const doneBytes = tObj.dir === 'send' ? tObj.sent : tObj.received;
-        const pct = tObj.size > 0 ? Math.min(100, Math.round((doneBytes / tObj.size) * 100)) : 100;
-        const elapsed = Math.max(0.05, (performance.now() - tObj.startedAt) / 1000);
-        const speed = formatBytes(doneBytes / elapsed) + '/s';
+        const st = transferState(tObj);
+        const doneBytes = transferDoneBytes(tObj);
+        const pct = transferPct(tObj);
+        const stateText = transferStateText(tObj);
 
         const bar = els.transferList.querySelector(`[data-bar="${tObj.id}"]`);
         const pctEl = els.transferList.querySelector(`[data-pct="${tObj.id}"]`);
         const bytesEl = els.transferList.querySelector(`[data-bytes="${tObj.id}"]`);
         const speedEl = els.transferList.querySelector(`[data-speed="${tObj.id}"]`);
         if (bar) bar.style.width = pct + '%';
+        const panelRow = bar && bar.closest ? bar.closest('.transfer-item') : null;
+        if (panelRow) panelRow.dataset.transferState = st;
         if (pctEl) pctEl.textContent = pct + '%';
-        if (bytesEl) bytesEl.textContent = `${formatBytes(doneBytes)} / ${formatBytes(tObj.size)}`;
-        if (speedEl) speedEl.textContent = tObj.failed ? t('file.tx.failed') : speed;
+        if (bytesEl) bytesEl.textContent = `${formatBytes(doneBytes)} / ${formatBytes(transferTotalBytes(tObj))}`;
+        if (speedEl) speedEl.textContent = stateText;
+
+        // Targeted card paint: no whole-chat scan per frame.
+        if (els.chatList) {
+          const cardRow = els.chatList.querySelector(`.chat-file[data-chat-transfer-id="${CSS.escape(tObj.id)}"]`);
+          if (cardRow) paintChatFileRow(cardRow, tObj);
+        }
       }
 
       function escapeHtml(str) {
@@ -11490,6 +11751,7 @@ import {
           renderConversationList();
           renderConversationIdentity();
           shellPost(room, { type: SHELL_MSG.VISIBLE, visible: room.roomId === state.shell.visibleRoom });
+          shellPostReadCoverage(room);
           return;
         }
         if (data.type === SHELL_MSG.UNREAD) {
@@ -11541,6 +11803,19 @@ import {
         if (!room || !room.iframe) return;
         try { room.iframe.contentWindow.postMessage(msg, window.location.origin); } catch (_) {}
       }
+      // Read visibility: a visible frame is still covered while the shell's
+      // mobile conversation sidebar overlays it. Frames own the actual read
+      // visibility logic; the parent only reports this cover state.
+      function shellPostReadCoverage(room) {
+        if (!room || !room.iframe) return;
+        const covered = isMobileConversation() && state.roomUi.mobilePane === 'nav'
+          && room.roomId === state.shell.visibleRoom;
+        shellPost(room, { type: SHELL_MSG.COVERED, covered });
+      }
+      function shellSyncReadCoverage() {
+        if (!shellActive()) return;
+        state.shell.rooms.forEach((room) => shellPostReadCoverage(room));
+      }
       function shellSyncVisibility() {
         state.shell.rooms.forEach((room) => {
           const visible = room.roomId === state.shell.visibleRoom;
@@ -11549,6 +11824,7 @@ import {
             room.iframe.setAttribute('aria-hidden', visible ? 'false' : 'true');
           }
           shellPost(room, { type: SHELL_MSG.VISIBLE, visible });
+          shellPostReadCoverage(room);
         });
         renderConversationIdentity();
       }
@@ -11604,6 +11880,7 @@ import {
           // Theme/language live in localStorage per origin; frames read them
           // at boot, and the storage event keeps later switches in sync.
           shellPost(room, { type: SHELL_MSG.VISIBLE, visible: room.roomId === state.shell.visibleRoom });
+          shellPostReadCoverage(room);
           try {
             const doc = iframe.contentDocument;
             if (doc) {
@@ -11787,6 +12064,14 @@ import {
           updateChatJump();
           return;
         }
+        if (data.type === SHELL_MSG.COVERED) {
+          // Parent's mobile sidebar overlays this frame: the room is active
+          // but not readable until the parent clears the cover.
+          if (typeof data.covered !== 'boolean') return;
+          chatReadShellCovered = data.covered;
+          scheduleChatReadRefresh();
+          return;
+        }
         if (data.type === SHELL_MSG.READ) {
           // Mark-read acknowledgement from the parent: clear accumulated
           // background unread and any divider already laid into the hidden
@@ -11799,6 +12084,9 @@ import {
             state.roomUi.unread = 0;
             updateChatJump();
           }
+          // Explicit shell action: the user marked this room read even though
+          // it may stay hidden; pending live messages are read-ACKed now.
+          flushChatRead(true);
           return;
         }
         if (data.type === SHELL_MSG.LEAVE) {
@@ -12525,11 +12813,13 @@ import {
           setInert(els.conversationNav, mobile && !navOpen);
           setInert(els.roomFrameHost, false);
           setInert(els.roomDetailsPanel, navOpen);
+          shellSyncReadCoverage();
           return;
         }
         setInert(els.conversationNav, mobile && !navOpen);
         setInert(els.chatColumn, navOpen || detailsOpen);
         setInert(els.roomDetailsPanel, navOpen);
+        scheduleChatReadRefresh();
       }
       // Escape closes the topmost mobile overlay, restoring focus.
       function onConversationEscape(ev) {
@@ -12903,10 +13193,12 @@ import {
         state.chatPersistTimer = null;
         state.chatRoomCtx = null;
         for (const key of Array.from(state.chatSyncOut.keys())) state.chatSyncOut.delete(key);
+        els.chatReceiptDetails.close();
         embedDraft = false;
         if (els.chatInput) els.chatInput.value = '';
         state.chatRecords = [];
         state.chatSeen = new Set();
+        resetChatReadTracking();
         exitChatSelection({ focus: false });
         cancelChatEdit(false);
         clearChatTypingState();
@@ -13711,6 +14003,16 @@ import {
       }, true);
       // Quote, per-bubble reply, react button and reaction chips.
       els.chatList.addEventListener('click', (ev) => {
+        const receipt = ev.target.closest('.chat-receipt');
+        if (receipt) {
+          const rec = chatRecordById(receipt.closest('[data-chat-id]').dataset.chatId);
+          if (!rec?.readers?.length) return;
+          const dialog = els.chatReceiptDetails;
+          dialog.dataset.recordId = rec.id;
+          renderReceiptDetails(rec);
+          dialog.showModal();
+          return;
+        }
         const quote = ev.target.closest('[data-chat-quote]');
         if (quote) { revealChatRecord(quote.getAttribute('data-chat-quote')); return; }
         const reactBtn = ev.target.closest('[data-chat-react]');
@@ -13728,6 +14030,10 @@ import {
         }
         const reply = ev.target.closest('[data-chat-reply]');
         if (reply) beginChatReply(reply.getAttribute('data-chat-reply'));
+      });
+      els.chatReceiptDetails.addEventListener('close', () => {
+        delete els.chatReceiptDetails.dataset.recordId;
+        els.chatReceiptDetails.querySelector('ul').replaceChildren();
       });
       // Chat find: header magnifier opens the bar above the timeline; Enter
       // goes forward, Shift+Enter back, Escape closes. Composition (IME) keys
@@ -13772,6 +14078,7 @@ import {
       // inert/focus rules in sync (desktop clears every inert flag).
       window.addEventListener('resize', () => syncMobileInert());
       els.chatList.addEventListener('scroll', onChatListScroll, { passive: true });
+      els.chatList.addEventListener('scroll', scheduleChatReadRefresh, { passive: true });
       if (els.copyChatUrlBtn) els.copyChatUrlBtn.addEventListener('click', () => copyText(els.chatUrlInput.value, t('share.copied.chat')));
 
       // Chat & voice controls (shared conversation card; hidden under OBS clean)

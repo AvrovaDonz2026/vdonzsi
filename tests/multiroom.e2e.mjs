@@ -14,6 +14,10 @@
 //      the message is NOT rendered in B's timeline; switching to A clears
 //      the unread badge, shows the message exactly once, marks it with
 //      .chat-unread-divider, and a [data-chat-reply] reply arrives quoted.
+//      Sender-side own .chat-receipt ticks: delivered (not read) while A is
+//      hidden, read after mark-as-read WITHOUT switching, then for the next
+//      message delivered while hidden and read once A is switched to and
+//      that message is actually visible in the chat viewport.
 //   5. Independent leave: leave B only (per-room control). Peer B sees the
 //      leave, B's row REMAINS saved with data-live="false" (rejoin by
 //      clicking it), A is unaffected and still exchanges chat both
@@ -171,6 +175,93 @@ async function sendChat(view, text, label) {
   await view.locator('#chatInput').fill(text);
   await view.locator('#chatSendBtn').click();
   await waitForChatText(view, text, `${label} (own render)`);
+}
+
+// Sender-side receipt snapshot for one own (.chat-self) bubble by exact text.
+async function ownReceiptOf(view, text) {
+  return view.evaluate((needle) => {
+    const msg = Array.from(document.querySelectorAll('#chatList .chat-msg'))
+      .find((m) => m.classList.contains('chat-self')
+        && (m.querySelector('.chat-text')?.textContent || '') === needle);
+    if (!msg) return { found: false, self: false, state: null, text: null };
+    const receipt = msg.querySelector('.chat-receipt');
+    return {
+      found: true,
+      self: true,
+      state: receipt ? (receipt.dataset.state || null) : null,
+      text: receipt ? (receipt.textContent || '') : null,
+    };
+  }, text);
+}
+
+async function waitForOwnReceipt(view, text, state, label) {
+  await view.waitForFunction(({ needle, want }) => {
+    const msg = Array.from(document.querySelectorAll('#chatList .chat-msg'))
+      .find((m) => m.classList.contains('chat-self')
+        && (m.querySelector('.chat-text')?.textContent || '') === needle);
+    if (!msg) return false;
+    const receipt = msg.querySelector('.chat-receipt');
+    return !!receipt && receipt.dataset.state === want;
+  }, { needle: text, want: state }, { timeout: 30000 })
+    .catch(async () => {
+      const snap = await ownReceiptOf(view, text).catch(() => null);
+      throw new Error(`${label}: own receipt for "${text}" never reached "${state}" (now ${JSON.stringify(snap)})`);
+    });
+  return ownReceiptOf(view, text);
+}
+
+async function assertOwnReceiptState(view, text, state, label) {
+  const snap = await ownReceiptOf(view, text);
+  assert(snap.self, `${label}: no own (.chat-self) bubble for "${text}": ${JSON.stringify(snap)}`);
+  assert(snap.state === state,
+    `${label}: own receipt state for "${text}" is ${JSON.stringify(snap.state)}, expected "${state}": ${JSON.stringify(snap)}`);
+  return snap;
+}
+
+async function waitForMessageVisibleInViewport(view, text, label) {
+  await view.waitForFunction((needle) => {
+    if (document.visibilityState !== 'visible') return false;
+    const fe = window.frameElement;
+    if (fe) {
+      if (fe.getAttribute('aria-hidden') === 'true') return false;
+      const fs = getComputedStyle(fe);
+      if (fs.display === 'none' || fs.visibility === 'hidden') return false;
+      const fr = fe.getBoundingClientRect();
+      if (fr.width <= 0 || fr.height <= 0) return false;
+    }
+    const list = document.getElementById('chatList');
+    if (!list) return false;
+    const msg = Array.from(list.querySelectorAll('.chat-msg'))
+      .find((m) => (m.querySelector('.chat-text')?.textContent || '') === needle);
+    if (!msg) return false;
+    const r = msg.getBoundingClientRect();
+    const lr = list.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const vw = window.innerWidth || document.documentElement.clientWidth;
+    const vh = window.innerHeight || document.documentElement.clientHeight;
+    const top = Math.max(lr.top, 0);
+    const bottom = Math.min(lr.bottom, vh);
+    const left = Math.max(lr.left, 0);
+    const right = Math.min(lr.right, vw);
+    if (bottom <= top || right <= left) return false;
+    return r.bottom > top && r.top < bottom && r.right > left && r.left < right;
+  }, text, { timeout: 30000 }).catch(async () => {
+    const snap = await view.evaluate((needle) => {
+      const list = document.getElementById('chatList');
+      const msg = Array.from(document.querySelectorAll('#chatList .chat-msg'))
+        .find((m) => (m.querySelector('.chat-text')?.textContent || '') === needle);
+      if (!msg) return { found: false, list: !!list };
+      const r = msg.getBoundingClientRect();
+      const lr = list ? list.getBoundingClientRect() : null;
+      return {
+        found: true,
+        rect: { top: r.top, bottom: r.bottom, left: r.left, right: r.right },
+        list: lr && { top: lr.top, bottom: lr.bottom, left: lr.left, right: lr.right },
+        viewport: { w: window.innerWidth, h: window.innerHeight },
+      };
+    }, text).catch(() => null);
+    throw new Error(`${label}: message "${text}" never became actually visible in the chat viewport (${JSON.stringify(snap)})`);
+  });
 }
 
 async function waitForQuoteContaining(view, needle, label) {
@@ -536,6 +627,10 @@ try {
   await waitForUnread(local, ROOM_A, 1, 'background unread on A row');
   await assertChatAbsent(viewB, beforeMarker, 'B view while A receives in background');
   console.log(`[unread] A row unread=${await unreadOf(local, ROOM_A)} while viewing B; B timeline clean`);
+  // Sender's own tick: the hidden room ACKed delivery, so it advances to
+  // delivered — and must stay delivered (not read) while local is on B.
+  await waitForOwnReceipt(remoteAView, beforeMarker, 'delivered', 'sender receipt delivered while recipient in other room');
+  await assertOwnReceiptState(remoteAView, beforeMarker, 'delivered', 'sender receipt delivered (not read) while recipient in other room');
   // Sidebar filter (real peer unread): the Unread tab counts unread ROOMS
   // (here exactly A) and narrowing to it shows only A; reading A clears
   // both the row badge and the tab (asserted after the switch below).
@@ -590,6 +685,9 @@ try {
       && document.querySelector('[data-room-filter="unread"]')?.getAttribute('aria-pressed') === 'true';
   }, ROOM_A, { timeout: 30000 }).catch(() => { throw new Error('muted unread room did not keep its row with a dot under the Unread filter'); });
   console.log('[mute] muted unread stays listed with a dot, no count');
+  // Still on B with A hidden: no read tick may appear before the explicit
+  // mark-as-read action.
+  await assertOwnReceiptState(remoteAView, beforeMarker, 'delivered', 'sender receipt stays delivered (not read) before mark-as-read');
   // Mark read without opening A: the row disappears; B stays visible and A's
   // frame stays hidden.
   await openRowMenu(ROOM_A);
@@ -603,8 +701,13 @@ try {
     return a?.getAttribute('aria-hidden') === 'true' && b?.getAttribute('aria-hidden') !== 'true';
   }, [ROOM_A, ROOM_B], { timeout: 30000 }).catch(() => { throw new Error('frame visibility changed after mark read (A must stay hidden, B visible)'); });
   console.log('[read] mark read without opening removes the row from Unread');
+  // Mark-as-read is an explicit read action even though the room was never
+  // switched to visible: the sender's own tick advances delivered -> read.
+  await waitForOwnReceipt(remoteAView, beforeMarker, 'read', 'sender receipt read after mark-as-read WITHOUT switch');
+  console.log('[read-receipt] mark-as-read without switch advanced sender receipt to read');
   // Original message now arrives, for the existing divider/reply checks.
   await sendChat(remoteAView, MSG.aBgWhileViewingB, 'A remote background original');
+  await waitForOwnReceipt(remoteAView, MSG.aBgWhileViewingB, 'delivered', 'next sender receipt delivered while A remains hidden');
   // While muted only the DOT exists (waitForUnread reads .conversation-unread).
   await local.waitForFunction((room) => {
     const row = document.querySelector(`.conversation-row[data-room-id="${room}"]`);
@@ -621,6 +724,9 @@ try {
   // Exact numeric badge only exists once unmuted.
   await unreadBadgeExact(ROOM_A, 1).catch(() => { throw new Error('unread count is not exactly 1 after unmute'); });
   console.log('[unmute] count restored after unmute');
+  // The next message was delivered in the hidden room but NOT read: local is
+  // still on B (A hidden) right before opening A.
+  await assertOwnReceiptState(remoteAView, MSG.aBgWhileViewingB, 'delivered', 'next sender receipt stays delivered (not read) while A hidden');
   // Open A via its (only) filtered row. Do NOT use switchVisible here: once
   // A is read its unread clears and the row DISAPPEARS under the still-
   // active Unread filter, so waitForVisibleRoom (which expects A's row
@@ -652,6 +758,11 @@ try {
     await viewA4.waitForSelector('.chat-unread-divider', { timeout: 30000 });
     await assertUnreadDividerBefore(viewA4, MSG.aBgWhileViewingB, 'unread divider on return');
     console.log('[unread-divider] divider before first unread on return');
+    // Room switched and the actual message is in view: now the sender's own
+    // tick for that delivered-while-hidden message advances to read.
+    await waitForMessageVisibleInViewport(viewA4, MSG.aBgWhileViewingB, 'A background message actually visible after switch');
+    await waitForOwnReceipt(remoteAView, MSG.aBgWhileViewingB, 'read', 'sender receipt read after switch with message visible');
+    console.log('[read-receipt] switch + visible message advanced next sender receipt to read');
     // Reply via the per-bubble button to the background message; peer gets it quoted.
     await viewA4.locator('#chatInput').waitFor({ state: 'visible', timeout: 30000 });
     await sendChat(remoteAView, MSG.aBgWhileViewingB + '-peerping', 'A peer ping for reply');

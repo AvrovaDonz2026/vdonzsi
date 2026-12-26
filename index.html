@@ -578,6 +578,15 @@
     </aside>
   </main>
 
+  <dialog class="receipt-details" id="chatReceiptDetails" aria-labelledby="chatReceiptTitle">
+    <form method="dialog">
+      <h2 id="chatReceiptTitle"></h2>
+      <button type="submit" class="btn btn-sm" data-i18n-aria-label="nodes.close" aria-label="关闭">×</button>
+    </form>
+    <ul></ul>
+    <p data-i18n="chat.receipt.note">时间为本机收到已读回执的时间。</p>
+  </dialog>
+
   <div class="conversation-context-menu hidden" id="conversationContextMenu" role="menu"
     aria-label="房间操作" data-i18n-aria-label="conversation.menu.aria">
     <button type="button" role="menuitem" class="conversation-context-item" data-conversation-action="pin" data-i18n="conversation.menu.pin">置顶</button>

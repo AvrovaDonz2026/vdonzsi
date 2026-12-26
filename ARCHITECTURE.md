@@ -314,7 +314,7 @@ sequenceDiagram
 | 会话 | `peer-leave` | 主动离开；收到即清理该会话，不等 ICE 宽限期。 |
 | 身份 | `display-name`、`display-name-request`、`display-name-ack` | 名称同步与缺失重试（1.5 秒 × 最多 8 次）。 |
 | 设备信息 | `device-info`、`device-info-request`、`device-info-ack` | 发受控的 OS/浏览器/应用枚举、能力位与经控制字符清理、最长 200 字符的 UA；不发 IP 或设备 ID。 |
-| 聊天 | `chat-hello`、`chat-message`、`chat-delivery-ack`、`chat-sync-request`、`chat-sync-offer`、`chat-sync-pull`、`chat-history` | `chat-hello` 声明聊天能力，可带语音能力与语音状态；`chat-delivery-ack {v:1,id}` 只对实时文字回执，是纯控制帧（不产生记录、徽标或未读分界）；其余见第 8 节。 |
+| 聊天 | `chat-hello`、`chat-message`、`chat-delivery-ack`、`chat-read-ack`、`chat-sync-request`、`chat-sync-offer`、`chat-sync-pull`、`chat-history` | `chat-hello` 声明聊天能力，可带语音能力与语音状态；两种 `{type,v:1,id}` 回执只用于实时文字，是纯控制帧（不产生记录、徽标或未读分界）；其余见第 8 节。 |
 | 语音 | `voice-state`、`voice-offer`、`voice-answer`、`voice-ice`、`voice-stop` | `voice-state` 为 `off`、`live` 或 `muted`；`voice-ice` 当前被忽略（语音用完整 SDP）；`voice-stop` 立即拆除该对语音。 |
 | 观看端画质 | `viewer-quality-request` / `viewer-quality-result` | 请求带 `requestId` 与白名单值；结果带 `applied`、`pending`、`unsupported`、`rejected` 或 `partial`。 |
 
@@ -422,6 +422,8 @@ sequenceDiagram
 
 每位收件人有独立的文件会话和四条通道。各会话共用单通道缓冲上限。某条通道不可用时，只结束该收件人这一份。每个收件人有独立的发送游标：较慢的收件人不会阻塞其他收件人；分片通过一个有界共享缓存复用，缓存淘汰后落后收件人只重读该分片，不会为每人保留整文件副本。进度条按分片计一次（无论几个收件人收到），界面进度按动画帧合并刷新；全部收件人结束后再写入发送行的结果。发送方收到某位合格收件人的组装确认后，该收件人之后的文件通道关闭不再判它失败，其他收件人仍在发送时同样如此。
 
+聊天附件卡片和传输列表同步刷新，显示已传字节、总量和平均速度。发送百分比按首次成功写入数据通道的分片累计，接收百分比按实际收到的分片累计。写完不等于对端组装完毕：等待收件人确认时单独显示「等待确认」，历史卡片尚未收到文件时显示「等待文件」。
+
 ### 7.4 新版回执 `fa1`
 
 接收方回复接受后，发送方才发送文件正文。接受回复最多等待 5 秒。接收方组装完成后回复确认。确认最多等待 30 秒，计时从发送完成消息时开始。两种超时都只结束对应的那一份。明确拒绝按同样方式只结束这一份。
@@ -486,7 +488,9 @@ sequenceDiagram
 
 实时 `chat-message` 的接收校验很窄：`v === 1`、`kind === 'text'`、`id` 为 1–80 字符、`from` 必须等于该连接的 `remotePeerId`、`text` ≤2000 码点、`name` ≤24 码点、`ts` 为正安全整数；不满足就丢弃。发送方只向 ctrl 已打开的会话扇出，不等待应用层回执；`sentTo === 0` 时界面提示无对端。附件卡片的正文另走 `file-meta`，`chat-message` 只带名称/大小/MIME 等展示信息。
 
-自己的文字消息旁有 `.chat-receipt[data-state]`：`sent`（`✓`）表示已排队给至少 1 个在线对端（`fanOutChatRecord` 返回的 `sentPeers.length > 0`），`delivered`（`✓✓`）表示至少 1 位对端回了 `chat-delivery-ack`，只代表收到、不代表已读。离线发送（0 对端）、附件消息、旧版本或没有 `delivery` 字段的历史记录不显示标记。没有待确认集合：记录上只带一个临时的资格列表（`_deliveryPeers`，轻量 peerId 数组加房间纪元，从不持久化），ACK 必须来自其中一位对端；达到 delivered 后删除这些字段并立即写快照（因此已保存的标记刷新后仍在），不新增记录、徽标或未读分界。
+自己的实时文字显示三种状态：`sent`（✓ 已发送）表示至少一个在线对端发送成功，`delivered`（✓✓ 已送达）表示至少一人确认收到，`read`（✓✓ 已读 n/N）表示 N 位原收件人中已有 n 位回了 `chat-read-ack`。接收端仅在文字进入当前可见会话的视口或用户明确标为已读时向原发送者回报。离线发送、附件和无回执的旧记录没有标记；历史回放不触发回执。
+
+发送方按房间纪元、当前连接和发送成功的成员列表校验回执，成员身份来自连接。每位成员仅计一次，已读隐含送达，迟到的送达回执不能降级。已读成员、收件人总数和本机收到回执的时间随本机加密历史保存；临时资格列表不落盘。历史同步只发送消息内容及相关元数据，不传播回执和已读名单。
 
 增强控件共用同一套暖纸/夜间 token，触控目标 ≥36×36，焦点环来自全局 `:focus-visible` 规则，动画在 `prefers-reduced-motion` 下关闭：
 
@@ -693,9 +697,9 @@ Cookie 只用于旧版聊天记录的一次性迁移：进房时读取本房间�
 | `npm run test:manual` | `tests/manual-handoff.e2e.mjs` | Chromium | 每次 CI | 手动码交接计时、错房/损坏拒绝；被拒绝的应答码保留邀请，重试成功后远端画面帧持续推进；CRC 有效但解压失败的码归为损坏而不是超限，LF 换行的 SDP 也能应用。 |
 | `npm run test:storage` | `tests/storage.e2e.mjs` | Chromium + Firefox | PR/push（安装 Firefox 后） | 过期清理、旧条目、超限修剪、跨标签页、迁移下载；加载期合并与 pagehide 写入、v4 附件往返/旧行/篡改拒绝；加载状态在多语言切换后重译、加载期间清空不复活旧快照、versionchange 后并发写入重新打开连接。 |
 | `npm run test:signaling-media` | `tests/signaling-media.e2e.mjs` | Chromium | PR/push | 本地 ws MQTT 发现、CSP 下原生定时器发送真实 PINGREQ、Nostr 资格筛选与去重、画质请求、独立语音 PC、SUBACK 失败恢复；应用已保存节点后已建立对端的工作继续，其中一次真实分片读取在 Apply 期间被暂停、释放后按 SHA-256 校验完整字节；随后离开仍被清理；还覆盖采集取消与并发、语音重连关闭过期 PC、旧 Tracker 同时重协商时的礼貌回滚、纯点文件名本地拒绝。 |
-| `npm run test:receipts` | `tests/chat-receipts.e2e.mjs` | Chromium | PR/push | ✓（已发出）→ ✓✓（已送达）标记：ACK 在接收方 ctrl `send` 处被扣住，断言 ✓ 后手动释放；反方向；刷新后从本机历史恢复；对端气泡与离线（0 对端）发送均无标记；ACK 不产生未读。 |
-| `npm run test:enhancements` | `tests/chat-enhancements.e2e.mjs` | Chromium | PR/push | 表情回应添加/取消的双向同步与空容器隐藏、编辑同步 + `.chat-edited` + 刷新持久、本机置顶条与取消、`#chatTypingIndicator` 出现与隐藏、右键菜单 `edit/pin/react`；共享内容 Files/Links 标签、文件名/发送者（含本机显示名与本地化 `你`/`You`）/空结果搜索、跳转关闭抽屉且下载仍在、链接真实剪贴板复制与不安全 URL 排除、单条 51 链接首屏上限/跨页搜索/`#sharedMoreBtn` 分页、打开时编辑 URL；多选顺序复制与本机批量删除不复活；375 夜景触屏选择几何与共享长 URL 省略/触控目标。 |
-| `npm run test:multiroom` | `tests/multiroom.e2e.mjs` | Chromium | PR/push | 同标签页 A+B（及后台 `#push` C）多房间 iframe 同时在线；切换可见房间不断连；后台未读/筛选/分隔线/回复；独立离房与重进；刷新仅外层 URL 房间自动重连且各房间历史隔离。 |
+| `npm run test:receipts` | `tests/chat-receipts.e2e.mjs` | Chromium | PR/push | 分别扣住并释放送达、已读回执，验证状态、已读名单、双向发送和刷新恢复；对端气泡与离线发送无标记；回执不产生未读。 |
+| `npm run test:enhancements` | `tests/chat-enhancements.e2e.mjs` | Chromium | PR/push | 多分片附件中间进度、完成状态与下载字节校验；表情回应添加/取消的双向同步与空容器隐藏、编辑同步 + `.chat-edited` + 刷新持久、本机置顶条与取消、`#chatTypingIndicator` 出现与隐藏、右键菜单 `edit/pin/react`；共享内容 Files/Links 标签、文件名/发送者（含本机显示名与本地化 `你`/`You`）/空结果搜索、跳转关闭抽屉且下载仍在、链接真实剪贴板复制与不安全 URL 排除、单条 51 链接首屏上限/跨页搜索/`#sharedMoreBtn` 分页、打开时编辑 URL；多选顺序复制与本机批量删除不复活；375 夜景触屏选择几何与共享长 URL 省略/触控目标。 |
+| `npm run test:multiroom` | `tests/multiroom.e2e.mjs` | Chromium | PR/push | 同标签页 A+B（及后台 `#push` C）多房间 iframe 同时在线；切换可见房间不断连；后台仅送达，手动标为已读或切回看到消息后才已读；未读筛选/分隔线/回复；独立离房与重进；刷新仅外层 URL 房间自动重连且各房间历史隔离。 |
 | `npm run test:firefox` | `tests/firefox.e2e.mjs` | Chromium + Firefox | PR/push（独立并行作业 `firefox-interop`） | Chromium ↔ Firefox 互操作：双向聊天、Firefox 端下载文件并按 SHA-256 核对、刷新后历史仍在（本地 Nostr 转发器）；不涉及移动设备。 |
 | `npm run test:firefox-media` | `tests/firefox-media.e2e.mjs` | Chromium + Firefox（Linux Xvfb） | PR/push（`firefox-interop` 作业，需 `xvfb`、`xauth`、`x11-utils`） | Firefox ↔ Chromium 在本地 Nostr `#push` 房间的音视频：假麦克风/摄像头下双向音视频，初次由摄像头推流以及每次从共享切回摄像头后，视频帧持续推进且收到入站音频 RTP；Xvfb 中 Firefox 原生共享桌面（品红→黄）给 Chrome，Chrome 原生共享标签页（青→黄）给 Firefox；不代表真实设备采集，不验证共享期间系统声音。 |
 | `npm run test:identity` | `tests/identity.e2e.mjs` | Chromium | 本地可跑，未接入 CI | 每浏览器稳定 UUID（刷新/换房复用）、同显示名不同 UUID、瓦片/成员标题同时显示名称与短 UUID、聊天发送者与引用只显示人类名称；晚加入者获得名称/UUID 映射。 |

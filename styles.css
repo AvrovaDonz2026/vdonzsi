@@ -2160,6 +2160,10 @@
       transition: width 100ms linear;
     }
 
+    .transfer-item[data-transfer-state="confirming"] .progress-fill,
+    .transfer-item[data-transfer-state="waiting"] .progress-fill { opacity: 0.55; }
+    .transfer-item[data-transfer-state="failed"] .progress-fill { background: var(--danger); }
+
     /* OBS Clean Mode */
     html:has(body.obs-clean) {
       background: #000;
@@ -2451,23 +2455,56 @@
     .chat-name { color: var(--seal); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .chat-msg.chat-self .chat-name { color: var(--seal); }
     .chat-time { flex: none; color: var(--muted); font-size: 10px; }
-    /* Delivery ticks sit beside the timestamp on own bubbles that have a
-       receipt (sent ✓ / delivered ✓✓); offline-sent messages carry none.
-       inline-flex + min-width keeps them visible on grouped continuations. */
-    .chat-receipt {
-      flex: none;
-      display: inline-flex;
+    /* Keep the actions and author on their own line, even on narrow screens. */
+    .chat-stamp {
+      display: flex;
       align-items: center;
-      min-width: 1em;
-      font-family: var(--font-mono);
-      font-size: 10px;
-      line-height: 1;
-      color: var(--muted);
-      letter-spacing: -1px;
-      overflow: visible;
+      justify-content: flex-end;
+      gap: 6px;
+      margin: 3px -3px -2px 0;
+    }
+    .chat-receipt {
+      border: 0;
+      border-radius: 12px;
+      font: 500 11px/1.3 var(--font-ui);
+      font-variant-numeric: tabular-nums;
+      padding: 3px 7px;
+      color: var(--ink-2);
+      background: transparent;
+      white-space: nowrap;
       user-select: none;
     }
-    .chat-receipt[data-state='delivered'] { color: var(--success); }
+    .chat-receipt[data-state='read'] {
+      background: color-mix(in srgb, var(--receipt-ink) 11%, transparent);
+      --receipt-ink: #28623e;
+      color: var(--receipt-ink);
+      cursor: pointer;
+      font-weight: 600;
+    }
+    html[data-mode="night"] .chat-receipt[data-state='read'] { --receipt-ink: #a8dbb8; }
+    .chat-receipt:enabled:is(:hover, :focus-visible) { background: color-mix(in srgb, var(--receipt-ink) 19%, transparent); }
+    @media (pointer: coarse) {
+      .chat-receipt { min-height: 36px; border-radius: 18px; }
+    }
+    .receipt-details {
+      width: min(340px, 92vw);
+      max-height: 80dvh;
+      margin: auto;
+      padding: 16px;
+      color: var(--ink);
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      border-radius: 16px;
+      box-shadow: 0 12px 36px #0003;
+    }
+    .receipt-details::backdrop { background: rgba(17, 15, 12, 0.48); }
+    .receipt-details form { display: flex; justify-content: space-between; align-items: center; }
+    .receipt-details h2 { font-size: 16px; font-weight: 600; }
+    .receipt-details ul { list-style: none; padding: 0; margin: 10px 0; }
+    .receipt-details li { border-top: 1px solid var(--rule); padding: 10px 0; overflow-wrap: anywhere; }
+    .receipt-details strong { display: block; font-size: 14px; }
+    .receipt-details small, .receipt-details p { color: var(--ink-2); font-size: 12px; }
+    .receipt-details p { margin: 0; }
     .chat-head .chat-del { margin-left: auto; }
     /* Bubble actions (reply/delete) reveal via opacity on hover or keyboard
        focus; opacity never changes layout, and they stay always visible on
@@ -2529,19 +2566,85 @@
     .chat-text { white-space: pre-wrap; color: var(--ink); }
     .chat-file {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      margin-top: 5px;
-      padding-top: 5px;
-      border-top: 1px solid var(--rule);
+      gap: 5px 8px;
+      margin-top: 6px;
+      padding: 7px 9px;
+      border: 1px solid var(--rule);
+      border-radius: 10px;
+      background: color-mix(in srgb, var(--panel-3) 72%, transparent);
       font-family: var(--font-mono);
       font-size: 11px;
       color: var(--ink-2);
       min-width: 0;
     }
-    .chat-file-meta { min-width: 0; overflow-wrap: anywhere; }
-    .chat-file .btn { flex: none; }
+    .chat-msg.chat-self .chat-file {
+      border-color: color-mix(in srgb, var(--seal) 28%, var(--rule));
+      background: color-mix(in srgb, var(--panel) 66%, transparent);
+    }
+    html[data-mode="night"] .chat-msg.chat-self .chat-file {
+      background: color-mix(in srgb, var(--panel-3) 68%, transparent);
+    }
+    .chat-file-meta {
+      order: 0;
+      flex: 1 1 100%;
+      min-width: 0;
+      overflow-wrap: anywhere;
+      color: var(--ink);
+      font-weight: 600;
+    }
+    .chat-file-progress {
+      order: 1;
+      flex: 1 1 100%;
+      width: 100%;
+      height: 4px;
+      margin: 0;
+      border: 0;
+      border-radius: 999px;
+      overflow: hidden;
+      appearance: none;
+      -webkit-appearance: none;
+      background: var(--rule);
+      accent-color: var(--seal);
+    }
+    .chat-file-progress::-webkit-progress-bar {
+      border-radius: 999px;
+      background: var(--rule);
+    }
+    .chat-file-progress::-webkit-progress-value {
+      border-radius: 999px;
+      background: var(--seal);
+      transition: width 100ms linear;
+    }
+    .chat-file-progress::-moz-progress-bar {
+      border-radius: 999px;
+      background: var(--seal);
+      transition: width 100ms linear;
+    }
+    .chat-file-progress[hidden] { display: none; }
+    .chat-file-status {
+      order: 2;
+      flex: 1 1 auto;
+      min-width: 0;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      overflow-wrap: anywhere;
+    }
+    .chat-file-status[data-state="active"] { color: var(--ink-2); }
+    .chat-file-status[data-state="confirming"],
+    .chat-file-status[data-state="waiting"] { color: var(--muted); font-style: italic; }
+    .chat-file-status[data-state="done"] { color: var(--success); }
+    .chat-file-status[data-state="failed"] { color: var(--danger); }
+    .chat-file .btn { order: 3; flex: none; margin-left: auto; }
+    @media (max-width: 480px) {
+      .chat-file { gap: 4px 6px; padding: 6px 8px; font-size: 10px; }
+      .chat-file .btn { padding: 3px 7px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .chat-file-progress::-webkit-progress-value,
+      .chat-file-progress::-moz-progress-bar { transition: none; }
+    }
     .chat-empty {
       font-size: 11px;
       color: var(--text-muted);
