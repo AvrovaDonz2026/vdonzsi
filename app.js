@@ -461,11 +461,15 @@ import {
         conversationFilterBar: $('conversationFilterBar'),
         conversationTitle: $('conversationTitle'),
         conversationSubtitle: $('conversationSubtitle'),
+        conversationAvatar: $('conversationAvatar'),
         conversationBackBtn: $('conversationBackBtn'),
         roomIdentityValue: $('roomIdentityValue'),
         roomDetailsBtn: $('roomDetailsBtn'),
         roomDetailsPanel: $('roomDetailsPanel'),
         roomDetailsCloseBtn: $('roomDetailsCloseBtn'),
+        roomDetailsAvatar: $('roomDetailsAvatar'),
+        roomDetailsName: $('roomDetailsName'),
+        roomDetailsSubtitle: $('roomDetailsSubtitle'),
         roomShared: $('roomShared'),
         sharedCount: $('sharedCount'),
         sharedFilesBtn: $('sharedFilesBtn'),
@@ -4736,8 +4740,7 @@ import {
         timeEl.className = 'chat-time';
         const d = new Date(rec.ts || Date.now());
         timeEl.textContent = Number.isFinite(d.getTime()) ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
-        head.appendChild(nameEl); head.appendChild(timeEl);
-        if (rec.edited === true) head.appendChild(chatEditedMarker());
+        head.appendChild(nameEl);
         const del = document.createElement('button');
         del.type = 'button';
         del.className = 'chat-del';
@@ -4808,6 +4811,14 @@ import {
         reactionsEl.className = 'chat-reactions';
         renderChatReactionsInto(reactionsEl, rec);
         wrap.appendChild(reactionsEl);
+        // Real bottom footer for every message: edited marker + time (+ the
+        // receipt button renderChatReceipt appends for eligible own texts).
+        // Keeping it in flow means the time can never cover text or files.
+        const stamp = document.createElement('div');
+        stamp.className = 'chat-stamp';
+        if (rec.edited === true) stamp.appendChild(chatEditedMarker());
+        stamp.appendChild(timeEl);
+        wrap.appendChild(stamp);
         // Per-bubble reply entry point (the hover/context menu owns its own UI
         // and only calls beginChatReply with this record id).
         const replyBtn = document.createElement('button');
@@ -6420,15 +6431,20 @@ import {
         return t('chat.receipt.read', { n: rec.readers.length, total: rec.recipientCount });
       }
       function renderChatReceipt(msg, rec) {
-        let button = msg.querySelector('.chat-receipt');
-        if (!button) {
-          const stamp = document.createElement('div');
+        let stamp = msg.querySelector('.chat-stamp');
+        if (!stamp) {
+          stamp = document.createElement('div');
           stamp.className = 'chat-stamp';
+          const timeEl = msg.querySelector('.chat-time');
+          if (timeEl) stamp.appendChild(timeEl);
+          msg.appendChild(stamp);
+        }
+        let button = stamp.querySelector('.chat-receipt');
+        if (!button) {
           button = document.createElement('button');
           button.type = 'button';
           button.className = 'chat-receipt';
-          stamp.append(msg.querySelector('.chat-time'), button);
-          msg.appendChild(stamp);
+          stamp.appendChild(button);
         }
         const read = !!rec.readers?.length;
         button.dataset.state = read ? 'read' : rec.delivery;
@@ -6688,14 +6704,14 @@ import {
         if (!msg) return;
         const textEl = msg.querySelector('.chat-text');
         if (textEl) textEl.textContent = rec.text || '';
-        const head = msg.querySelector('.chat-head');
-        if (!head) return;
-        let marker = head.querySelector('.chat-edited');
+        const stamp = msg.querySelector('.chat-stamp');
+        if (!stamp) return;
+        let marker = stamp.querySelector('.chat-edited');
         if (rec.edited === true) {
           if (!marker) {
             marker = chatEditedMarker();
-            const before = head.querySelector('.chat-react-btn, .chat-reply-btn, .chat-del');
-            if (before) head.insertBefore(marker, before); else head.appendChild(marker);
+            const timeEl = stamp.querySelector('.chat-time');
+            if (timeEl) stamp.insertBefore(marker, timeEl); else stamp.appendChild(marker);
           } else {
             marker.setAttribute('data-i18n-title', 'chat.edited');
             marker.title = t('chat.edited');
@@ -12327,6 +12343,9 @@ import {
         for (const ch of String(roomId || '')) sum = (sum + ch.codePointAt(0)) % 6;
         return sum;
       }
+      function conversationAvatarInitial(roomId) {
+        return Array.from(shortRoomLabel(roomId))[0] || '·';
+      }
       function formatConversationTime(ts) {
         if (!ts) return '';
         const d = new Date(ts);
@@ -12620,6 +12639,28 @@ import {
           els.roomIdentityValue.title = shownRoom || '';
         }
         if (els.conversationTitle) els.conversationTitle.title = shownRoom || '';
+        // Avatar + full profile hero share the visible room identity. Home
+        // clears both so a previous room never lingers behind the landing.
+        const identityRoom = shownRoom && state.mode !== 'home' ? shownRoom : '';
+        if (els.conversationAvatar) {
+          els.conversationAvatar.textContent = identityRoom ? conversationAvatarInitial(identityRoom) : '';
+          if (identityRoom) els.conversationAvatar.dataset.tone = String(conversationAvatarTone(identityRoom));
+          else els.conversationAvatar.removeAttribute('data-tone');
+        }
+        if (els.roomDetailsAvatar) {
+          els.roomDetailsAvatar.textContent = identityRoom ? conversationAvatarInitial(identityRoom) : '';
+          if (identityRoom) els.roomDetailsAvatar.dataset.tone = String(conversationAvatarTone(identityRoom));
+          else els.roomDetailsAvatar.removeAttribute('data-tone');
+        }
+        if (els.roomDetailsName) {
+          els.roomDetailsName.textContent = identityRoom;
+          els.roomDetailsName.title = identityRoom;
+        }
+        if (els.roomDetailsSubtitle) {
+          els.roomDetailsSubtitle.textContent = identityRoom
+            ? t('conversation.online', { n: onlineMemberCount() })
+            : '';
+        }
         renderConversationList();
       }
       function renderRoomMembers() {
@@ -12627,11 +12668,22 @@ import {
         if (!list) return;
         list.replaceChildren();
         const connected = openCtrlSessions();
-        const rows = [{ name: state.displayName || t('conversation.member.self'), shortId: shortPeerId(state.peerId), self: true, voice: state.voiceJoined ? (state.voiceMuted ? 'muted' : 'live') : 'off' }];
+        const selfShortId = shortPeerId(state.peerId);
+        const rows = [{
+          id: state.peerId || '',
+          name: state.displayName || t('conversation.member.self'),
+          initialSeed: state.displayName || selfShortId,
+          shortId: selfShortId,
+          self: true,
+          voice: state.voiceJoined ? (state.voiceMuted ? 'muted' : 'live') : 'off',
+        }];
         connected.forEach((session) => {
+          const shortId = shortPeerId(session.remotePeerId);
           rows.push({
-            name: session.remoteDisplayName || ('…' + shortPeerId(session.remotePeerId)),
-            shortId: shortPeerId(session.remotePeerId),
+            id: session.remotePeerId || '',
+            name: session.remoteDisplayName || ('…' + shortId),
+            initialSeed: session.remoteDisplayName || shortId,
+            shortId,
             self: false,
             voice: session.remoteVoiceState || 'off',
           });
@@ -12639,6 +12691,13 @@ import {
         rows.forEach((row) => {
           const el = document.createElement('div');
           el.className = 'room-member';
+          const avatar = document.createElement('span');
+          avatar.className = 'conversation-avatar room-member-avatar';
+          avatar.setAttribute('aria-hidden', 'true');
+          avatar.textContent = Array.from(String(row.initialSeed || '').trim())[0] || '·';
+          avatar.dataset.tone = String(conversationAvatarTone(row.id || row.shortId || row.name));
+          const body = document.createElement('div');
+          body.className = 'room-member-body';
           const name = document.createElement('span');
           name.className = 'room-member-name';
           name.textContent = row.name;
@@ -12659,7 +12718,8 @@ import {
             v.textContent = t(row.voice === 'live' ? 'conversation.member.voice.live' : 'conversation.member.voice.muted');
             tags.appendChild(v);
           }
-          el.appendChild(name); el.appendChild(tags);
+          body.appendChild(name); body.appendChild(tags);
+          el.appendChild(avatar); el.appendChild(body);
           list.appendChild(el);
         });
         if (!connected.length) {

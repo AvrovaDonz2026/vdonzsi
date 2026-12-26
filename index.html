@@ -14,7 +14,7 @@
 <body data-mode="day">
   <!-- Top Bar -->
   <header class="topbar" id="topbar">
-    <button type="button" class="brand" id="brandHomeBtn" data-i18n-title="brand.title">
+    <button type="button" class="brand" id="brandHomeBtn" data-i18n-title="brand.title" aria-label="v.donz.si">
       <svg class="brand-sigil" viewBox="0 0 64 64" aria-hidden="true">
         <rect class="brand-sigil-rect" x="0" y="0" width="64" height="64" rx="20"/>
         <g class="brand-sigil-ring" fill="none" stroke-width="2.2">
@@ -27,17 +27,17 @@
       <span class="brand-name">v.donz.si</span>
     </button>
     <div class="topbar-right">
-      <span class="pill" id="globalStatusPill">
-        <span class="dot"></span>
+      <span class="pill" id="globalStatusPill" role="status" aria-live="polite" aria-atomic="true" aria-labelledby="globalStatusText">
+        <span class="dot" aria-hidden="true"></span>
         <span id="globalStatusText">就绪</span>
       </span>
-      <button class="btn btn-sm" id="signalConfigBtn" data-i18n-title="signal.config.title_attr" data-i18n="signal.config.btn">信令节点</button>
-      <button class="btn btn-sm" id="themeToggleBtn" data-i18n-title="theme.toggle.title" data-i18n-aria-label="theme.toggle.title" data-i18n="theme.night">夜</button>
-      <select class="select" id="languageSelect" data-i18n-title="lang.label" data-i18n-aria-label="lang.aria" aria-label="选择语言" style="width: auto;">
+      <button class="btn btn-sm" id="signalConfigBtn" data-i18n-title="signal.config.title_attr" data-i18n-aria-label="signal.config.title_attr" aria-label="信令节点配置" data-i18n="signal.config.btn">信令节点</button>
+      <button class="btn btn-sm" id="themeToggleBtn" title="切换昼 / 夜模式" aria-label="切换昼 / 夜模式" data-i18n-title="theme.toggle.title" data-i18n-aria-label="theme.toggle.title" data-i18n="theme.night">夜</button>
+      <select class="select" id="languageSelect" title="语言" data-i18n-title="lang.label" data-i18n-aria-label="lang.aria" aria-label="选择语言">
         <option value="zh-CN" selected>简体中文</option>
         <option value="en">English</option>
       </select>
-      <button class="btn btn-sm hidden" id="leaveRoomBtn" data-i18n="leave.room">退出房间</button>
+      <button class="btn btn-sm hidden" id="leaveRoomBtn" data-i18n-title="leave.room" data-i18n-aria-label="leave.room" title="退出房间" aria-label="退出房间" data-i18n="leave.room">退出房间</button>
     </div>
   </header>
 
@@ -147,6 +147,7 @@
     <section class="chat-col" id="chatColumn" data-i18n-aria-label="chat.title" aria-label="房间聊天">
       <header class="room-header" id="roomHeader">
         <button type="button" class="btn btn-sm room-back-btn" id="conversationBackBtn" data-i18n-aria-label="conversation.back" aria-label="返回会话列表"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m15 18-6-6 6-6"/></svg></button>
+        <span class="conversation-avatar room-header-avatar" id="conversationAvatar" aria-hidden="true"></span>
         <div class="room-header-id">
           <span class="room-header-name" id="conversationTitle"></span>
           <span class="room-header-meta" id="conversationSubtitle"></span>
@@ -401,6 +402,14 @@
       <div class="room-details-head">
         <h2 class="room-details-title" id="roomDetailsTitle" data-i18n="conversation.details">房间详情</h2>
         <button type="button" class="btn btn-sm" id="roomDetailsCloseBtn" data-i18n-aria-label="conversation.details.close" aria-label="关闭房间详情">×</button>
+      </div>
+
+      <div class="room-profile-hero" id="roomProfile">
+        <span class="conversation-avatar room-profile-avatar" id="roomDetailsAvatar" aria-hidden="true"></span>
+        <div class="room-profile-info">
+          <div class="room-profile-name" id="roomDetailsName"></div>
+          <div class="room-profile-subtitle" id="roomDetailsSubtitle"></div>
+        </div>
       </div>
 
       <section class="card room-members-card" aria-labelledby="roomMembersTitle">
