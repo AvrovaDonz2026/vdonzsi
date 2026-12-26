@@ -24,7 +24,7 @@ export function startStaticServer() {
       const url = new URL(req.url, 'http://127.0.0.1');
       const rel = url.pathname === '/' ? '/index.html' : url.pathname;
       const allowed = rel === '/index.html' || rel === '/i18n.js' || rel === '/signaling.js' ||
-        rel === '/manual-code.js' || rel === '/file-transfer.js' || rel === '/app.js' ||
+        rel === '/manual-code.js' || rel === '/file-transfer.js' || rel === '/peer-bridge.js' || rel === '/app.js' ||
         rel === '/styles.css' || rel.startsWith('/vendor/');
       if (!allowed) { res.writeHead(404); return res.end(); }
       const file = path.normalize(path.join(REPO_ROOT, rel));

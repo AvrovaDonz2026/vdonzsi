@@ -1,5 +1,6 @@
 // Manual-code codec (pure helpers: VD1 envelope, CRC32, base64, room fingerprint).
 import { encodeManualCode, decodeManualCode, roomFingerprint, normalizeRoomToken } from './manual-code.js';
+import { PeerBridge } from './peer-bridge.js';
 // FilePc wire framing, receive geometry, name/MIME sanitation and lane
 // backpressure (pure helpers; on-wire format unchanged).
 import {
@@ -256,6 +257,7 @@ import {
         runEncryptedUrls: null, // { mqtt: string[], nostr: string[] } snapshot at encrypted start; null when not running
         pendingOffers: new Map(), // offerId -> { pc, dcCtrl, offer, createdAt }
         peers: new Map(), // remotePeerId -> PeerSession
+        peerBridge: null, // Room-scoped, one-hop relay through directly connected members.
         localStream: null,
         isMuted: false,
         isCamOff: false,
@@ -1350,10 +1352,10 @@ import {
       // Shared WebRTC options for EVERY peer connection (media PCs and
       // per-peer file PCs alike). Encryption itself does not come from these
       // options: WebRTC media is DTLS-SRTP and data channels are DTLS-SCTP,
-      // with no plaintext mode. These settings only pin the bundled/muxed
-      // transport profile. There is no TURN server in ICE_SERVERS (STUN
-      // only), so no relay path is configured. Peer authentication still
-      // depends on how the SDP fingerprint was delivered (ARCHITECTURE.md §8).
+      // with no plaintext mode. These settings pin the bundled/muxed profile.
+      // ICE_SERVERS has STUN only. PeerBridge can relay through a connected
+      // room member, terminating encryption on that member at each hop.
+      // Peer authentication depends on SDP delivery (ARCHITECTURE.md §9).
       const PC_SECURITY_OPTIONS = {
         bundlePolicy: 'max-bundle',
         rtcpMuxPolicy: 'require'
@@ -1538,6 +1540,64 @@ import {
         }
       }
 
+      function closePeerBridge() {
+        const bridge = state.peerBridge;
+        if (!bridge) return;
+        try { bridge.close(); }
+        finally { if (state.peerBridge === bridge) state.peerBridge = null; }
+      }
+
+      function directPeerOpen(peerId) {
+        const peer = state.peers.get(peerId);
+        return !!(peer && !peer.bridge && peer.dcCtrl?.readyState === 'open');
+      }
+
+      function syncPeerBridge(create = false) {
+        if (!state.peerBridge && create && state.mode !== 'home') {
+          const epoch = state.roomEpoch;
+          const bridge = new PeerBridge({
+            localId: state.peerId,
+            createPeerConnection: () => new RTCPeerConnection({
+              ...PC_SECURITY_OPTIONS, iceServers: ICE_SERVERS, iceCandidatePoolSize: 0,
+            }),
+            hasDirect: directPeerOpen,
+            send: (peerId, frame) => {
+              if (state.peerBridge !== bridge || state.roomEpoch !== epoch || !directPeerOpen(peerId)) return false;
+              try { state.peers.get(peerId).dcCtrl.send(JSON.stringify(frame)); return true; }
+              catch (_) { return false; }
+            },
+            onPeer: (remoteId, pc, ctrl, info) => {
+              pc._bridgeVia = info.via;
+              pc._remotePeerId = remoteId;
+              if (state.peerBridge !== bridge || state.roomEpoch !== epoch || directPeerOpen(remoteId)) {
+                pc.close();
+                return;
+              }
+              bindPeerSession(remoteId, pc, ctrl, 'bridge', true, info);
+            },
+            onReady: (remoteId, pc) => {
+              const session = state.peers.get(remoteId);
+              if (state.peerBridge !== bridge || state.roomEpoch !== epoch || session?.pc !== pc) return;
+              if (state.localStream) return replaceTracksOnNegotiatedPc(pc, state.localStream);
+            },
+            onClose: (remoteId, pc) => {
+              if (state.peerBridge !== bridge || state.roomEpoch !== epoch) return;
+              const session = state.peers.get(remoteId);
+              if (session?.bridge && session.pc === pc) cleanupPeer(remoteId, session);
+            },
+          });
+          state.peerBridge = bridge;
+        }
+        if (state.peerBridge) {
+          state.peerBridge.updatePeers(Array.from(state.peers.keys()).filter(directPeerOpen));
+        }
+      }
+
+      function renderConnectedStatus() {
+        const bridged = openCtrlSessions().filter((peer) => peer.bridge).length;
+        setGlobalStatus(bridged ? 'status.p2p.bridged' : 'status.p2p.connected', 'live', { n: bridged });
+      }
+
       function isCurrentPeerSession(session) {
         return state.peers.get(session.remotePeerId) === session;
       }
@@ -1629,7 +1689,7 @@ import {
         };
       }
 
-      function bindPeerSession(remotePeerId, pc, dcCtrl, direction, negotiated = false) {
+      function bindPeerSession(remotePeerId, pc, dcCtrl, direction, negotiated = false, bridge = null) {
         // Close existing session if replacing
         const previousSession = state.peers.get(remotePeerId) || null;
         if (state.peers.has(remotePeerId)) {
@@ -1640,10 +1700,11 @@ import {
           pc,
           dcCtrl,
           direction,
-          negotiated, // true: pre-negotiated sendrecv slots (envelope/manual) → replaceTrack; false: legacy tracker SDP → addTrack+renegotiate
+          bridge, // { via, routeId } for a real RTC connection through a room member.
+          negotiated, // true: pre-negotiated sendrecv slots (envelope/manual/bridge) → replaceTrack; false: legacy tracker SDP → addTrack+renegotiate
           runId: state.runId, // run that created this binding; old-run trickle is disposed on family stop
           boundEpoch: state.roomEpoch, // room epoch guard for transient chat frames on this binding
-          manual: state.signalMethod === 'manual',
+          manual: !bridge && state.signalMethod === 'manual',
           offerId: null, // exchange id; trickle routing key (set by accept/apply paths)
           trickle: false, // negotiated early-SDP pair (this exchange only)
           filePc: null,
@@ -1716,7 +1777,7 @@ import {
             clearTimeout(session.disconnectTimer);
             session.disconnectTimer = null;
             els.p2pErrorOverlay.classList.add('hidden');
-            setGlobalStatus('status.p2p.connected', 'live');
+            renderConnectedStatus();
             applyLiveSenderBitrate(pc);
             updateFileChannelBadge();
             renderReceiverMonitors();
@@ -1922,6 +1983,7 @@ import {
         if (!session || (expectedSession && session !== expectedSession)) return;
         session.detached = true;
         state.peers.delete(remotePeerId);
+        syncPeerBridge();
         updateAutoFallback(state.runId);
         if (state.manualAnswer?.session === session) state.manualAnswer = null;
         if (state.manualPublishedAnswer?.session === session) state.manualPublishedAnswer = null;
@@ -1962,6 +2024,7 @@ import {
         removeVideoTile('peer_' + remotePeerId);
         updatePeerCount();
         updateFileChannelBadge();
+        if (hasConnectedPeer()) renderConnectedStatus();
         renderReceiverMonitors(); // Row disappears with the session
         renderViewQualityControls();
         // The live pill mirrors "at least one connected peer". When the last
@@ -2197,6 +2260,8 @@ import {
           ctrlOpenHandled = true;
           if (!isCurrentPeerSession(session)) return;
           session.everOpenedCtrl = true; // liveness: proves this channel WAS open (transient closes are not deaths)
+          if (!session.bridge) syncPeerBridge(true);
+          renderConnectedStatus();
           if (session.manual) clearPeerConnectWatchdog(session);
           updateFileChannelBadge();
           sendDeviceInfo(session);
@@ -2359,7 +2424,9 @@ import {
           if (typeof ev.data !== 'string' || ev.data.length > MAX_SIGNAL_FRAME_CHARS) return;
           let msg;
           try { msg = JSON.parse(ev.data); } catch (_) { return; }
-          if (!msg || typeof msg.type !== 'string' || (msg.sdp !== undefined && !validSdp(msg.sdp))) return;
+          if (!msg || typeof msg.type !== 'string') return;
+          if (!session.bridge && state.peerBridge?.handle(session.remotePeerId, msg)) return;
+          if (msg.sdp !== undefined && !validSdp(msg.sdp)) return;
           if (msg.type === 'dc-ping') {
             // Heartbeat reply ONLY (nothing else): the requester's liveness
             // is proven by THIS exact response shape.
@@ -2841,10 +2908,11 @@ import {
       function buildPeerInfoTitle(session) {
         if (!session) return '';
         const lines = [];
+        if (session.bridge) lines.push(t('peer.bridge', { id: shortPeerId(session.bridge.via) }));
         if (session.remoteDisplayName) lines.push(`${t('display.name.label')}: ${session.remoteDisplayName}`);
         const shortUuid = shortPeerId(session.remotePeerId);
         if (shortUuid) lines.push(`${t('peer.uuid.label')}: ${shortUuid}`);
-        if (session.remoteAddress) lines.push(`${t('peer.ip.label')}: ${session.remoteAddress}`);
+        if (session.remoteAddress) lines.push(`${t(session.bridge ? 'peer.bridge.ip' : 'peer.ip.label')}: ${session.remoteAddress}`);
         const ua = session.remoteUA || (session.device && session.device.ua) || null;
         if (ua) lines.push(`${t('peer.ua.label')}: ${ua}`);
         return lines.join('\n');
@@ -3041,7 +3109,8 @@ import {
             parts.push(`RTT ${m && m.rtt != null ? m.rtt : '--'} ms`);
             if (m && m.codec) parts.push(t('rcv.codec', { codec: m.codec }));
           }
-          if (session.remoteAddress) parts.push(`${t('peer.ip.label')}: ${session.remoteAddress}`);
+          if (session.bridge) parts.push(t('peer.bridge', { id: shortPeerId(session.bridge.via) }));
+          if (session.remoteAddress) parts.push(`${t(session.bridge ? 'peer.bridge.ip' : 'peer.ip.label')}: ${session.remoteAddress}`);
           const ua = session.remoteUA || (dev && dev.ua) || null;
           if (ua) parts.push(`${t('peer.ua.label')}: ${truncateText(ua, 40)}`);
           if (parts.length) {
@@ -10050,7 +10119,9 @@ import {
                 els.statRes.textContent = metrics.width && metrics.height ? `${metrics.width}×${metrics.height} @${metrics.fps}` : '--';
                 els.statRtt.textContent = metrics.rttMs !== null ? `${metrics.rttMs} ms` : '-- ms';
                 els.statLoss.textContent = `${metrics.packetsLost} / ${metrics.codecName || '--'}`;
-                els.icePairType.textContent = 'ICE: ' + (metrics.pairDesc || 'P2P');
+                els.icePairType.textContent = session.bridge
+                  ? t('peer.bridge', { id: shortPeerId(session.bridge.via) }) + ' · ICE: ' + (metrics.pairDesc || 'P2P')
+                  : 'ICE: ' + (metrics.pairDesc || 'P2P');
                 els.hudStreamChip.textContent = metrics.width && metrics.height
                   ? t('hud.stream', { res: metrics.width + '×' + metrics.height, fps: metrics.fps, mbps: displayMbps.toFixed(1), ms: metrics.rttMs ?? '--' })
                   : t('hud.stream.rtt', { ms: metrics.rttMs ?? '--' });
@@ -10086,7 +10157,8 @@ import {
       function updatePeerCount() {
         els.peerCountLabel.textContent = t('peers.count', { n: state.peers.size });
         updateChatStatus(); // also refreshes the conversation identity/list
-        updateVoiceUI(); // ends with renderRoomMembers()
+        updateVoiceUI();
+        renderRoomMembers();
       }
 
       function updateFileChannelBadge() {
@@ -12685,12 +12757,16 @@ import {
             initialSeed: session.remoteDisplayName || shortId,
             shortId,
             self: false,
+            bridge: session.bridge,
             voice: session.remoteVoiceState || 'off',
           });
         });
         rows.forEach((row) => {
           const el = document.createElement('div');
           el.className = 'room-member';
+          el.dataset.peerId = row.id;
+          el.dataset.connection = row.self ? 'self' : row.bridge ? 'bridge' : 'direct';
+          if (row.bridge) el.dataset.bridgeVia = row.bridge.via;
           const avatar = document.createElement('span');
           avatar.className = 'conversation-avatar room-member-avatar';
           avatar.setAttribute('aria-hidden', 'true');
@@ -12712,6 +12788,11 @@ import {
             const uTag = document.createElement('span');
             uTag.textContent = `${t('peer.uuid.label')}: ${row.shortId}`;
             tags.appendChild(uTag);
+          }
+          if (row.bridge) {
+            const routeTag = document.createElement('span');
+            routeTag.textContent = t('peer.bridge', { id: shortPeerId(row.bridge.via) });
+            tags.appendChild(routeTag);
           }
           if (row.voice === 'live' || row.voice === 'muted') {
             const v = document.createElement('span');
@@ -13400,6 +13481,7 @@ import {
         // window and stays identity-guarded, so a room entered immediately
         // afterwards can never be cleaned up by this stale pass.
         const draining = broadcastPeerLeave();
+        closePeerBridge();
         endChatSyncIn('clear', { notifyCancel: false });
         const leavingSessions = Array.from(state.peers.entries());
         stopLocalMedia(true);
@@ -13950,7 +14032,10 @@ import {
       // (explicit reconnect buttons): full recovery — every peer torn down.
       async function restartSelectedSignaling({ keepEstablished = false } = {}) {
         if (keepEstablished) cleanupProvisionalPeers();
-        else Array.from(state.peers.keys()).forEach((id) => cleanupPeer(id));
+        else {
+          closePeerBridge();
+          Array.from(state.peers.keys()).forEach((id) => cleanupPeer(id));
+        }
         els.p2pErrorOverlay.classList.add('hidden');
         if (state.signalMethod === 'manual') {
           manualDiscardInvite();

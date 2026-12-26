@@ -19,7 +19,8 @@
     "test:receipts": "node chat-receipts.e2e.mjs && node receipt-reconnect.e2e.mjs && node offline-read.e2e.mjs",
     "test:enhancements": "node chat-enhancements.e2e.mjs",
     "test:multiroom": "node multiroom.e2e.mjs",
-    "test:mesh": "node mesh-recovery.e2e.mjs && node mesh-tracker.e2e.mjs"
+    "test:mesh": "node mesh-recovery.e2e.mjs && node mesh-tracker.e2e.mjs",
+    "test:bridge": "node peer-bridge.e2e.mjs"
   },
   "dependencies": {
     "playwright": "1.62.0",
