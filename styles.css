@@ -4164,11 +4164,11 @@
       .chat-pinned-banner { padding: 6px 10px; }
       .chat-typing { padding: 0 10px 2px; }
     }
-    /* Landscape on short viewports: let the timeline shrink instead of
-       pushing the floating composer past the bottom edge. */
+    /* Short landscape viewports keep the composer and voice controls inside
+       the chat card while the scrollable media pane gives up height. */
     @media (max-height: 520px) and (orientation: landscape) {
-      .chat-card.conversation-chat,
-      .chat-card.conversation-chat:has(#chatSearchBar:not(.hidden)) { min-height: 0; }
+      .chat-card.conversation-chat { min-height: calc(72px + 120px); }
+      .chat-card.conversation-chat:has(#chatSearchBar:not(.hidden)) { min-height: calc(72px + 170px); }
       .chat-scroll-area { min-height: 72px; }
       .chat-list { padding-top: 10px; padding-bottom: 16px; }
       .chat-composer { padding-top: 4px; padding-bottom: 6px; }

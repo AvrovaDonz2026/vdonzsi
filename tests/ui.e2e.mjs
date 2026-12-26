@@ -1497,6 +1497,22 @@ async function testShellResizeRegression() {
     assert(b.x >= 0 && b.y >= 0 && b.x + b.width <= 1440 && b.y + b.height <= 900,
       `desktop ${sel} escapes page: ${JSON.stringify(b)}`);
   }
+  // Expanded media must yield space to chat controls on short landscape screens.
+  for (const viewport of [{ width: 812, height: 375 }, { width: 667, height: 375 }]) {
+    await page.setViewportSize(viewport);
+    for (const searchOpen of [false, true]) {
+      if (searchOpen) await frame.locator('#chatSearchBtn').click();
+      await settled();
+      const frameBox = await box(page.locator('iframe[data-room-frame].is-visible'));
+      for (const selector of ['#chatInput', '#chatSendBtn', '#btnVoiceJoin']) {
+        const control = await box(frame.locator(selector));
+        assert(control && control.y >= frameBox.y && control.y + control.height <= frameBox.y + frameBox.height + 1,
+          `landscape ${selector} clipped at ${viewport.width}, search=${searchOpen}: ${JSON.stringify(control)} frame=${JSON.stringify(frameBox)}`);
+      }
+      if (searchOpen) await frame.locator('#chatSearchClose').click();
+    }
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
   // Reopen drawer for nickname: save updates own member row immediately.
   await frame.locator('#roomDetailsBtn').click();
   await frame.locator('#roomDetailsPanel').waitFor({ state: 'visible', timeout: 5000 });
