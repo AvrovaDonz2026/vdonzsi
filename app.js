@@ -14846,15 +14846,17 @@ import {
         enterMode(parsed.mode, parsed.roomId, parsed.clean, parsed.signal);
       });
 
-      // Day / Night Paper Theme Toggle (Antiphon style)
+      // Day / night theme
       const THEME_STORAGE_KEY = 'v_donz_si_theme_v1';
       const themeToggleBtn = $('themeToggleBtn');
+      const themeColorMeta = document.querySelector('meta[name="theme-color"]');
       function applyTheme(mode, persist = true) {
         const next = mode === 'night' ? 'night' : 'day';
         // Both roots carry the mode: CSS keys on html, body mirrors it for
         // markup/tests that read the document body.
         document.documentElement.setAttribute('data-mode', next);
         document.body.setAttribute('data-mode', next);
+        themeColorMeta.setAttribute('content', next === 'night' ? '#17212b' : '#ffffff');
         if (themeToggleBtn) {
           // The label names the ACTION (switch to the other mode), so it must
           // stay tied to the current mode across reloads and language changes.

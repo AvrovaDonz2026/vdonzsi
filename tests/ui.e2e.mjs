@@ -742,13 +742,15 @@ async function testPillDotShrink() {
   const { context, page } = await openPage({ viewport: { width: 375, height: 812 } });
   const dot = await page.evaluate(() => {
     const pill = document.getElementById('globalStatusPill');
+    const before = pill.querySelector('.dot').getBoundingClientRect();
     // Constrain the pill so the flex row must squeeze its children.
     pill.style.maxWidth = '140px';
     document.getElementById('globalStatusText').textContent = 'x'.repeat(120);
-    const r = pill.querySelector('.dot').getBoundingClientRect();
-    return { w: r.width, h: r.height };
+    const after = pill.querySelector('.dot').getBoundingClientRect();
+    return { before: { w: before.width, h: before.height }, after: { w: after.width, h: after.height } };
   });
-  assert(Math.round(dot.w) === 6 && Math.round(dot.h) === 6, `.pill .dot shrank to ${dot.w}x${dot.h}`);
+  assert(dot.after.w === dot.before.w && dot.after.h === dot.before.h,
+    `.pill .dot shrank from ${dot.before.w}x${dot.before.h} to ${dot.after.w}x${dot.after.h}`);
   await context.close();
 }
 
