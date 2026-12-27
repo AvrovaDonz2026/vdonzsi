@@ -2104,6 +2104,35 @@ async function testShellPinContextReplyDividers() {
   await context.close();
 }
 
+async function testMeetingViewport() {
+  for (const [mode, width, height] of [['push', 1440, 900], ['view', 375, 812], ['push', 812, 375]]) {
+    const { context, page } = await openPage({
+      hash: `?embed=1#${mode}=ui-stage-room&signal=manual`, viewport: { width, height }, touch: width < 900,
+    });
+    await ensureConversationVisible(page);
+    await closeDetails(page);
+    await ensureMediaOpen(page);
+    const geometry = await page.evaluate((mode) => {
+      const bounds = (sel) => document.querySelector(sel).getBoundingClientRect();
+      const panel = bounds('#roomMediaPanel');
+      const stage = bounds('#videoStage');
+      const action = bounds(mode === 'push' ? '#btnStartCam' : '#btnUnmuteView');
+      const controls = bounds('#controlsCard');
+      return {
+        stage: stage.height > 0 && stage.top >= panel.top && stage.bottom <= panel.bottom + 1,
+        action: action.height > 0 && action.top >= controls.top && action.bottom <= Math.min(controls.bottom, panel.bottom) + 1,
+        chat: bounds('#chatSendBtn').bottom <= innerHeight + 1,
+      };
+    }, mode);
+    assert(Object.values(geometry).every(Boolean), `${mode} ${width} clipped: ${JSON.stringify(geometry)}`);
+    await page.click('#stageFullscreenBtn');
+    await page.waitForFunction(() => document.fullscreenElement === document.querySelector('#videoStage'));
+    await page.click('#stageFullscreenBtn');
+    await page.waitForFunction(() => !document.fullscreenElement);
+    await context.close();
+  }
+}
+
 async function testRoomMediaToggle() {
   for (const [hash, defaultOpen] of [[ROOM_HASH, false], ['?embed=1#view=ui-media-room&signal=manual', true]]) {
     const { context, page } = await openPage({ hash });
@@ -2165,6 +2194,7 @@ async function main() {
     ['shell draft + room search', () => testShellDraftAndRoomSearch()],
     ['shell pin/context/reply/dividers', () => testShellPinContextReplyDividers()],
     ['room media toggle', () => testRoomMediaToggle()],
+    ['meeting viewport', () => testMeetingViewport()],
     ['same-room mode switch + locale', () => testSameRoomModeSwitchAndLocale()],
     ['scroll position preserved', () => testScrollPositionPreserved()],
     ['file chat invitation', () => testFileChatInvitation()],

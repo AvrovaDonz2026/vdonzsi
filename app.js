@@ -378,6 +378,7 @@ import {
         displayNameSaveBtn: $('displayNameSaveBtn'),
         btnUnmuteView: $('btnUnmuteView'),
         btnFullscreen: $('btnFullscreen'),
+        stageFullscreenBtn: $('stageFullscreenBtn'),
         btnPip: $('btnPip'),
         btnEnterClean: $('btnEnterClean'),
         btnReconnectView: $('btnReconnectView'),
@@ -845,6 +846,7 @@ import {
         renderCaptureReadout();
         renderModeTexts(state.mode);
         refreshAllTileLabels();
+        updateStageFullscreen();
         renderSelfInfoLine();
         if (state.mode !== 'home') syncPanelApplyRow();
         setMediaButtonStates();
@@ -1481,6 +1483,10 @@ import {
         if (!isLocal && typeof tileId === 'string' && tileId.slice(0, 5) === 'peer_') {
           const peerSession = state.peers.get(tileId.slice(5));
           if (peerSession) {
+            if (tile.dataset.userMuted === undefined && peerSession.tileMuted === '1') {
+              tile.dataset.userMuted = '1';
+              tile.querySelector('[data-mute]').textContent = t('tile.unmute');
+            }
             const infoTitle = buildPeerInfoTitle(peerSession);
             if (infoTitle) tile.title = infoTitle;
             else tile.removeAttribute('title');
@@ -1646,6 +1652,29 @@ import {
         return true;
       }
 
+      // Stopping a capture doesn't end the other browser's negotiated receiver.
+      // Signal explicit stops; a transient RTP mute alone must not unpin a tile.
+      function sendMediaState(session) {
+        if (session.dcCtrl?.readyState !== 'open') return;
+        try { session.dcCtrl.send(JSON.stringify({ type: 'media-state', active: !!state.localStream })); } catch (_) {}
+      }
+
+      function syncRemoteTile(session) {
+        if (!isCurrentPeerSession(session)) return;
+        const id = 'peer_' + session.remotePeerId;
+        const tile = document.getElementById('tile_' + id);
+        const stream = session.remoteStream;
+        const video = stream?.getVideoTracks().find((track) => track.readyState === 'live');
+        if (!video || session.remoteMediaActive === false) {
+          if (tile) {
+            session.tileMuted = tile.dataset.userMuted;
+            removeVideoTile(id);
+          }
+        } else if (!video.muted && !tile) {
+          upsertVideoTile(id, stream, getRemoteTileLabel(session), false);
+        }
+      }
+
       // One owner for an incoming remote track (native 'track' event OR a
       // reconciled track that arrived before binding installed the listener).
       // Idempotent per track; rendering follows the same muted/live rules.
@@ -1661,30 +1690,16 @@ import {
           renderViewQualityControls();
           if (state.selectedViewPeerId === remoteId) sendViewerQualityRequest(session);
         }
-        // Alternate file-only rooms negotiate sendrecv slots up front, so a
-        // muted/blank track can arrive long before the sender starts. Don't
-        // render a blank tile until this track is live; the tile appears on
-        // the first unmute instead.
-        if (ev.track.muted) {
-          const showWhenLive = () => {
-            if (!isCurrentPeerSession(session)) return;
-            upsertVideoTile('peer_' + remoteId, session.remoteStream, getRemoteTileLabel(session), false);
-          };
-          ev.track.addEventListener('unmute', showWhenLive, { once: true });
-          ev.track.addEventListener('ended', () => {
-            ev.track.removeEventListener('unmute', showWhenLive);
-          }, { once: true });
-        } else {
-          upsertVideoTile('peer_' + remoteId, session.remoteStream, getRemoteTileLabel(session), false);
+        // Audio can arrive first, including silence from a bridge. Only a
+        // live video track should claim a cell in the meeting grid.
+        if (ev.track.kind === 'video') {
+          ev.track.onunmute = () => syncRemoteTile(session);
+          syncRemoteTile(session);
         }
         ev.track.onended = () => {
           if (!isCurrentPeerSession(session)) return;
-          if (session.remoteStream) {
-            session.remoteStream.removeTrack(ev.track);
-            if (session.remoteStream.getTracks().length === 0) {
-              removeVideoTile('peer_' + remoteId);
-            }
-          }
+          session.remoteStream.removeTrack(ev.track);
+          syncRemoteTile(session);
           if (state.mode === 'view') renderViewQualityControls();
         };
       }
@@ -2262,6 +2277,7 @@ import {
           session.everOpenedCtrl = true; // liveness: proves this channel WAS open (transient closes are not deaths)
           if (!session.bridge) syncPeerBridge(true);
           renderConnectedStatus();
+          sendMediaState(session);
           if (session.manual) clearPeerConnectWatchdog(session);
           updateFileChannelBadge();
           sendDeviceInfo(session);
@@ -2435,6 +2451,11 @@ import {
           }
           if (msg.type === 'dc-pong') {
             session.lastPong = Date.now();
+            return;
+          }
+          if (msg.type === 'media-state' && typeof msg.active === 'boolean') {
+            session.remoteMediaActive = msg.active;
+            syncRemoteTile(session);
             return;
           }
           if (msg.type === 'viewer-quality-request') {
@@ -9822,6 +9843,7 @@ import {
 
           state.localSourceType = sourceType;
           upsertVideoTile('local', stream, getLocalTileLabel(), true);
+          if (!prevStream) state.peers.forEach(sendMediaState);
           applyLocalStreamHint();
           renderCaptureReadout();
           setMediaButtonStates();
@@ -9885,6 +9907,7 @@ import {
         const stream = state.localStream;
         state.localStream = null;
         if (stream) {
+          state.peers.forEach(sendMediaState);
           stream.getTracks().forEach((track) => {
             track.onended = null;
             try { track.stop(); } catch (_) {}
@@ -9977,7 +10000,7 @@ import {
         els.statRtt.textContent = '-- ms';
         els.statLoss.textContent = '--';
         els.icePairType.textContent = 'ICE: --';
-        els.hudStreamChip.textContent = t('hud.stream.wait');
+        els.hudStreamChip.textContent = t(hasConnectedPeer() ? 'hud.connected' : 'hud.stream.wait');
       }
 
       function startStatsLoop() {
@@ -13469,6 +13492,7 @@ import {
       }
 
       function leaveCurrentRoom(resetHash = true, keepRoomEntry = false) {
+        exitStageFullscreen();
         if (typeof hideChatContextMenu === 'function') hideChatContextMenu(false);
         if (typeof hideConversationContextMenu === 'function') hideConversationContextMenu(false);
         cancelConversationLongPress();
@@ -13961,9 +13985,38 @@ import {
         showToast(t('view.unmuted.toast'), 'ok');
       });
 
-      els.btnFullscreen.addEventListener('click', () => {
-        if (els.videoStage.requestFullscreen) els.videoStage.requestFullscreen().catch(() => {});
-      });
+      function updateStageFullscreen() {
+        const expanded = document.fullscreenElement === els.videoStage || els.videoStage.classList.contains('stage-expanded');
+        const label = t(expanded ? 'btn.view.exitFullscreen' : 'btn.view.fullscreen');
+        els.stageFullscreenBtn.setAttribute('aria-pressed', String(expanded));
+        els.stageFullscreenBtn.setAttribute('aria-label', label);
+        els.stageFullscreenBtn.title = label;
+      }
+      function exitStageFullscreen() {
+        if (document.fullscreenElement === els.videoStage) {
+          document.exitFullscreen().catch(() => showToast(t('view.fullscreen.fail'), 'err'));
+        }
+        els.videoStage.classList.remove('stage-expanded');
+        updateStageFullscreen();
+      }
+      async function toggleStageFullscreen() {
+        if (document.fullscreenElement === els.videoStage || els.videoStage.classList.contains('stage-expanded')) {
+          exitStageFullscreen();
+          return;
+        }
+        const epoch = state.roomEpoch;
+        if (document.fullscreenEnabled && els.videoStage.requestFullscreen) {
+          try { await els.videoStage.requestFullscreen(); return; }
+          catch (_) { /* Some mobile browsers only support fullscreen for a single video. */ }
+        }
+        if (epoch !== state.roomEpoch || !state.roomUi.mediaVisible) return;
+        els.videoStage.classList.add('stage-expanded');
+        updateStageFullscreen();
+        els.stageFullscreenBtn.focus();
+      }
+      document.addEventListener('fullscreenchange', updateStageFullscreen);
+      els.stageFullscreenBtn.addEventListener('click', toggleStageFullscreen);
+      els.btnFullscreen.addEventListener('click', toggleStageFullscreen);
 
       els.btnPip.addEventListener('click', () => {
         const targetVideo = els.videoGrid.querySelector('.video-tile.pinned video') ||
@@ -14575,6 +14628,11 @@ import {
         }
       }, true);
       document.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape' && els.videoStage.classList.contains('stage-expanded')) {
+          ev.preventDefault();
+          exitStageFullscreen();
+          return;
+        }
         if (ev.key === 'Escape' && chatSearchState().resultsOpen) {
           ev.preventDefault();
           ev.stopPropagation();

@@ -179,8 +179,11 @@
 
           <div class="stage-hud">
             <div class="hud-chip" id="hudRoleChip">MODE</div>
-            <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+            <div class="stage-actions">
               <div class="hud-chip" id="hudStreamChip">-- × -- @ -- fps · -- Mbps</div>
+              <button type="button" class="hud-chip" id="stageFullscreenBtn" aria-controls="videoStage" aria-pressed="false" data-i18n-aria-label="btn.view.fullscreen" aria-label="全屏播放">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/><path d="M9 3v6H3m18 0h-6V3m0 18v-6h6M3 15h6v6"/></svg>
+              </button>
               <button class="hud-chip hidden" id="exitCleanBtn" style="cursor: pointer;" data-i18n="exit.clean">退出纯净模式</button>
             </div>
           </div>
@@ -200,8 +203,8 @@
         </div>
 
         <!-- Media Controls Card -->
-        <div class="card" id="controlsCard">
-          <div class="card-title">
+        <div class="card" id="controlsCard" role="region" aria-labelledby="controlsCardTitle">
+          <div class="visually-hidden">
             <span id="controlsCardTitle" data-i18n="controls.push">采集与参数</span>
           </div>
           <!-- Push Controls -->

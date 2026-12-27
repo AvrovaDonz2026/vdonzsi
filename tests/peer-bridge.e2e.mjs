@@ -1003,6 +1003,19 @@ async function groupCore() {
       'answerer camera frames advance');
     await runScreenShareThroughBridge(a, b, c, UUID.B, log);
 
+    const remoteTile = c.page.locator(`#tile_peer_${UUID.A}`);
+    await c.page.bringToFront();
+    await remoteTile.locator('[data-mute]').click();
+    await remoteTile.locator('[data-pin]').click();
+    await a.page.click('#btnStopMedia');
+    await remoteTile.waitFor({ state: 'detached', timeout: 10000 });
+    await c.page.locator('#tile_local video').waitFor({ state: 'visible', timeout: 10000 });
+    await a.page.click('#btnStartCam');
+    await waitFor(async () => remoteTile.locator('video').evaluateAll((videos) =>
+      videos.length === 1 && videos[0].readyState >= 2 && videos[0].currentTime > 0 && videos[0].muted),
+    'remote camera resumes once with the viewer mute preserved');
+    log('capture', 'stop removes pinned remote; restart restores live video and viewer mute');
+
     await runInvalidBridgeFrames(a, b, c, log);
     await assertNoDirectConnected(a, UUID.C, 'post-invalid');
     await assertNoDirectConnected(c, UUID.A, 'post-invalid');
