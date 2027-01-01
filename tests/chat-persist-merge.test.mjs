@@ -3,21 +3,44 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
+import { webcrypto } from 'node:crypto';
 
 const source = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
 function extract(name) {
-  const start = source.search(new RegExp(`^      function ${name}\\(`, 'm'));
+  const start = source.search(new RegExp(`^      (?:async )?function ${name}\\(`, 'm'));
   assert.notEqual(start, -1, name);
   const tail = source.slice(start), end = tail.indexOf('\n      }');
   assert.notEqual(end, -1, name);
   return tail.slice(0, end + '\n      }'.length);
 }
-const context = vm.createContext({ Map, Set, CHAT_RETENTION_MAX_RECORDS: 200,
-  CHAT_REACTION_EMOJI: ['👍', '❤️', '😂', '😮', '😢', '🎉'], CHAT_REACTION_MAX_PEERS: 64,
-  CHAT_REACTION_EMOJI_SET: new Set(['👍', '❤️', '😂', '😮', '😢', '🎉']) });
-vm.runInContext(['chatRecordAid', 'chatRecordSuppressedByExclusions', 'chatEnhancementRevision',
-  'advanceChatEnhancementRevision', 'applyChatReaction', 'mergeChatPersistReceiptState',
-  'mergeChatPersistContentState', 'mergeChatPersistRecords'].map(extract).join('\n'), context);
+function createTab() {
+  const tab = vm.createContext({ Map, Set, crypto: webcrypto, TextEncoder, TextDecoder,
+    state: { peerId: 'same-browser-peer' }, MAX_BASE_PCS: 8,
+    CHAT_RETENTION_MAX_RECORDS: 200, CHAT_TEXT_MAX_CODEPOINTS: 4000, CHAT_NAME_MAX_CODEPOINTS: 64,
+    CHAT_REACTION_EMOJI: ['👍', '❤️', '😂', '😮', '😢', '🎉'], CHAT_REACTION_MAX_PEERS: 64,
+    CHAT_REACTION_EMOJI_SET: new Set(['👍', '❤️', '😂', '😮', '😢', '🎉']) });
+  // Run the production page-local initializer independently, not a test actor
+  // override. Both simulated pages intentionally share the same peerId.
+  const actor = source.match(/^      const chatEnhancementActor = .*;$/m);
+  assert.ok(actor, 'production page-local operation actor');
+  vm.runInContext([actor[0], ...['chatRecordAid', 'chatRecordSuppressedByExclusions',
+    'sanitizeChatReactions', 'chatEnhancementRevision', 'sanitizeChatEnhancementClock',
+    'compareChatEnhancementClocks', 'compactChatReactionState', 'chatEnhancementState',
+    'nextChatEnhancementClock', 'advanceChatEditClock', 'chatReactionSnapshot',
+    'chatVisibleReactionPeers', 'applyChatReaction', 'mergeChatPersistReceiptState',
+    'mergeChatPersistContentState', 'mergeChatPersistRecords', 'sanitizeChatText',
+    'sanitizeChatName', 'sanitizeChatReplyTo', 'chatReceiptEligible', 'persistedChatRecord',
+    'sanitizeStoredChatRecord', 'encryptChatRecords', 'decryptChatRecords'].map(extract)].join('\n'), tab);
+  return tab;
+}
+const context = createTab();
+function edit(tab, rec, text) {
+  rec.text = text;
+  rec.edited = true;
+  tab.advanceChatEditClock(rec);
+}
+const base = { id: 'concurrent', from: 'same-browser-peer', fromShort: 'same', name: 'Author',
+  text: 'original', ts: 10, kind: 'text', mine: true, read: true };
 function merge(latest, page, exclusions = new Map(), mode = 'merge', clearAt = 0) {
   return structuredClone(context.mergeChatPersistRecords(latest, page, exclusions, mode, clearAt));
 }
@@ -37,23 +60,26 @@ test('R01 same-id page read ACK survives persist and a later stale flush without
   assert.deepEqual(page, pageBefore, 'the in-flight page snapshot is not mutated');
 });
 
-test('same-id edits survive reload and stale flushes while retaining durable non-content fields', () => {
+test('legacy revisions upgrade without losing edits, reaction removals or durable non-content fields', () => {
   const original = { ...record, text: 'original', edited: false };
   delete original.reactions;
   const edited = { ...original, text: 'first edit', edited: true, enhancementRev: 1,
     replyTo: null, delivery: 'delivered' };
-  const expected = { ...original, text: edited.text, edited: true, enhancementRev: 1, delivery: 'delivered' };
-  assert.deepEqual(merge([original], [edited]), [expected]);
-  assert.deepEqual(merge([expected], [original]), [expected], 'an unedited flush cannot undo the edit');
+  const [upgraded] = merge([original], [edited]);
+  assert.equal(upgraded.text, edited.text);
+  assert.equal(upgraded.delivery, 'delivered');
+  assert.deepEqual(upgraded.replyTo, original.replyTo);
+  assert.ok(upgraded.enhancementState.edit);
+  assert.deepEqual(merge([upgraded], [original]), [upgraded], 'an unedited flush cannot undo the edit');
   const second = { ...edited, text: 'second edit', enhancementRev: 2 };
-  const [result] = merge([expected], [second]);
+  const [result] = merge([upgraded], [second]);
   assert.equal(result.text, second.text);
   assert.deepEqual(result.replyTo, record.replyTo, 'other durable content is retained');
-  assert.equal(merge([result], [edited])[0].text, second.text, 'an older edited snapshot cannot undo a newer edit');
-  assert.equal(merge([{ ...record, text: 'legacy edit' }], [record])[0].text, record.text,
-    'the page wins when both edited records have no revision');
-  assert.equal(merge([result], [{ ...second, text: 'current edit' }])[0].text, 'current edit',
-    'the page wins a logical revision tie');
+  assert.equal(merge([result], [edited])[0].text, second.text, 'older legacy revisions cannot undo a newer edit');
+  const legacy = { ...record, text: 'legacy edit' };
+  assert.equal(merge([legacy], [record])[0].text, merge([record], [legacy])[0].text,
+    'unversioned edits have a deterministic fallback');
+  assert.equal(merge([upgraded], [legacy])[0].text, edited.text, 'unversioned text cannot erase versioned text');
 });
 
 test('legacy reaction snapshots join distinct peer sets without duplicating reactors', () => {
@@ -65,7 +91,7 @@ test('legacy reaction snapshots join distinct peer sets without duplicating reac
   assert.deepEqual([latest, page], before, 'reaction snapshots are not mutated');
 });
 
-test('versioned reactions preserve adds, peer removals and empty removals across stale flushes', () => {
+test('legacy versioned reactions preserve peer removals and empty removals during upgrade', () => {
   const latest = { ...record, enhancementRev: 1, reactions: { '👍': ['alice', 'bob'], '❤️': ['bob'] } };
   const removed = { ...latest, enhancementRev: 2, reactions: { '👍': ['bob'], '❤️': ['bob'] } };
   const [result] = merge([latest], [removed]);
@@ -76,29 +102,173 @@ test('versioned reactions preserve adds, peer removals and empty removals across
   const [cleared] = merge([result], [empty]);
   assert.equal(Object.hasOwn(cleared, 'reactions'), false);
   assert.deepEqual(merge([cleared], [result]), [cleared], 'last-reaction removal survives a stale flush');
-  const added = { ...cleared, enhancementRev: 4, reactions: { '🎉': ['carol'] } };
-  assert.deepEqual(merge([cleared], [added]), [added], 'a later add survives the earlier empty snapshot');
-  assert.deepEqual(merge([added], [cleared]), [added]);
-  assert.deepEqual(merge([added], [{ ...added, reactions: { '👍': ['alice'] } }])[0].reactions,
-    { '👍': ['alice'] }, 'equal versions prefer the current page instead of unioning a possible removal');
+  const added = { ...empty, enhancementRev: 4, reactions: { '🎉': ['carol'] } };
+  const [newest] = merge([cleared], [added]);
+  assert.deepEqual(newest.reactions, added.reactions);
+  assert.deepEqual(merge([added], [cleared]), [newest]);
 });
 
-test('reaction operations advance a bounded local revision only when the peer set changes', () => {
-  const rec = { id: 'reaction' };
-  assert.equal(context.applyChatReaction(rec, '👍', 'alice', 'add'), true);
-  assert.equal(rec.enhancementRev, 1);
-  assert.equal(context.applyChatReaction(rec, '👍', 'alice', 'add'), false);
-  assert.equal(context.applyChatReaction(rec, '👍', 'bob', 'remove'), false);
-  assert.equal(rec.enhancementRev, 1);
-  assert.equal(context.applyChatReaction(rec, '👍', 'alice', 'remove'), true);
-  assert.equal(rec.enhancementRev, 2);
-  assert.equal(Object.hasOwn(rec, 'reactions'), false, 'the removal revision survives an empty peer set');
-  for (const invalid of [-1, Infinity, Number.MAX_SAFE_INTEGER + 1, '4']) {
-    assert.equal(context.chatEnhancementRevision({ enhancementRev: invalid }), 0);
+test('independent tabs preserve concurrent edit and reaction snapshots in both flush orders', () => {
+  const tabA = createTab(), tabB = createTab();
+  assert.equal(tabA.state.peerId, tabB.state.peerId, 'tabs share the real stable peer identity');
+  const a = structuredClone(base), b = structuredClone(base);
+  edit(tabA, a, 'edited in tab A');
+  assert.equal(tabB.applyChatReaction(b, '👍', tabB.state.peerId, 'add'), true);
+  const editClock = a.enhancementState.edit;
+  const reactionClock = b.enhancementState.reactions['👍'].peers[0].clock;
+  assert.equal(editClock[0], reactionClock[0], 'the operations genuinely tie their local counters');
+  assert.notEqual(editClock[1], reactionClock[1], 'operation actors are page-local, not peerId');
+  const [joined] = merge([a], [b]);
+  assert.equal(joined.text, a.text);
+  assert.deepEqual(joined.reactions, structuredClone(b.reactions));
+  assert.deepEqual(merge([b], [a]), [joined]);
+  const legacy = { ...base, edited: true, text: 'stale legacy edit', enhancementRev: 1000 };
+  const [withLegacy] = merge([joined], [legacy]);
+  assert.equal(withLegacy.text, joined.text, 'a large old whole-record counter is not an edit operation clock');
+  assert.deepEqual(withLegacy.reactions, joined.reactions, 'a legacy revision cannot erase a versioned reaction');
+  assert.deepEqual(withLegacy.enhancementState.edit, joined.enhancementState.edit);
+  assert.deepEqual(merge([legacy], [joined]), [withLegacy]);
+  for (const stale of [base, a, b]) {
+    assert.deepEqual(merge([joined], [stale]), [joined]);
+    assert.deepEqual(merge([stale], [joined]), [joined]);
   }
-  rec.enhancementRev = Number.MAX_SAFE_INTEGER;
-  context.advanceChatEnhancementRevision(rec);
-  assert.equal(rec.enhancementRev, Number.MAX_SAFE_INTEGER);
+  const laterEdit = structuredClone(a);
+  edit(tabA, laterEdit, 'another edit from a reaction-unaware tab');
+  const [later] = merge([joined], [laterEdit]);
+  assert.equal(later.text, laterEdit.text);
+  assert.deepEqual(later.reactions, structuredClone(b.reactions), 'a newer edit must not erase a concurrent reaction');
+  tabB.applyChatReaction(b, '❤️', 'another-peer', 'add');
+  const [withReaction] = merge([later], [b]);
+  assert.equal(withReaction.text, laterEdit.text, 'a newer reaction must not erase a concurrent edit');
+  assert.deepEqual(withReaction.reactions, structuredClone(b.reactions));
+});
+
+test('concurrent edits are ordered by operation identity and stale edited flushes cannot win ties', () => {
+  const tabA = createTab(), tabB = createTab();
+  const a = structuredClone(base), b = structuredClone(base);
+  edit(tabA, a, 'edit A');
+  edit(tabB, b, 'edit B');
+  assert.equal(a.enhancementState.edit[0], b.enhancementState.edit[0]);
+  const winner = a.enhancementState.edit[1] > b.enhancementState.edit[1] ? a : b;
+  const loser = winner === a ? b : a;
+  const [joined] = merge([a], [b]);
+  assert.equal(joined.text, winner.text);
+  assert.deepEqual(merge([b], [a]), [joined]);
+  assert.deepEqual(merge([joined], [loser]), [joined]);
+  assert.deepEqual(merge([loser], [joined]), [joined]);
+  edit(tabA, joined, 'edit after observing the winner');
+  assert.equal(merge([joined], [winner])[0].text, joined.text, 'causally newer edits beat either concurrent ancestor');
+});
+
+test('reaction tombstones survive empty sets, stale adds and independent edits or other reactors', () => {
+  const tabA = createTab(), tabB = createTab();
+  const added = structuredClone(base);
+  tabA.applyChatReaction(added, '👍', 'alice', 'add');
+  const removed = structuredClone(added), other = structuredClone(added);
+  tabA.applyChatReaction(removed, '👍', 'alice', 'remove');
+  assert.equal(Object.hasOwn(removed, 'reactions'), false);
+  assert.equal(removed.enhancementState.reactions['👍'].peers[0].present, false);
+  tabB.applyChatReaction(other, '👍', 'bob', 'add');
+  edit(tabB, other, 'concurrent edit');
+  const [joined] = merge([removed], [other]);
+  assert.deepEqual(joined.reactions, { '👍': ['bob'] });
+  assert.equal(joined.text, other.text);
+  assert.deepEqual(merge([other], [removed]), [joined]);
+  for (const stale of [base, added, other]) assert.deepEqual(merge([joined], [stale]), [joined]);
+  const legacy = { ...base, reactions: { '👍': ['alice'] } };
+  assert.deepEqual(merge([removed], [legacy]), [structuredClone(removed)], 'an unversioned stale add cannot erase an explicit remove');
+  const readded = structuredClone(joined);
+  tabB.applyChatReaction(readded, '👍', 'alice', 'add');
+  assert.deepEqual(merge([removed], [readded])[0].reactions, { '👍': ['alice', 'bob'] });
+  assert.deepEqual(merge([readded], [removed])[0].reactions, { '👍': ['alice', 'bob'] });
+});
+
+test('concurrent add/remove of the same emoji and peer resolves identically in either order', () => {
+  const tabA = createTab(), tabB = createTab();
+  const a = structuredClone(base), b = structuredClone(base);
+  tabA.applyChatReaction(a, '👍', 'alice', 'add');
+  assert.equal(tabB.applyChatReaction(b, '👍', 'alice', 'remove'), true, 'an unseen remove must persist');
+  const addClock = a.enhancementState.reactions['👍'].peers[0].clock;
+  const removeClock = b.enhancementState.reactions['👍'].peers[0].clock;
+  const [joined] = merge([a], [b]);
+  assert.deepEqual(joined.reactions, addClock[1] > removeClock[1] ? { '👍': ['alice'] } : undefined);
+  assert.deepEqual(merge([b], [a]), [joined]);
+  assert.deepEqual(merge([joined], [a]), [joined]);
+  assert.deepEqual(merge([joined], [b]), [joined]);
+});
+
+test('reaction operations retain explicit absent-peer removals and ignore duplicate operations', () => {
+  const tab = createTab(), rec = structuredClone(base);
+  assert.equal(tab.applyChatReaction(rec, '👍', 'alice', 'add'), true);
+  const first = structuredClone(rec.enhancementState);
+  assert.equal(tab.applyChatReaction(rec, '👍', 'alice', 'add'), false);
+  assert.deepEqual(structuredClone(rec.enhancementState), first);
+  assert.equal(tab.applyChatReaction(rec, '👍', 'alice', 'remove'), true);
+  const second = structuredClone(rec.enhancementState);
+  assert.equal(second.reactions['👍'].peers[0].clock[0], 2);
+  assert.equal(tab.applyChatReaction(rec, '👍', 'alice', 'remove'), false);
+  assert.deepEqual(structuredClone(rec.enhancementState), second);
+  assert.equal(tab.applyChatReaction(rec, '❤️', 'absent-peer', 'remove'), true);
+  assert.equal(Object.hasOwn(rec, 'reactions'), false);
+  for (const invalid of [-1, Infinity, Number.MAX_SAFE_INTEGER + 1, '4']) {
+    assert.equal(tab.chatEnhancementRevision({ enhancementRev: invalid }), 0);
+  }
+});
+
+test('bounded reaction tombstones retain a frontier that suppresses evicted stale operations', () => {
+  const tab = createTab(), rec = structuredClone(base);
+  let stale;
+  for (let i = 0; i < 80; i++) {
+    tab.applyChatReaction(rec, '👍', `peer-${i}`, 'add');
+    if (i === 0) stale = structuredClone(rec);
+    tab.applyChatReaction(rec, '👍', `peer-${i}`, 'remove');
+  }
+  const value = rec.enhancementState.reactions['👍'];
+  assert.equal(value.peers.length, 64);
+  assert.ok(value.floor);
+  assert.equal(Object.hasOwn(rec, 'reactions'), false);
+  assert.deepEqual(merge([rec], [stale]), [structuredClone(rec)]);
+  assert.deepEqual(merge([stale], [rec]), [structuredClone(rec)]);
+  tab.applyChatReaction(rec, '👍', 'peer-0', 'add');
+  assert.deepEqual(structuredClone(rec.reactions), { '👍': ['peer-0'] }, 'a new operation beyond the frontier can re-add an evicted peer');
+});
+
+test('concurrent reaction unions stay bounded and stable under stale snapshot flushes', () => {
+  const tabA = createTab(), tabB = createTab();
+  const a = structuredClone(base), b = structuredClone(base);
+  for (let i = 0; i < 64; i++) {
+    tabA.applyChatReaction(a, '👍', `a-${i}`, 'add');
+    tabB.applyChatReaction(b, '👍', `b-${i}`, 'add');
+  }
+  assert.equal(tabA.applyChatReaction(a, '👍', 'over-cap', 'add'), false);
+  const [joined] = merge([a], [b]);
+  assert.equal(joined.reactions['👍'].length, 64);
+  assert.ok(joined.enhancementState.reactions['👍'].floor);
+  assert.deepEqual(merge([b], [a]), [joined]);
+  assert.deepEqual(merge([joined], [a]), [joined]);
+  assert.deepEqual(merge([joined], [b]), [joined]);
+});
+
+test('operation clocks and empty removals survive encrypted persistence, sanitization and reload', async () => {
+  const tab = createTab(), rec = structuredClone(base);
+  edit(tab, rec, 'encrypted edited text');
+  tab.applyChatReaction(rec, '👍', 'alice', 'add');
+  tab.applyChatReaction(rec, '👍', 'alice', 'remove');
+  tab.applyChatReaction(rec, '❤️', 'bob', 'add');
+  const material = { key: await webcrypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']) };
+  const stored = tab.persistedChatRecord(rec);
+  const bytes = await tab.encryptChatRecords(material, { records: [stored], expiresAt: Date.now() + 1000 });
+  const loaded = await tab.decryptChatRecords(material, bytes);
+  const freshTab = createTab();
+  const reloaded = freshTab.sanitizeStoredChatRecord(loaded.records[0], true);
+  assert.deepEqual(structuredClone(reloaded.enhancementState), structuredClone(rec.enhancementState));
+  assert.equal(reloaded.text, rec.text);
+  assert.deepEqual(structuredClone(reloaded.reactions), { '❤️': ['bob'] });
+  const [joined] = merge([reloaded], [{ ...base, reactions: { '👍': ['alice'] } }]);
+  assert.deepEqual(joined.reactions, { '❤️': ['bob'] });
+  assert.equal(joined.text, rec.text);
+  freshTab.applyChatReaction(reloaded, '👍', 'alice', 'add');
+  assert.deepEqual(merge([joined], [reloaded])[0].reactions, { '👍': ['alice'], '❤️': ['bob'] });
 });
 
 test('R01 readers merge by peer and newest timestamp, audience unions, and read peers leave pending', () => {

@@ -6831,32 +6831,142 @@ import {
         }
         return Object.keys(out).length ? out : null;
       }
-      // Local logical state only: never included in the chat wire record.
+      // Encrypted local persistence only, never wire fields. A fresh actor on
+      // every page distinguishes tabs even when they share the stable peerId.
+      const chatEnhancementActor = crypto.randomUUID();
       function chatEnhancementRevision(rec) {
         return Number.isSafeInteger(rec.enhancementRev) && rec.enhancementRev > 0 ? rec.enhancementRev : 0;
       }
-      function advanceChatEnhancementRevision(rec) {
-        rec.enhancementRev = Math.min(Number.MAX_SAFE_INTEGER, chatEnhancementRevision(rec) + 1);
+      function sanitizeChatEnhancementClock(raw) {
+        return Array.isArray(raw) && raw.length === 2 && Number.isSafeInteger(raw[0]) && raw[0] >= 0 &&
+          typeof raw[1] === 'string' && raw[1].length <= 64 ? [raw[0], raw[1]] : null;
+      }
+      function compareChatEnhancementClocks(a, b) {
+        if (!a) return b ? -1 : 0;
+        if (!b) return 1;
+        // Synthetic legacy clocks never outrank an actual field operation,
+        // even if an old whole-record revision was inflated by other fields.
+        const aVersioned = a[1] !== '' && a[1] !== '\uffff';
+        const bVersioned = b[1] !== '' && b[1] !== '\uffff';
+        return Number(aVersioned) - Number(bVersioned) || a[0] - b[0] ||
+          (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0);
+      }
+      function compactChatReactionState(entries, floor = null) {
+        entries.sort((a, b) => compareChatEnhancementClocks(b.clock, a.clock) ||
+          (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        const peers = [];
+        let adds = 0, removes = 0;
+        for (const entry of entries) {
+          // At most 64 live peers AND 64 explicit removals per emoji. The
+          // frontier prevents evicted old operations (including legacy adds)
+          // from resurfacing from a stale tab after tombstone compaction.
+          if (entry.present ? adds < CHAT_REACTION_MAX_PEERS : removes < CHAT_REACTION_MAX_PEERS) {
+            peers.push(entry);
+            if (entry.present) adds++; else removes++;
+          } else if (compareChatEnhancementClocks(entry.clock, floor) > 0) floor = entry.clock;
+        }
+        // A frontier is a conservative summary of forgotten removals. Apply
+        // it to both sides, including explicitly carried stale entries, so
+        // compaction and subsequent joins remain order-independent.
+        return { ...(floor ? { floor } : {}),
+          peers: floor ? peers.filter((entry) => compareChatEnhancementClocks(entry.clock, floor) > 0) : peers };
+      }
+      function chatEnhancementState(rec) {
+        const raw = rec.enhancementState;
+        const out = {};
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          const edit = sanitizeChatEnhancementClock(raw.edit);
+          if (edit) out.edit = edit;
+          if (raw.reactions && typeof raw.reactions === 'object') {
+            const reactions = {};
+            for (const emoji of CHAT_REACTION_EMOJI) {
+              const value = raw.reactions[emoji];
+              if (!value || typeof value !== 'object') continue;
+              const floor = sanitizeChatEnhancementClock(value.floor);
+              const entries = new Map();
+              if (Array.isArray(value.peers)) {
+                for (const entry of value.peers.slice(0, CHAT_REACTION_MAX_PEERS * 4)) {
+                  if (!entry || typeof entry.id !== 'string' || !entry.id || entry.id.length > 64 ||
+                      typeof entry.present !== 'boolean') continue;
+                  const clock = sanitizeChatEnhancementClock(entry.clock);
+                  if (!clock) continue;
+                  const old = entries.get(entry.id);
+                  const order = old ? compareChatEnhancementClocks(clock, old.clock) : 1;
+                  if (order > 0 || (order === 0 && !entry.present)) {
+                    entries.set(entry.id, { id: entry.id, clock, present: entry.present });
+                  }
+                }
+              }
+              if (floor || entries.size) reactions[emoji] = compactChatReactionState(Array.from(entries.values()), floor);
+            }
+            if (Object.keys(reactions).length) out.reactions = reactions;
+          }
+        } else {
+          // Upgrade old whole-record revisions once. Their original snapshots
+          // cannot reveal which field changed, but new operations never share
+          // a revision, and all later merges use independent operation clocks.
+          const rev = chatEnhancementRevision(rec);
+          if (rev) {
+            const clock = [rev, ''];
+            if (rec.edited === true) out.edit = clock;
+            const visible = sanitizeChatReactions(rec.reactions);
+            out.reactions = {};
+            for (const emoji of CHAT_REACTION_EMOJI) {
+              out.reactions[emoji] = { floor: [rev - 1, '\uffff'],
+                peers: (visible?.[emoji] || []).map((id) => ({ id, clock, present: true })) };
+            }
+          }
+        }
+        return Object.keys(out).length ? out : null;
+      }
+      function nextChatEnhancementClock(enhancements) {
+        let counter = enhancements?.edit?.[0] || 0;
+        for (const value of Object.values(enhancements?.reactions || {})) {
+          counter = Math.max(counter, value.floor?.[0] || 0);
+          for (const entry of value.peers) counter = Math.max(counter, entry.clock[0]);
+        }
+        return [counter + 1, chatEnhancementActor];
+      }
+      function advanceChatEditClock(rec) {
+        const enhancements = chatEnhancementState(rec) || {};
+        enhancements.edit = nextChatEnhancementClock(enhancements);
+        rec.enhancementState = enhancements;
+      }
+      function chatReactionSnapshot(rec, emoji, enhancements) {
+        const value = enhancements?.reactions?.[emoji];
+        const peers = new Map((value?.peers || []).map((entry) => [entry.id, entry]));
+        if (!value?.floor) {
+          for (const id of rec.reactions?.[emoji] || []) {
+            if (!peers.has(id)) peers.set(id, { id, clock: [0, ''], present: true });
+          }
+        }
+        return { peers, floor: value?.floor || null };
+      }
+      function chatVisibleReactionPeers(entries) {
+        return entries.filter((entry) => entry.present).map((entry) => entry.id).sort();
       }
       function applyChatReaction(rec, emoji, peerId, op) {
         if (!rec || typeof emoji !== 'string' || !CHAT_REACTION_EMOJI_SET.has(emoji)) return false;
         if (typeof peerId !== 'string' || !peerId || peerId.length > 64) return false;
         if (op !== 'add' && op !== 'remove') return false;
-        if (!rec.reactions || typeof rec.reactions !== 'object' || Array.isArray(rec.reactions)) rec.reactions = {};
-        const current = Array.isArray(rec.reactions[emoji]) ? rec.reactions[emoji] : [];
-        if (op === 'add') {
-          if (current.includes(peerId) || current.length >= CHAT_REACTION_MAX_PEERS) return false;
-          rec.reactions[emoji] = current.concat(peerId);
-          advanceChatEnhancementRevision(rec);
-          return true;
-        }
-        const idx = current.indexOf(peerId);
-        if (idx < 0) return false;
-        const next = current.slice(0, idx).concat(current.slice(idx + 1));
-        if (next.length) rec.reactions[emoji] = next;
+        const enhancements = chatEnhancementState(rec) || {};
+        const snapshot = chatReactionSnapshot(rec, emoji, enhancements);
+        const previous = snapshot.peers.get(peerId);
+        const present = op === 'add';
+        if (previous?.present === present) return false;
+        if (present && (rec.reactions?.[emoji]?.length || 0) >= CHAT_REACTION_MAX_PEERS) return false;
+        // An unseen remove still records a tombstone: this tab may not have
+        // seen the add that another tab has already persisted.
+        snapshot.peers.set(peerId, { id: peerId, clock: nextChatEnhancementClock(enhancements), present });
+        const value = compactChatReactionState(Array.from(snapshot.peers.values()), snapshot.floor);
+        if (!enhancements.reactions) enhancements.reactions = {};
+        enhancements.reactions[emoji] = value;
+        rec.enhancementState = enhancements;
+        const peers = chatVisibleReactionPeers(value.peers);
+        if (!rec.reactions) rec.reactions = {};
+        if (peers.length) rec.reactions[emoji] = peers;
         else delete rec.reactions[emoji];
         if (!Object.keys(rec.reactions).length) delete rec.reactions;
-        advanceChatEnhancementRevision(rec);
         return true;
       }
       // Existing stable per-browser identity UUID (persisted under
@@ -7094,7 +7204,7 @@ import {
         rec.text = text;
         rec.edited = true;
         rec.editTs = ts;
-        advanceChatEnhancementRevision(rec);
+        advanceChatEditClock(rec);
         state.roomUi.chatEditing = null;
         state.roomUi.chatReply = null;
         refreshChatEditedNode(rec);
@@ -7134,7 +7244,7 @@ import {
           rec.text = text;
           rec.edited = true;
           rec.editTs = msg.ts;
-          advanceChatEnhancementRevision(rec);
+          advanceChatEditClock(rec);
           refreshChatEditedNode(rec);
           refreshChatQuotesForRecord(rec);
           updateChatEmptyState();
@@ -7835,33 +7945,44 @@ import {
       }
       function mergeChatPersistContentState(latest, page) {
         const merged = mergeChatPersistReceiptState(latest, page);
-        const latestRev = chatEnhancementRevision(latest), pageRev = chatEnhancementRevision(page);
-        const current = pageRev >= latestRev ? page : latest;
-        // An unedited snapshot can never roll back an edit. Equal/legacy
-        // versions favor the current page, without replacing unrelated fields.
-        if (page.edited === true && (latest.edited !== true || current === page)) {
-          merged.text = page.text;
+        const a = chatEnhancementState(latest), b = chatEnhancementState(page);
+        const enhancements = {};
+        const editOrder = compareChatEnhancementClocks(a?.edit, b?.edit);
+        // Legacy edits have no operation identity. Use text as the final
+        // deterministic fallback, never snapshot/array arrival order.
+        const edit = latest.edited !== true ? page : page.edited !== true ? latest :
+          editOrder > 0 ? latest : editOrder < 0 ? page : latest.text >= page.text ? latest : page;
+        if (edit.edited === true) {
+          merged.text = edit.text;
           merged.edited = true;
+          const clock = edit === latest ? a?.edit : b?.edit;
+          if (clock) enhancements.edit = clock;
         }
-        if (latestRev || pageRev) {
-          merged.enhancementRev = Math.max(latestRev, pageRev);
-          // A versioned empty snapshot is an explicit removal, not missing
-          // data. Do not union it with an older set and resurrect reactors.
-          if (current.reactions) merged.reactions = current.reactions;
-          else delete merged.reactions;
-        } else if (latest.reactions || page.reactions) {
-          // Legacy snapshots have no removal evidence. Join positive peer
-          // sets only; all new add/remove operations carry a logical revision.
-          const reactions = {};
-          for (const emoji of CHAT_REACTION_EMOJI) {
-            const latestPeers = latest.reactions?.[emoji], pagePeers = page.reactions?.[emoji];
-            if (!latestPeers?.length && !pagePeers?.length) continue;
-            const peers = new Set(latestPeers);
-            if (pagePeers) for (const peer of pagePeers) peers.add(peer);
-            reactions[emoji] = Array.from(peers).slice(0, CHAT_REACTION_MAX_PEERS);
+        const reactions = {}, reactionState = {};
+        for (const emoji of CHAT_REACTION_EMOJI) {
+          const left = chatReactionSnapshot(latest, emoji, a), right = chatReactionSnapshot(page, emoji, b);
+          const entries = [];
+          for (const id of new Set([...left.peers.keys(), ...right.peers.keys()])) {
+            const x = left.peers.get(id), y = right.peers.get(id);
+            if (!x && compareChatEnhancementClocks(y.clock, left.floor) <= 0) continue;
+            if (!y && compareChatEnhancementClocks(x.clock, right.floor) <= 0) continue;
+            const order = compareChatEnhancementClocks(x?.clock, y?.clock);
+            // Removes win an identical clock (legacy or malformed duplicate),
+            // while distinct actors totally order genuine concurrent ops.
+            entries.push(order > 0 ? x : order < 0 ? y : !x.present ? x : y);
           }
-          if (Object.keys(reactions).length) merged.reactions = reactions;
+          const floor = compareChatEnhancementClocks(left.floor, right.floor) >= 0 ? left.floor : right.floor;
+          const value = compactChatReactionState(entries, floor);
+          const peers = chatVisibleReactionPeers(value.peers);
+          if (peers.length) reactions[emoji] = peers;
+          if (a?.reactions?.[emoji] || b?.reactions?.[emoji] || value.floor) reactionState[emoji] = value;
         }
+        if (Object.keys(reactions).length) merged.reactions = reactions;
+        else delete merged.reactions;
+        if (Object.keys(reactionState).length) enhancements.reactions = reactionState;
+        if (Object.keys(enhancements).length) merged.enhancementState = enhancements;
+        else delete merged.enhancementState;
+        delete merged.enhancementRev;
         return merged;
       }
       // Cross-tab writes join receipt progress and logical enhancement state,
@@ -8938,7 +9059,7 @@ import {
         const delivery = chatReceiptEligible(rec) ? rec.delivery : null;
         const reactions = sanitizeChatReactions(rec.reactions);
         const edited = rec.edited === true;
-        const enhancementRev = chatEnhancementRevision(rec);
+        const enhancementState = chatEnhancementState(rec);
         return {
           id: rec.id, from: rec.from, fromShort: rec.fromShort, name: rec.name,
           text: rec.text, ts: rec.ts, kind: rec.kind,
@@ -8951,7 +9072,7 @@ import {
           ...(rec.readReceipt ? { readReceipt: rec.readReceipt, readerId: state.peerId } : {}),
           ...(reactions ? { reactions } : {}),
           ...(edited ? { edited: true } : {}),
-          ...(enhancementRev ? { enhancementRev } : {}),
+          ...(enhancementState ? { enhancementState } : {}),
         };
       }
       function sanitizeStoredChatRecord(raw, fallbackMine) {
@@ -8997,7 +9118,7 @@ import {
           ? raw.readReceipt : null;
         const reactions = sanitizeChatReactions(raw.reactions);
         const edited = raw.edited === true;
-        const enhancementRev = chatEnhancementRevision(raw);
+        const enhancementState = chatEnhancementState(raw);
         return {
           id: raw.id,
           from: typeof raw.from === 'string' ? raw.from.slice(0, 64) : '',
@@ -9014,7 +9135,7 @@ import {
           ...(readReceipt ? { readReceipt } : {}),
           ...(reactions ? { reactions } : {}),
           ...(edited ? { edited: true } : {}),
-          ...(enhancementRev ? { enhancementRev } : {}),
+          ...(enhancementState ? { enhancementState } : {}),
         };
       }
 
