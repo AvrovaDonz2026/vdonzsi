@@ -6,35 +6,16 @@
 
 import { chromium, firefox } from 'playwright';
 import { WebSocketServer } from 'ws';
-import http from 'node:http';
-import { isAppAsset } from './static-assets.mjs';
-import fs from 'node:fs/promises';
+import { startStaticServer } from './static-assets.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(TESTS_DIR, '..');
 
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
+export { startStaticServer };
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-export function startStaticServer() {
-  const server = http.createServer(async (req, res) => {
-    try {
-      const url = new URL(req.url, 'http://127.0.0.1');
-      const rel = url.pathname === '/' ? '/index.html' : url.pathname;
-      const allowed = isAppAsset(rel);
-      if (!allowed) { res.writeHead(404); return res.end(); }
-      const file = path.normalize(path.join(REPO_ROOT, rel));
-      if (!file.startsWith(REPO_ROOT)) { res.writeHead(403); return res.end(); }
-      const body = await fs.readFile(file);
-      res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream' });
-      res.end(body);
-    } catch { res.writeHead(404); res.end(); }
-  });
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port })));
-}
 
 export function startRelay() {
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });

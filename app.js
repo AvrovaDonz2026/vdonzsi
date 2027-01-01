@@ -6831,6 +6831,13 @@ import {
         }
         return Object.keys(out).length ? out : null;
       }
+      // Local logical state only: never included in the chat wire record.
+      function chatEnhancementRevision(rec) {
+        return Number.isSafeInteger(rec.enhancementRev) && rec.enhancementRev > 0 ? rec.enhancementRev : 0;
+      }
+      function advanceChatEnhancementRevision(rec) {
+        rec.enhancementRev = Math.min(Number.MAX_SAFE_INTEGER, chatEnhancementRevision(rec) + 1);
+      }
       function applyChatReaction(rec, emoji, peerId, op) {
         if (!rec || typeof emoji !== 'string' || !CHAT_REACTION_EMOJI_SET.has(emoji)) return false;
         if (typeof peerId !== 'string' || !peerId || peerId.length > 64) return false;
@@ -6840,6 +6847,7 @@ import {
         if (op === 'add') {
           if (current.includes(peerId) || current.length >= CHAT_REACTION_MAX_PEERS) return false;
           rec.reactions[emoji] = current.concat(peerId);
+          advanceChatEnhancementRevision(rec);
           return true;
         }
         const idx = current.indexOf(peerId);
@@ -6848,6 +6856,7 @@ import {
         if (next.length) rec.reactions[emoji] = next;
         else delete rec.reactions[emoji];
         if (!Object.keys(rec.reactions).length) delete rec.reactions;
+        advanceChatEnhancementRevision(rec);
         return true;
       }
       // Existing stable per-browser identity UUID (persisted under
@@ -7085,6 +7094,7 @@ import {
         rec.text = text;
         rec.edited = true;
         rec.editTs = ts;
+        advanceChatEnhancementRevision(rec);
         state.roomUi.chatEditing = null;
         state.roomUi.chatReply = null;
         refreshChatEditedNode(rec);
@@ -7124,6 +7134,7 @@ import {
           rec.text = text;
           rec.edited = true;
           rec.editTs = msg.ts;
+          advanceChatEnhancementRevision(rec);
           refreshChatEditedNode(rec);
           refreshChatQuotesForRecord(rec);
           updateChatEmptyState();
@@ -7822,10 +7833,40 @@ import {
         else if (!merged.delivery && page.delivery === 'sent') merged.delivery = 'sent';
         return merged;
       }
-      // Cross-tab writes are merged as operations, not stale snapshots. Keep
-      // the latest durable fields for an existing id, but join receipt progress
-      // from both snapshots. Tombstones are applied last so an old tab can
-      // never resurrect a delete or clear, even with a newer receipt.
+      function mergeChatPersistContentState(latest, page) {
+        const merged = mergeChatPersistReceiptState(latest, page);
+        const latestRev = chatEnhancementRevision(latest), pageRev = chatEnhancementRevision(page);
+        const current = pageRev >= latestRev ? page : latest;
+        // An unedited snapshot can never roll back an edit. Equal/legacy
+        // versions favor the current page, without replacing unrelated fields.
+        if (page.edited === true && (latest.edited !== true || current === page)) {
+          merged.text = page.text;
+          merged.edited = true;
+        }
+        if (latestRev || pageRev) {
+          merged.enhancementRev = Math.max(latestRev, pageRev);
+          // A versioned empty snapshot is an explicit removal, not missing
+          // data. Do not union it with an older set and resurrect reactors.
+          if (current.reactions) merged.reactions = current.reactions;
+          else delete merged.reactions;
+        } else if (latest.reactions || page.reactions) {
+          // Legacy snapshots have no removal evidence. Join positive peer
+          // sets only; all new add/remove operations carry a logical revision.
+          const reactions = {};
+          for (const emoji of CHAT_REACTION_EMOJI) {
+            const latestPeers = latest.reactions?.[emoji], pagePeers = page.reactions?.[emoji];
+            if (!latestPeers?.length && !pagePeers?.length) continue;
+            const peers = new Set(latestPeers);
+            if (pagePeers) for (const peer of pagePeers) peers.add(peer);
+            reactions[emoji] = Array.from(peers).slice(0, CHAT_REACTION_MAX_PEERS);
+          }
+          if (Object.keys(reactions).length) merged.reactions = reactions;
+        }
+        return merged;
+      }
+      // Cross-tab writes join receipt progress and logical enhancement state,
+      // retaining other durable fields. Tombstones are applied last so an old
+      // tab can never resurrect a delete or clear, even with a newer revision.
       function mergeChatPersistRecords(latest, page, exclusions, mode, clearAt) {
         const out = [];
         const positions = new Map();
@@ -7833,7 +7874,7 @@ import {
           if (!rec || typeof rec.id !== 'string' || !rec.id) return;
           if (mode === 'clear' && Number(rec.ts) <= clearAt) return;
           const index = positions.get(rec.id);
-          if (index !== undefined) out[index] = mergeChatPersistReceiptState(out[index], rec);
+          if (index !== undefined) out[index] = mergeChatPersistContentState(out[index], rec);
           else { positions.set(rec.id, out.length); out.push(rec); }
         };
         for (const rec of Array.isArray(latest) ? latest : []) add(rec);
@@ -8897,6 +8938,7 @@ import {
         const delivery = chatReceiptEligible(rec) ? rec.delivery : null;
         const reactions = sanitizeChatReactions(rec.reactions);
         const edited = rec.edited === true;
+        const enhancementRev = chatEnhancementRevision(rec);
         return {
           id: rec.id, from: rec.from, fromShort: rec.fromShort, name: rec.name,
           text: rec.text, ts: rec.ts, kind: rec.kind,
@@ -8909,6 +8951,7 @@ import {
           ...(rec.readReceipt ? { readReceipt: rec.readReceipt, readerId: state.peerId } : {}),
           ...(reactions ? { reactions } : {}),
           ...(edited ? { edited: true } : {}),
+          ...(enhancementRev ? { enhancementRev } : {}),
         };
       }
       function sanitizeStoredChatRecord(raw, fallbackMine) {
@@ -8954,6 +8997,7 @@ import {
           ? raw.readReceipt : null;
         const reactions = sanitizeChatReactions(raw.reactions);
         const edited = raw.edited === true;
+        const enhancementRev = chatEnhancementRevision(raw);
         return {
           id: raw.id,
           from: typeof raw.from === 'string' ? raw.from.slice(0, 64) : '',
@@ -8970,6 +9014,7 @@ import {
           ...(readReceipt ? { readReceipt } : {}),
           ...(reactions ? { reactions } : {}),
           ...(edited ? { edited: true } : {}),
+          ...(enhancementRev ? { enhancementRev } : {}),
         };
       }
 
