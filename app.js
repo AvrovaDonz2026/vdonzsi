@@ -2234,7 +2234,7 @@ import {
 
       function setupCtrlChannel(session) {
         session.readSyncReady = false;
-        session.readSyncRequested = false;
+        resetReadSync(session);
         session.readSyncInterrupted = false;
         const dc = session.dcCtrl;
         let ctrlOpenHandled = false;
@@ -2399,6 +2399,7 @@ import {
             const dcOpen = dc.readyState === 'open';
             if (liveOpen || !dcOpen) return;
             live.dcCtrl = dc; // adopt this open channel into the live binding
+            live.readSyncCovered = session.readSyncCovered;
             session = live;
           }
           // Self-heal: a session rebound WITHOUT a new ctrl datachannel edge
@@ -2476,7 +2477,7 @@ import {
             session.chatCapable = true;
             if (msg.readSync === 1) {
               session.readSyncReady = true;
-              if (msg.resumed === true) session.readSyncRequested = false;
+              if (msg.resumed === true) resetReadSync(session);
               requestMissingReads(session);
             }
             session.voiceCapable = msg.voice === true;
@@ -5329,10 +5330,16 @@ import {
 
       // Reconcile on a new channel or recovery of an existing one, not on
       // every hello (voice changes also send hello). Never broadcast a list.
+      function resetReadSync(session) {
+        session.readSyncRequested = false;
+        // Records already sent live or acknowledged on this reliable channel
+        // need no catch-up. Do not retain evicted records or persist this state.
+        session.readSyncCovered = null;
+      }
       function resumeChatReads(session) {
         if (!session.readSyncInterrupted || session.dcCtrl?.readyState !== 'open') return false;
         session.readSyncInterrupted = false;
-        session.readSyncRequested = false;
+        resetReadSync(session);
         sendChatHello(session, true);
         requestMissingReads(session);
         return true;
@@ -5342,7 +5349,7 @@ import {
             !chatEnhancementFrameCurrent(session) || session.dcCtrl?.readyState !== 'open') return;
         const ids = [];
         for (const rec of state.chatRecords) {
-          if (rec.pendingReaders?.includes(session.remotePeerId)) ids.push(rec.id);
+          if (rec.pendingReaders?.includes(session.remotePeerId) && !session.readSyncCovered?.has(rec)) ids.push(rec.id);
         }
         if (ids.length) {
           try { session.dcCtrl.send(encodeCtrlFrame({ type: 'chat-read-request', v: 1, ids })); }
@@ -5353,7 +5360,11 @@ import {
       function sendChatReadAck(rec) {
         const session = state.peers.get(rec.from);
         if (!chatEnhancementFrameCurrent(session) || session.dcCtrl?.readyState !== 'open') return;
-        try { session.dcCtrl.send(encodeCtrlFrame({ type: 'chat-read-ack', v: 1, id: rec.id })); } catch (_) {}
+        if (session.readSyncCovered?.has(rec)) return;
+        try {
+          session.dcCtrl.send(encodeCtrlFrame({ type: 'chat-read-ack', v: 1, id: rec.id }));
+          (session.readSyncCovered ??= new WeakSet()).add(rec);
+        } catch (_) {}
       }
       function handleChatReadRequest(session, msg) {
         if (!chatEnhancementFrameCurrent(session)) return;
@@ -7269,6 +7280,8 @@ import {
         for (const se of openCtrlSessions()) {
           try {
             se.dcCtrl.send(payload);
+            // readSync may arrive after the first live text (e.g. slow IDB).
+            if (!se.readSyncRequested) (se.readSyncCovered ??= new WeakSet()).add(rec);
             if (typeof se.remotePeerId === 'string' && se.remotePeerId) sentTo.push(se.remotePeerId);
           } catch (_) {}
         }

@@ -29,7 +29,11 @@ const installTap = (context, holdFirstReadAck) => context.addInitScript(({ holdF
     let m; try { m = JSON.parse(data); } catch {}
     if (!isChat(m)) return send.call(this, data);
     if (holdFirst && !st.holdUsed && m.type === 'chat-read-ack') { st.holdUsed = true; st.held.push({ raw: data, m }); save(); return; }
-    st.sent.push({ raw: data, m }); save(); return send.call(this, data);
+    st.sent.push({ raw: data, m }); save();
+    // Replay the real recovery request to exercise a peer retrying the same
+    // lookup. Record the app's original send separately from the wire replay.
+    if (m.type === 'chat-read-request') send.call(this, data);
+    return send.call(this, data);
   };
   const proto = RTCPeerConnection.prototype, create = proto.createDataChannel, add = proto.addEventListener;
   proto.createDataChannel = function (label, opts) { const dc = create.call(this, label, opts); if (label === 'ctrl') tapCtrl(dc); return dc; };
@@ -109,9 +113,9 @@ try {
   const f = { A: await rr(a.page), B: await rr(b.page), C: await rr(c.page) };
   const aReqs = f.A.sent.filter(({ m }) => m.type === 'chat-read-request'), req = aReqs[0]?.m;
   assert(aReqs.length === 1 && req && Object.keys(req).sort().join(',') === 'ids,type,v' && req.v === 1 && JSON.stringify(req.ids) === JSON.stringify([markerId]), `read-request wrong: ${JSON.stringify(aReqs.map((x) => x.m))}`);
-  assert(f.B.recv.some(({ m }) => m.type === 'chat-read-request' && m.ids?.includes(markerId)) && !f.C.recv.some(({ m }) => m.type === 'chat-read-request'), 'read-request reached wrong peer');
+  assert(f.B.recv.filter(({ m }) => m.type === 'chat-read-request' && m.ids?.includes(markerId)).length === 2 && !f.C.recv.some(({ m }) => m.type === 'chat-read-request'), 'request and replay must reach only B');
   assert(f.B.held.length === 1 && f.B.held[0].m.id === markerId, 'first read ACK was not held exactly once');
-  assert(f.B.sent.some(({ m }) => m.type === 'chat-read-ack' && m.id === markerId) && f.A.recv.some(({ m }) => m.type === 'chat-read-ack' && m.id === markerId), 'reconnect read ACK missing');
+  assert(f.B.sent.filter(({ m }) => m.type === 'chat-read-ack' && m.id === markerId).length === 1 && f.A.recv.some(({ m }) => m.type === 'chat-read-ack' && m.id === markerId), 'expected exactly one reconnect read ACK despite repeated request');
   assert(!f.C.sent.some(({ m }) => (m.type === 'chat-read-ack' || m.type === 'chat-delivery-ack') && m.id === markerId), 'C sent ACK for replay');
 
   const forbidden = new Set(['readReceipt', 'pendingReaders', 'readerId', 'readers', 'recipientCount', 'readBy', 'readAt', 'delivery', 'receipt']);

@@ -140,6 +140,29 @@ try {
   b = await harness.createPage(relayUrl, { browserName: 'firefox' });
   await installWireTap(a.context, { hold: true, roomToken: room });
   await installWireTap(b.context, { hold: true, roomToken: room });
+  // Model a late local-history load: release Firefox's real readSync hellos
+  // only after it has already read the first live text. Keep other traffic live.
+  await b.context.addInitScript(() => {
+    const send = RTCDataChannel.prototype.send;
+    const held = [];
+    let waiting = true;
+    RTCDataChannel.prototype.send = function (data) {
+      if (waiting && this.label === 'ctrl' && typeof data === 'string') {
+        const m = JSON.parse(data);
+        if (m.type === 'chat-hello' && m.readSync === 1) {
+          held.push(() => send.call(this, data));
+          return;
+        }
+      }
+      return send.call(this, data);
+    };
+    window.__releaseReadSync = () => {
+      if (!held.length) return false;
+      waiting = false;
+      for (const release of held.splice(0)) release();
+      return true;
+    };
+  });
   const uaA = await a.page.evaluate(() => navigator.userAgent);
   const uaB = await b.page.evaluate(() => navigator.userAgent);
   log('launch', `A(Chromium)=${uaA} B(Firefox)=${uaB}`);
@@ -181,6 +204,7 @@ try {
   assert(heldB.delivery.length === 1 && heldB.read.length === 1,
     `Firefox should hold exactly one delivery and one read ACK: ${JSON.stringify([...heldB.delivery, ...heldB.read].map((x) => x.type))}`);
 
+  await b.page.waitForFunction(() => window.__releaseReadSync());
   await releaseGate(b.page, textFromAId, ['chat-delivery-ack'], 'Firefox B delivery ACK');
   const aDelivered = await waitReceipt(a.page, textFromA, 'delivered',
     labelFor(langA, 'delivered'), 'A->B delivered alone (not read)', 15000);
@@ -243,6 +267,11 @@ try {
   // Privacy: ACK shapes unchanged/read-only (type,v,id), no display names
   // injected into ACKs or normal chat payloads.
   const frames = { A: await wireFrames(a.page), B: await wireFrames(b.page) };
+  // Both directions have completed a round trip on the ordered ctrl channel.
+  assert(!frames.A.some(({ m }) => m.type === 'chat-read-request' && m.ids.includes(textFromAId)),
+    'late readSync requested a live message from the same channel');
+  assert(frames.B.filter(({ m }) => m.type === 'chat-read-ack' && m.id === textFromAId).length === 1,
+    'late readSync duplicated the live read ACK');
   assertWirePrivacy(frames, {
     nameA, nameB, shortA, shortB, textFromA, textFromB,
   });
