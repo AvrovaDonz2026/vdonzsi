@@ -10,6 +10,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { createChatHarness, enter, send, sleep, waitText } from './chat-harness.mjs';
 import { closeRoomDetails, getLang, labelFor, waitReceipt, assertExactReceipt } from './receipt-harness.mjs';
+import { PeerBridge } from '../peer-bridge.js';
 
 const UUID = {
   A: '00000001-1111-4111-8111-111111111111',
@@ -1292,7 +1293,242 @@ async function groupDirect() {
   }
 }
 
-const GROUPS = { core: groupCore, recovery: groupRecovery, isolation: groupIsolation, direct: groupDirect };
+// R13: stable routes restore the per-candidate consecutive-failure budget, but
+// totalAttempts remains bounded. This exercises the real PeerBridge scheduler
+// with one fixed candidate and deterministic endpoint activity.
+async function groupRetry() {
+  const bridge = new PeerBridge({ localId: UUID.A, send: () => true });
+  bridge.updatePeers([UUID.B]);
+  bridge.support.add(UUID.B);
+  bridge.caps.set(UUID.B, { neighbors: new Set([UUID.C]) });
+  bridge.discovery.set(UUID.C, {
+    firstAt: Date.now(), candidates: [UUID.B], signature: UUID.B,
+    attempts: new Map(), totalAttempts: 0, dormant: false,
+    nextAt: Date.now(), timer: null, lastBridge: null,
+  });
+
+  const completeStableRoute = async (label) => {
+    bridge._attemptBridge(UUID.C);
+    const route = bridge._routeForRemote(UUID.C);
+    assert(route, `${label}: route was not created`);
+    route.state = 'active';
+    route.pc = { connectionState: 'connected', close() {} };
+    route.dc = { readyState: 'open' };
+    bridge._armEndpointStabilityTimer(route);
+    await sleep(4100);
+    const obs = bridge.discovery.get(UUID.C);
+    assert(obs && !obs.attempts.has(UUID.B), `${label}: stable route did not restore candidate budget`);
+    bridge._failEndpointRoute(route, 'ctrl-closed', { notifyVia: false, rediscover: true });
+    await sleep(600);
+  };
+
+  await completeStableRoute('first stable route');
+  await completeStableRoute('second stable route');
+  const obs = bridge.discovery.get(UUID.C);
+  const third = bridge._routeForRemote(UUID.C);
+  assert(third && !obs.dormant, 'third route did not rebuild after two stable disconnects');
+  assert(obs.totalAttempts === 3, `stable retries exceeded bounded total budget: ${obs.totalAttempts}`);
+  assert(obs.attempts.get(UUID.B) === 1, 'third route did not consume one fresh candidate attempt');
+  bridge.close();
+  console.log('PASS R13 stable route retry budget');
+}
+
+// R14: deterministic RTC queue pressure, using the real relay negotiation,
+// ctrl serialization, lane handlers and teardown (no browser/network timing).
+async function groupFileIsolation() {
+  class Channel {
+    constructor(label) {
+      this.label = label;
+      this.readyState = 'open';
+      this.bufferedAmount = 0;
+      this.sent = [];
+    }
+    send(data) {
+      assert(this.readyState === 'open', 'send on a closed file lane');
+      this.sent.push(data);
+    }
+    close() { this.readyState = 'closed'; this.onclose?.(); }
+  }
+  class Connection {
+    constructor() {
+      this.connectionState = 'connected';
+      this.signalingState = 'stable';
+      this.listeners = new Map();
+      this.channels = [];
+    }
+    addEventListener(type, fn) { this.listeners.set(type, fn); }
+    createDataChannel(label) {
+      const dc = new Channel(label);
+      this.channels.push(dc);
+      return dc;
+    }
+    async createOffer() { return { type: 'offer', sdp: 'v=0\r\n' }; }
+    async createAnswer() { return { type: 'answer', sdp: 'v=0\r\n' }; }
+    async setLocalDescription(desc) {
+      this.localDescription = desc;
+      this.signalingState = desc.type === 'offer' ? 'have-local-offer' : 'stable';
+    }
+    async setRemoteDescription(desc) {
+      this.remoteDescription = desc;
+      this.signalingState = desc.type === 'offer' ? 'have-remote-offer' : 'stable';
+    }
+    close() {
+      this.connectionState = this.signalingState = 'closed';
+      for (const dc of this.channels) dc.close();
+      this.listeners.get('connectionstatechange')?.();
+    }
+  }
+  const frames = (dc) => dc.sent.filter((raw) => typeof raw === 'string').map((raw) => JSON.parse(raw));
+  const deliver = async (bridge, route, side, msg) => {
+    route[side].dc.onmessage({ data: JSON.stringify(msg) });
+    await route.ctrlChain;
+  };
+  const openFile = async (bridge, route) => {
+    await bridge._handleFileOffer(route, 'high', { type: 'file-pc-offer', sdp: 'v=0\r\n', sup: 'fa1' });
+    const file = route.file;
+    await bridge._handleFileAnswer(route, 'low', { type: 'file-pc-answer', sdp: 'v=0\r\n' });
+    for (let lane = 0; lane < 4; lane++) {
+      const dc = new Channel('file-' + lane);
+      file.pcOffer.channels.push(dc);
+      file.pcOffer.listeners.get('datachannel')({ channel: dc });
+      dc.onopen();
+    }
+    assert(file.ready, 'file negotiation did not open all four lanes on both legs');
+    return file;
+  };
+  const chat = { type: 'chat-message', v: 1, id: 'r14-chat', from: UUID.A, ts: 1, kind: 'text', name: 'A', text: 'still connected' };
+  const cases = [
+    ...['low', 'high'].flatMap((side) => [63, 64, 65].map((n) => ({ name: `${side}-${n}-frames`, side, n, overflow: n === 65 }))),
+    ...[-9, 0, 9].map((extra) => ({ name: `8MiB${extra >= 0 ? '+' : ''}${extra}`, extra, overflow: extra > 0 })),
+  ];
+  for (const test of cases) {
+    const outer = [];
+    const bridge = new PeerBridge({ localId: UUID.B, createPeerConnection: () => new Connection(), send: (id, msg) => { outer.push(msg); return true; } });
+    bridge.directOpen = new Set([UUID.A, UUID.C, UUID.D]);
+    const route = bridge._createBridgeRoute(UUID.A, UUID.C, 'r14-route');
+    const other = bridge._createBridgeRoute(UUID.A, UUID.D, 'r14-other');
+    for (const r of [route, other]) {
+      for (const side of ['low', 'high']) {
+        r[side].pc = new Connection();
+        bridge._attachBridgeCtrl(r, side, new Channel('ctrl'));
+      }
+      r.voice = { closed: false, timers: new Set(), low: { pc: new Connection() }, high: { pc: new Connection() } };
+    }
+    try {
+      const file = await openFile(bridge, route);
+      const oldPcs = [file.pcOffer, file.pcAnswer];
+      await deliver(bridge, route, 'high', { type: 'file-meta', seq: 11 });
+      await deliver(bridge, route, 'low', { type: 'file-accept', seq: 11 });
+      await deliver(bridge, route, 'low', { type: 'file-meta', seq: 22 });
+      await deliver(bridge, route, 'high', { type: 'file-accept', seq: 22 });
+      for (const map of [file.lanesOffer, file.lanesAnswer]) {
+        for (const dc of map.values()) dc.bufferedAmount = 2 * 1024 * 1024;
+      }
+      const oldLane = file.lanesOffer.get(0);
+      const lateMessage = oldLane.onmessage;
+      const expected = new Map();
+      const enqueue = (side, lane, size) => {
+        const map = side === file.offerSide ? file.lanesOffer : file.lanesAnswer;
+        const target = side === file.offerSide ? file.lanesAnswer : file.lanesOffer;
+        const buf = new ArrayBuffer(size);
+        new DataView(buf).setUint32(0, side === 'high' ? 11 : 22, true);
+        const dc = target.get(lane);
+        if (!expected.has(dc)) expected.set(dc, []);
+        expected.get(dc).push(buf);
+        map.get(lane).onmessage({ data: buf });
+      };
+      if (test.n) {
+        for (let i = 0; i < test.n; i++) enqueue(test.side, 0, 9);
+      } else {
+        // Both directions and all lanes share the 8MiB bound, not a lane-local cap.
+        for (let i = 0; i < 128; i++) {
+          enqueue(i % 2 ? 'high' : 'low', Math.floor(i / 2) % 4,
+            i === 127 && test.extra < 0 ? 65536 + test.extra : 65536);
+        }
+        if (test.extra > 0) enqueue('high', 0, test.extra);
+      }
+      if (!test.overflow) {
+        assert(!file.failed && !route.closed, `${test.name}: legal queue was terminated`);
+        for (const dc of [...file.lanesOffer.values(), ...file.lanesAnswer.values()]) {
+          dc.bufferedAmount = 0;
+          dc.onbufferedamountlow();
+        }
+        assert(file.qBytes === 0, `${test.name}: legal queue did not drain`);
+        for (const [dc, packets] of expected) {
+          assert(dc.sent.length === packets.length && dc.sent.every((buf, i) => buf === packets[i]), `${test.name}: drain lost/reordered/copied packets`);
+        }
+        await deliver(bridge, route, 'low', { type: 'file-done-ack', seq: 11 });
+        assert(frames(route.high.dc).some((msg) => msg.type === 'file-done-ack' && msg.seq === 11), `${test.name}: valid completion receipt was lost`);
+      } else {
+        assert(file.failed && route.file === null && oldPcs.every((pc) => pc.connectionState === 'closed'), `${test.name}: file transport did not fail`);
+        assert(file.qBytes === 0 && [...expected.keys()].every((dc) => dc.sent.length === 0), `${test.name}: failed chunks escaped`);
+        for (const [sender, seq] of [['high', 11], ['low', 22]]) {
+          const receiver = sender === 'high' ? 'low' : 'high';
+          assert(frames(route[sender].dc).some((msg) => msg.type === 'file-reject' && msg.seq === seq), `${test.name}: sender was not notified`);
+          assert(frames(route[receiver].dc).some((msg) => msg.type === 'file-abort' && msg.seq === seq), `${test.name}: receiver was not notified`);
+        }
+        const next = await openFile(bridge, route);
+        await deliver(bridge, route, 'high', { type: 'file-meta', seq: 12 });
+        await deliver(bridge, route, 'low', { type: 'file-accept', seq: 12 });
+        const before = route.high.dc.sent.length;
+        await deliver(bridge, route, 'low', { type: 'file-done-ack', seq: 11 });
+        assert(route.high.dc.sent.length === before, `${test.name}: stale receipt escaped into replacement`);
+        const oldPacket = new ArrayBuffer(9);
+        new DataView(oldPacket).setUint32(0, 11, true);
+        lateMessage({ data: oldPacket });
+        assert(next.qBytes === 0 && next.lanesAnswer.get(0).sent.length === 0, `${test.name}: old binary contaminated replacement`);
+        const packet = new ArrayBuffer(9);
+        new DataView(packet).setUint32(0, 12, true);
+        next.lanesOffer.get(0).onmessage({ data: packet });
+        assert(next.lanesAnswer.get(0).sent.at(-1) === packet, `${test.name}: replacement file could not forward bytes`);
+        await deliver(bridge, route, 'low', { type: 'file-done-ack', seq: 12 });
+        assert(frames(route.high.dc).at(-1).type === 'file-done-ack', `${test.name}: replacement file could not complete`);
+      }
+      await deliver(bridge, route, 'low', chat);
+      await deliver(bridge, route, 'high', { type: 'voice-state', state: 'live' });
+      await deliver(bridge, other, 'low', chat);
+      for (const r of [route, other]) {
+        assert(!r.closed && frames(r.high.dc).some((msg) => msg.type === 'chat-message'), `${test.name}: chat route interrupted`);
+        assert(!r.voice.closed && ['low', 'high'].every((side) => r[side].dc.readyState === 'open' && r[side].pc.connectionState === 'connected' && r.voice[side].pc.connectionState === 'connected'), `${test.name}: ctrl/main media/voice interrupted`);
+      }
+      assert(frames(route.low.dc).at(-1).type === 'voice-state' && outer.length === 0, `${test.name}: unrelated route management/voice changed`);
+    } finally { bridge.close(); }
+  }
+
+  // An old done/ack already queued behind ctrl backpressure cannot escape on
+  // drain; ctrl work serialized before the failure must not create new files.
+  const outer = [];
+  const bridge = new PeerBridge({ localId: UUID.B, createPeerConnection: () => new Connection(), send: (id, msg) => { outer.push(msg); return true; } });
+  bridge.directOpen = new Set([UUID.A, UUID.C]);
+  const route = bridge._createBridgeRoute(UUID.A, UUID.C, 'r14-fence');
+  for (const side of ['low', 'high']) bridge._attachBridgeCtrl(route, side, new Channel('ctrl'));
+  try {
+    const file = await openFile(bridge, route);
+    await deliver(bridge, route, 'high', { type: 'file-meta', seq: 31 });
+    route.high.dc.bufferedAmount = 1024 * 1024;
+    await deliver(bridge, route, 'low', { type: 'file-done-ack', seq: 31 });
+    await deliver(bridge, route, 'low', chat);
+    route.high.dc.onmessage({ data: JSON.stringify({ type: 'file-meta', seq: 32 }) });
+    bridge._failFileGeneration(route, file, 'file-backpressure');
+    await route.ctrlChain;
+    route.high.dc.bufferedAmount = 0;
+    route.high.dc.onbufferedamountlow();
+    assert(!frames(route.high.dc).some((msg) => msg.type === 'file-done-ack'), 'buffered old receipt survived failure');
+    assert(frames(route.high.dc).some((msg) => msg.type === 'chat-message'), 'buffered chat was dropped with old file ctrl');
+    assert(!frames(route.low.dc).some((msg) => msg.type === 'file-meta' && msg.seq === 32), 'serialized old metadata survived failure');
+    assert(frames(route.high.dc).some((msg) => msg.type === 'file-reject' && msg.seq === 32), 'serialized old metadata did not fail explicitly');
+    const next = await openFile(bridge, route);
+    await deliver(bridge, route, 'high', { type: 'file-meta', seq: 31 });
+    assert(frames(route.high.dc).at(-1).type === 'file-reject', 'old seq was adopted by replacement');
+    // If either file PC cannot be closed, integrity takes priority over isolation.
+    next.pcOffer.close = () => { throw new Error('injected close failure'); };
+    bridge._failFileGeneration(route, next, 'file-backpressure');
+    assert(route.closed && outer.filter((msg) => msg.type === 'bridge-route-terminate').length === 2, 'unsafe isolation did not terminate both endpoints');
+  } finally { bridge.close(); }
+  console.log('PASS R14 file-only queue isolation: frame/byte boundaries, drain, explicit failure, rebuild, stale work and whole-route fallback');
+}
+
+const GROUPS = { core: groupCore, recovery: groupRecovery, isolation: groupIsolation, direct: groupDirect, retry: groupRetry, 'file-isolation': groupFileIsolation };
 const argv = process.argv.slice(2).map((x) => x.replace(/^--group=/, '')).filter((x) => x !== '--all');
 const selected = argv.length ? argv : Object.keys(GROUPS);
 for (const name of selected) {

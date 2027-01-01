@@ -16,7 +16,12 @@
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { waitForBufferDrain, FILE_HIGH_WATERMARK, FILE_LOW_WATERMARK } from '../file-transfer.js';
+import { pathToFileURL } from 'node:url';
+import {
+  waitForBufferDrain, FILE_HIGH_WATERMARK, FILE_LOW_WATERMARK, FILE_CHUNK_SIZE,
+  encodeFilePacket, readFileFrameHeader, readFileFramePayload, validFileGeometry,
+  sanitizeIncomingFileName, sanitizeIncomingMime,
+} from '../file-transfer.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sha256 = (b) => createHash('sha256').update(b).digest('hex');
@@ -1626,4 +1631,249 @@ export async function runFileFanout({ parts, baseUrl, relayUrl, scratchDir } = {
   }
 
   return cases;
+}
+
+// R12 runs the real fa1 sender, ctrl dispatch, receive assembly, PC-failure
+// fencing and UI renderer. Only transport, clock and durable-store boundaries
+// are controlled: no browser startup or large fixture is needed for this race.
+export async function runEmptyReceiptRegression() {
+  const { default: vm } = await import('node:vm');
+  const assert = (await import('node:assert/strict')).default;
+  const source = await fs.readFile(new URL('../app.js', import.meta.url), 'utf8');
+  const extract = (name) => {
+    const start = source.search(new RegExp(`^      (?:async )?function ${name}\\(`, 'm'));
+    assert(start >= 0, `R12 missing production function ${name}`);
+    const tail = source.slice(start), end = tail.indexOf('\n      }');
+    assert(end >= 0, `R12 incomplete production function ${name}`);
+    return tail.slice(0, end + '\n      }'.length);
+  };
+  const functions = [
+    'resolveFileWaiter', 'installFileWaiter', 'deleteFileReceipt', 'cancelFileReceipt', 'handleFileReceipt',
+    'settleAllFileReceipts', 'filePcRecoveryState', 'filePcAllKnownLanesClosed', 'onFilePcHardFailure',
+    'setupCtrlChannel', 'setupFileLane', 'tObjForChatFile', 'sendFileDoneAck',
+    'clearReceiveInactivity', 'armReceiveInactivity', 'finalizeIncomingFile', 'failIncomingFile', 'failIncomingFiles',
+    'getReadyFileSessions', 'isChatFileTarget', 'getFileSendTargets', 'fileSendTargets', 'isCurrentFileSend',
+    'persistOwnChatFile', 'sendSingleFileParallel', 'getRemoteTileLabel',
+    'transferDoneBytes', 'transferTotalBytes', 'transferPct', 'transferSpeed', 'transferState', 'transferStateText',
+    'fileSendFailureMembers', 'renderTransfers', 'escapeHtml',
+  ].map(extract).join('\n');
+  const cases = [];
+  for (const size of [0, 37]) for (const order of [['A', 'B'], ['B', 'A']]) {
+    for (const mode of ['normal', 'partial', 'all-failed', 'reject', 'done-reject', 'unconfirmed',
+      'all-unconfirmed', 'no-accept', 'confirmed-close', 'legacy', 'legacy-partial', 'legacy-only']) {
+      let now = 0, serial = 0;
+      const timers = new Map(), frames = [], io = [], nodes = new Map(), pairs = new Map();
+      const first = order[0], second = order[1];
+      const label = `${size}B/${order.join('')}/${mode}`;
+      const bytes = makeBuf(size, 19), aid = 'attachment_r12';
+      const legacy = new Set(mode === 'legacy-only' ? order
+        : mode === 'legacy' ? [first] : mode === 'legacy-partial' ? [second] : []);
+      const silentAcks = new Set(mode === 'all-unconfirmed' ? order
+        : ['unconfirmed', 'done-reject'].includes(mode) ? [first] : []);
+      const flush = async () => {
+        // Bounded microtask drain: packet reads, ctrl handlers and persistence.
+        for (let i = 0; i < 40; i++) await Promise.resolve();
+        await Promise.all(io.splice(0));
+      };
+      const makeNode = (id) => {
+        const rows = [], stored = new Map(), blobs = new Map(), toasts = [];
+        const state = { peerId: id, roomEpoch: 1, peers: new Map(), transfers: new Map(),
+          chatRecords: [], chatSyncOut: new Map(), chatRoomCtx: { roomId: 'r12' }, chatRestoreFailed: new Set() };
+        const list = { set innerHTML(_value) { rows.length = 0; }, appendChild: (row) => rows.push(row) };
+        const no = () => {};
+        const f = vm.createContext({ state, Blob, Uint8Array, ArrayBuffer, Map, Set, Promise,
+          Number, Array, Math, Date: { now: () => now }, performance: { now: () => now },
+          FILE_CHUNK_SIZE, FILE_HIGH_WATERMARK, FILE_LOW_WATERMARK,
+          FILE_ACCEPT_TIMEOUT_MS: 5000, FILE_DONE_TIMEOUT_MS: 30000, FILE_RECV_INACTIVITY_MS: 30000,
+          FILE_RECEIVE_MAX_COUNT: 64, FILE_RECEIVE_MAX_TOTAL: 1024 * 1024,
+          FILE_PC_DEFERRED_OFFER_MS: 30000,
+          encodeCtrlFrame: JSON.stringify, decodeCtrlFrame: JSON.parse,
+          encodeFilePacket, readFileFrameHeader, readFileFramePayload, validFileGeometry,
+          sanitizeIncomingFileName, sanitizeIncomingMime, waitForBufferDrain,
+          setTimeout: (fn, delay) => { const key = ++serial; timers.set(key, { fn, at: now + delay }); return key; },
+          clearTimeout: (key) => timers.delete(key),
+          isCurrentPeerSession: (session) => state.peers.get(session.remotePeerId) === session,
+          resetReadSync: no, armCtrlHeartbeat: no,
+          beginFilePcRecovery: no, requestFilePcReinit: no,
+          refreshChatFileCards: no, scheduleTransferProgress: no,
+          sanitizeChatName: (x) => x || '', sanitizeChatText: (x) => x || '', sanitizeChatReplyTo: () => null,
+          chatPeerShort: (x) => x, shortPeerId: (x) => x, chatAidExcluded: () => false,
+          randomString: () => String(++serial).padStart(10, '0'),
+          appendChatRecord: (rec) => { state.chatRecords.push(rec); return true; },
+          persistChatAttachmentBytes: async (_ctx, key, blob) => { stored.set(key, blob); return true; },
+          URL: { createObjectURL: (blob) => { const key = 'blob:' + ++serial; blobs.set(key, blob); return key; } },
+          CSS: { escape: (x) => x },
+          document: { createElement: () => ({ dataset: {}, innerHTML: '' }) },
+          els: { transferList: list, chatList: { querySelector: () => null } },
+          formatBytes: (n) => `${n} B`, t: (key, vars) => key + (vars?.name ? `:${vars.name}` : ''),
+          showToast: (text, kind) => toasts.push({ text, kind }),
+        });
+        vm.runInContext(functions, f);
+        const node = { id, state, f, rows, stored, blobs, toasts };
+        nodes.set(id, node);
+        return node;
+      };
+      const sender = makeNode('sender');
+      const dispatch = (ctrl, frame) => { io.push(ctrl.onmessage({ data: JSON.stringify(frame) })); };
+      const hardFail = (id) => {
+        const pair = pairs.get(id);
+        for (const [node, session, lane] of [[sender, pair.out, pair.tx], [pair.receiver, pair.incoming, pair.rx]]) {
+          session.filePc.connectionState = 'failed';
+          lane.readyState = 'closed';
+          node.f.onFilePcHardFailure(session, session.filePc);
+        }
+        assert.equal(pair.out.dcCtrl.readyState, 'open', label + ' ctrl must survive filePc loss');
+      };
+      for (const id of order) {
+        const receiver = makeNode(id);
+        const out = { remotePeerId: id, remoteDisplayName: `Member ${id}`, fileAckCapable: !legacy.has(id),
+          chatCapable: true, fileChannels: new Map(), fileReceipts: new Map(), incomingFiles: new Map(),
+          filePc: { connectionState: 'connected' }, pingTimer: 1 };
+        const incoming = { ...out, remotePeerId: 'sender', fileChannels: new Map(), fileReceipts: new Map(),
+          incomingFiles: new Map(), filePc: { connectionState: 'connected' } };
+        const pair = { receiver, out, incoming, accept: null, ack: null, packets: 0, aborted: 0 };
+        pairs.set(id, pair);
+        sender.state.peers.set(id, out);
+        receiver.state.peers.set('sender', incoming);
+        out.dcCtrl = { readyState: 'connecting', send: (text) => {
+          const frame = JSON.parse(text);
+          frames.push({ to: id, ...frame });
+          if (frame.type === 'file-abort') pair.aborted++;
+          dispatch(incoming.dcCtrl, frame);
+        } };
+        incoming.dcCtrl = { readyState: 'connecting', send: (text) => {
+          const frame = JSON.parse(text);
+          frames.push({ from: id, ...frame });
+          if (frame.type === 'file-accept') { pair.accept = frame; return; }
+          if (frame.type === 'file-done-ack') {
+            if (silentAcks.has(id) || (mode === 'confirmed-close' && id === second)) { pair.ack = frame; return; }
+            dispatch(out.dcCtrl, frame);
+            if (mode === 'confirmed-close' && id === first) hardFail(id);
+            return;
+          }
+          dispatch(out.dcCtrl, frame);
+        } };
+        sender.f.setupCtrlChannel(out);
+        receiver.f.setupCtrlChannel(incoming);
+        out.dcCtrl.readyState = incoming.dcCtrl.readyState = 'open';
+        pair.rx = { readyState: 'open', label: 'file-0' };
+        pair.tx = { readyState: 'open', label: 'file-0', bufferedAmount: 0, send: (packet) => {
+          assert.equal(pair.tx.readyState, 'open', label + ' sent on closed lane');
+          pair.packets++;
+          pair.rx.onmessage({ data: packet });
+        } };
+        out.fileChannels.set(0, pair.tx);
+        incoming.fileChannels.set(0, pair.rx);
+        receiver.f.setupFileLane(incoming, pair.rx, incoming.filePc);
+      }
+      const file = new Blob([bytes]);
+      const transfer = { id: 'send_r12', seq: 71, name: `r12-${size}.bin`, mime: 'application/octet-stream',
+        size, totalChunks: Math.ceil(size / FILE_CHUNK_SIZE), epoch: 1, dir: 'send', sent: 0,
+        done: false, file, chat: true, chatAid: aid, chatCtx: sender.state.chatRoomCtx };
+      sender.state.transfers.set(transfer.id, transfer);
+      let finished = false;
+      const task = sender.f.sendSingleFileParallel(transfer).then(() => { finished = true; });
+      await flush();
+      const receipts = new Map(order.map((id) => [id, pairs.get(id).out.fileReceipts.get(transfer.seq)]));
+      for (const id of order) {
+        const pair = pairs.get(id);
+        assert.equal(pair.receiver.state.transfers.size, 1, label + ' exactly one receive card');
+        if (!legacy.has(id)) assert(pair.accept, label + ' receiver must accept metadata');
+      }
+      const release = (id) => {
+        const pair = pairs.get(id);
+        if (pair.accept) dispatch(pair.out.dcCtrl, pair.accept);
+      };
+      if (mode !== 'no-accept') release(first);
+      // A legacy second recipient has no accept gate: fail the capable peer
+      // after its synchronous accept, before the sender resumes its microtask.
+      if (mode === 'legacy-partial') hardFail(first);
+      await flush();
+      if (['partial', 'all-failed'].includes(mode)) hardFail(first);
+      if (mode === 'reject') dispatch(pairs.get(first).out.dcCtrl, { type: 'file-reject', seq: transfer.seq });
+      release(second);
+      if (mode === 'all-failed') hardFail(second);
+      await flush();
+      if (mode === 'done-reject') {
+        assert.equal(receipts.get(first).stage, 'done', label + ' must reject the completion stage');
+        dispatch(pairs.get(first).out.dcCtrl, { type: 'file-reject', seq: transfer.seq });
+      }
+      if (mode === 'confirmed-close') {
+        assert.equal(receipts.get(first).confirmed, true, label + ' genuine ACK before PC loss');
+        const pair = pairs.get(second);
+        assert(pair.ack, label + ' second ACK held until first PC loss');
+        dispatch(pair.out.dcCtrl, pair.ack);
+      }
+      await flush();
+      while (!finished) {
+        const next = [...timers].sort((a, b) => a[1].at - b[1].at)[0];
+        assert(next && next[1].at <= 35000, label + ' send must settle within receipt bounds');
+        now = next[1].at;
+        timers.delete(next[0]);
+        next[1].fn();
+        await flush();
+      }
+      await task;
+      await flush();
+      const failedIds = ['all-failed', 'all-unconfirmed'].includes(mode) ? order
+        : ['partial', 'reject', 'done-reject', 'unconfirmed', 'no-accept', 'legacy-partial'].includes(mode) ? [first] : [];
+      const receiverFailed = ['partial', 'all-failed', 'reject', 'no-accept', 'legacy-partial'].includes(mode);
+      assert.equal(!!transfer.failed, failedIds.length > 0, label + ' sender failed/partial result');
+      assert.equal(transfer.done, failedIds.length === 0, label + ' no false all-complete');
+      assert.equal(transfer.file, null, label + ' release selected File after settlement');
+      assert.equal(transfer.confirming, false, label + ' leave confirming state');
+      assert.equal(transfer.recipientResults.length, 2, label + ' per-member summary');
+      for (const id of order) {
+        const pair = pairs.get(id), receipt = receipts.get(id);
+        const failed = failedIds.includes(id);
+        const result = transfer.recipientResults.find((r) => r.peerId === id);
+        assert.equal(result.failed, failed, label + '/' + id + ' receipt outcome');
+        assert.equal(result.confirmed, !legacy.has(id) && !failed, label + '/' + id + ' confirmation truth');
+        assert.equal(result.accepted, !legacy.has(id) && !(mode === 'no-accept' && id === first), label + '/' + id + ' acceptance truth');
+        const expectedStatus = !failed ? (legacy.has(id) ? 'sent' : 'confirmed')
+          : ['unconfirmed', 'all-unconfirmed', 'no-accept'].includes(mode) ? 'unconfirmed'
+          : ['reject', 'done-reject'].includes(mode) ? 'rejected' : 'canceled';
+        assert.equal(result.status, expectedStatus, label + '/' + id + ' explicit settlement state');
+        if (receipt) {
+          assert.equal(receipt.confirmed, result.confirmed, label + '/' + id + ' summary matches actual ACK');
+          assert.equal(receipt.waiter, null, label + '/' + id + ' no dangling waiter');
+          assert.equal(receipt.timer, null, label + '/' + id + ' no dangling deadline');
+        }
+        assert.equal(pair.out.fileReceipts.size, 0, label + '/' + id + ' receipt registration cleared');
+        const received = [...pair.receiver.state.transfers.values()][0];
+        const recvFailed = failed && receiverFailed;
+        assert.equal(!!received.failed, recvFailed, label + '/' + id + ' receiver terminal failure');
+        assert.equal(received.done, !recvFailed, label + '/' + id + ' receiver assembly result');
+        assert.equal(pair.incoming.incomingFiles.size, 0, label + '/' + id + ' receive registration cleared');
+        if (!recvFailed) {
+          assert.deepEqual(Buffer.from(await pair.receiver.blobs.get(received.blobUrl).arrayBuffer()), bytes,
+            label + '/' + id + ' received bytes');
+        } else {
+          assert(!received.blobUrl, label + '/' + id + ' failed member has no downloadable blob');
+          assert.equal(pair.packets, 0, label + '/' + id + ' canceled before payload dispatch');
+        }
+        const receiveUi = pair.receiver.rows[0].innerHTML;
+        assert(receiveUi.includes(recvFailed ? 'file.tx.failed' : 'file.tx.done'), label + '/' + id + ' receiver UI');
+        assert.equal(pair.aborted > 0, failed, label + '/' + id + ' abort only unconfirmed/failed members');
+      }
+      const retained = failedIds.length < order.length;
+      assert.equal(sender.stored.has(aid), retained, label + ' retain local copy iff any confirmed/legacy delivered');
+      if (retained) assert.deepEqual(Buffer.from(await sender.stored.get(aid).arrayBuffer()), bytes, label + ' local copy bytes');
+      const summary = sender.f.transferStateText(transfer);
+      assert(sender.rows[0].innerHTML.includes(summary), label + ' transfer UI uses recipient summary');
+      for (const id of order) assert.equal(summary.includes(`Member ${id}`), failedIds.includes(id), label + '/' + id + ' UI names only failed members');
+      assert.equal(sender.toasts.length, 1, label + ' one terminal toast');
+      const toast = sender.toasts[0];
+      assert.equal(toast.kind, failedIds.length ? 'err' : 'ok', label + ' toast outcome');
+      assert(toast.text.includes(failedIds.length ? 'file.send.aborted' : 'file.send.done'), label + ' no false success toast');
+      for (const id of order) assert.equal(toast.text.includes(`Member ${id}`), failedIds.includes(id), label + '/' + id + ' toast names failed members');
+      assert.equal(timers.size, 0, label + ' no leaked timers');
+      cases.push({ size, order: order.join(''), mode, failed: failedIds, retained });
+    }
+  }
+  return { cases, receiptTruth: true, failedMembersVisible: true, partialLocalCopyRetained: true };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href && process.argv.includes('--r12')) {
+  console.log(JSON.stringify(await runEmptyReceiptRegression()));
 }

@@ -415,7 +415,15 @@ vendor/
 4. 配置 HTTPS。摄像头和屏幕采集要求安全上下文；只有 `localhost` / `127.0.0.1` 可以在 HTTP 下开发。
 5. 打开页面，确认首页能生成密钥、能进入房间。
 
-`index.html` 用 `<meta>` CSP 收紧来源；如果你在托管平台额外设置 `Content-Security-Policy` 响应头，可以再加上 `frame-ancestors 'none'` 限制嵌入。
+`index.html` 用 `<meta>` CSP 收紧资源来源。普通 `#push` / `#view` / `#file` 入口由父页面外壳加载同源的 `?embed=1` 房间 iframe；如果托管平台为所有 HTML 统一设置防嵌入策略，应允许同源父页面，而不是禁止全部嵌入。在静态托管/CDN 或反向代理上添加以下 **HTTP 响应头**（首页和带 `?embed=1` 的 HTML 响应都适用）：
+
+```http
+Content-Security-Policy: frame-ancestors 'self'
+```
+
+`'self'` 只允许协议、主机名和端口均相同的祖先页面，仍阻止其他来源的网站嵌入；不要改成 `*`。`frame-ancestors 'none'` 会连应用自己的房间 iframe 一起阻止，导致首页可见但普通房间无法加载。OBS 纯净链接（`#view=…&clean=1`）直接打开为独立页面，不依赖外壳 iframe；上述策略不妨碍将它直接用作 OBS 浏览器源。
+
+`frame-ancestors` **不能写在 `<meta http-equiv="Content-Security-Policy">` 中生效**。现有 meta 的 `frame-src 'self'` 决定本页可以加载哪些子页面；响应头的 `frame-ancestors 'self'` 决定本页可以被哪些祖先页面嵌入，两者需要同时满足。保留现有资源 CSP；若平台已有 CSP 响应头，将该指令并入现有策略，并移除其它响应头中的 `frame-ancestors 'none'` 等冲突限制（多条 CSP 会同时执行，新增一条允许策略不会覆盖旧的禁止策略）。也不要同时发送 `X-Frame-Options: DENY`；若平台需要该兼容头，使用 `SAMEORIGIN`。部署后检查实际 HTML 响应头并测试三种普通入口，不要只检查首页或 HTML 源码；本文不代表已核验线上服务器配置。
 
 ## 本地测试
 
@@ -445,6 +453,8 @@ npx playwright install firefox
 ```
 
 无需安装浏览器即可运行 `npm run test:protocol`（在 `tests/` 目录，用 Node.js 22.7+），检查链接兼容性、同源窗口命令、控制帧和文件分片格式。
+
+响应头的本地定向回归：在 `tests/` 下运行 `node deployment-headers.e2e.mjs`（需要 Chromium），用上述文档配置检查三种普通入口的房间就绪、OBS 独立页面，以及跨来源嵌入和禁止全部嵌入的对照；不访问线上站点。
 
 可按需要运行以下检查。
 

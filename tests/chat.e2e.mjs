@@ -7,7 +7,8 @@
 // app's IndexedDB stores (v_donz_si_chat_v3) and RTC stats.
 
 import { createHash, randomBytes } from 'node:crypto';
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
 
 // Failure-diagnostics sidecar: the harness sanitize() caps messages at 180
 // chars, so payloads ride in a file instead of the thrown message.
@@ -176,6 +177,192 @@ async function leaveVoice(page) {
   await page.locator('#btnVoiceJoin').waitFor({ state: 'visible', timeout: 20000 });
 }
 
+// R15 runs independently of the attachment/history scenario so ICE recovery
+// can be checked in seconds with real host-only media and an unaffected ctrl.
+function installVoiceRecoveryProbe() {
+  const NativePC = window.RTCPeerConnection;
+  const probe = window.__r15 = { offerCalls: 0, offerFrames: 0, failOffers: false, holdOffer: false };
+  window.__vds ||= { pcs: [] };
+  const isVoice = (pc) => {
+    const sdp = (pc.localDescription?.sdp || '') + (pc.remoteDescription?.sdp || '');
+    const tracks = pc.getTransceivers();
+    return !/^m=(video|application)/m.test(sdp) &&
+      (/^m=audio/m.test(sdp) || (tracks.length > 0 && tracks.every((tr) => tr.receiver.track.kind === 'audio')));
+  };
+  probe.isVoice = isVoice;
+  window.RTCPeerConnection = function (...args) {
+    const pc = new NativePC(...args);
+    if (!window.__vds.pcs.includes(pc)) window.__vds.pcs.push(pc);
+    const offer = pc.createOffer.bind(pc);
+    pc.createOffer = async (...offerArgs) => {
+      if (isVoice(pc)) {
+        probe.offerCalls++;
+        if (probe.failOffers) throw new DOMException('R15 injected offer failure', 'OperationError');
+        if (probe.holdOffer) {
+          probe.holdOffer = false;
+          // Produce a valid SDP first; releasing it after room leave exercises
+          // the application's post-await identity check, not a closed-PC error.
+          const result = await offer(...offerArgs);
+          await new Promise((resolve) => { probe.releaseOffer = resolve; });
+          return result;
+        }
+      }
+      return offer(...offerArgs);
+    };
+    return pc;
+  };
+  window.RTCPeerConnection.prototype = NativePC.prototype;
+  const send = RTCDataChannel.prototype.send;
+  RTCDataChannel.prototype.send = function (data) {
+    if (typeof data === 'string') {
+      try { if (JSON.parse(data).type === 'voice-offer') probe.offerFrames++; } catch {}
+    }
+    return send.call(this, data);
+  };
+  probe.fail = () => {
+    const pc = window.__vds.pcs.find((p) => isVoice(p) && p.connectionState !== 'closed');
+    if (!pc) throw new Error('R15 missing active voice PC');
+    probe.failedPc = pc;
+    Object.defineProperty(pc, 'iceConnectionState', { configurable: true, get: () => 'failed' });
+    pc.dispatchEvent(new Event('iceconnectionstatechange'));
+    return {
+      phase: document.querySelector('#voiceStatus').dataset.state,
+      text: document.querySelector('#voiceStatus').textContent,
+      summary: document.querySelector('#roomVoiceSummary').textContent,
+      wanted: document.querySelector('#voiceStatus').dataset.wanted,
+      audio: document.querySelectorAll('#voiceAudioWrap audio').length,
+    };
+  };
+}
+
+async function recoverySnapshot(page) {
+  return page.evaluate(async () => {
+    const pcs = [];
+    for (const [id, pc] of window.__vds.pcs.entries()) {
+      if (!window.__r15.isVoice(pc) || pc.connectionState === 'closed') continue;
+      let inbound = 0, outbound = 0, samples = 0;
+      (await pc.getStats()).forEach((r) => {
+        if (r.type === 'inbound-rtp' && r.kind === 'audio') {
+          inbound += r.packetsReceived || 0;
+          samples += r.totalSamplesReceived || 0;
+        }
+        if (r.type === 'outbound-rtp' && r.kind === 'audio') outbound += r.packetsSent || 0;
+      });
+      pcs.push({ id, inbound, outbound, samples, connected: pc.connectionState === 'connected',
+        senders: pc.getSenders().filter((s) => s.track?.kind === 'audio' && s.track.readyState === 'live').length,
+        receivers: pc.getReceivers().filter((r) => r.track?.kind === 'audio' && r.track.readyState === 'live').length });
+    }
+    return { pcs, phase: document.querySelector('#voiceStatus').dataset.state,
+      text: document.querySelector('#voiceStatus').textContent,
+      calls: window.__r15.offerCalls, frames: window.__r15.offerFrames,
+      audio: document.querySelectorAll('#voiceAudioWrap audio').length };
+  });
+}
+
+async function waitRecoveryMedia(parts) {
+  const before = await until(async () => {
+    const snapshots = await Promise.all(parts.map((p) => recoverySnapshot(p.page)));
+    return snapshots.every((s) => s.phase === 'connected' && s.audio === 1 && s.pcs.length === 1 &&
+      s.pcs[0].connected && s.pcs[0].senders === 1 && s.pcs[0].receivers === 1) ? snapshots : null;
+  }, 'R15 single connected voice PC/track/audio per side', 15000);
+  await until(async () => {
+    const now = await Promise.all(parts.map((p) => recoverySnapshot(p.page)));
+    return now.every((s, i) => s.pcs.length === 1 && s.pcs[0].id === before[i].pcs[0].id &&
+      s.pcs[0].inbound > before[i].pcs[0].inbound + 4 &&
+      s.pcs[0].outbound > before[i].pcs[0].outbound + 4 &&
+      s.pcs[0].samples > before[i].pcs[0].samples && s.pcs[0].receivers === 1) || null;
+  }, 'R15 bidirectional RTP and decoded audio sample increments', 10000);
+}
+
+export async function runVoiceRecoveryScenario({ parts, baseUrl }) {
+  assert(parts.length === 2, 'R15 requires exactly two isolated peers');
+  const room = `voice-r15-${randomBytes(4).toString('hex')}`;
+  for (const part of parts) await part.context.addInitScript(installVoiceRecoveryProbe);
+  await Promise.all(parts.map((p) => enter(p.page, `${baseUrl}?embed=1#file=${room}&signal=nostr`)));
+  await Promise.all(parts.map((p) => waitNumber(p.page, '#peerCountLabel', 1, 'R15 text peer connected')));
+  await joinVoice(parts[0].page);
+  assert((await recoverySnapshot(parts[0].page)).phase === 'waiting', 'R15 consent alone claimed connected');
+  await joinVoice(parts[1].page);
+  await waitRecoveryMedia(parts);
+  const offerSide = await parts[0].page.evaluate(() =>
+    window.__vds.pcs.some((pc) => window.__r15.isVoice(pc) && pc.connectionState !== 'closed' && pc.localDescription?.type === 'offer')) ? 0 : 1;
+  const initiator = parts[offerSide], answerer = parts[1 - offerSide];
+  const chat = async (label) => {
+    const text = `${label}-${randomBytes(3).toString('hex')}`;
+    await send(initiator.page, text);
+    await waitText(answerer.page, text, 1, `R15 ctrl survives ${label}`, 5000);
+    await send(answerer.page, text + '-reply');
+    await waitText(initiator.page, text + '-reply', 1, `R15 return ctrl survives ${label}`, 5000);
+  };
+  const rejoin = async () => {
+    await leaveVoice(initiator.page);
+    await waitAudio(answerer.page, 0, 'R15 remote voice stopped');
+    await joinVoice(initiator.page);
+    await waitRecoveryMedia(parts);
+  };
+  for (const [role, part] of [['initiator', initiator], ['answerer', answerer]]) {
+    const frames = (await recoverySnapshot(initiator.page)).frames;
+    const failed = await part.page.evaluate(() => window.__r15.fail());
+    assert(failed.phase === 'interrupted' && failed.wanted === 'true' && failed.audio === 0 &&
+      /failed|失败/i.test(failed.text) && /failed|失败/i.test(failed.summary), `R15 ${role} failure not immediately visible`);
+    await chat(role + '-ICE-failed');
+    await waitRecoveryMedia(parts);
+    assert((await recoverySnapshot(initiator.page)).frames === frames + 1, `R15 ${role} caused duplicate recovery offers`);
+    // Events from a discarded attempt must neither tear down nor reattach media.
+    await part.page.evaluate(() => window.__r15.failedPc.dispatchEvent(new Event('iceconnectionstatechange')));
+    await waitRecoveryMedia(parts);
+  }
+
+  // A fresh opt-in grants one finite budget. Make every recovery offer fail
+  // before SDP transmission: all three backoff slots must exhaust, not spin.
+  await rejoin();
+  const baseline = await recoverySnapshot(initiator.page);
+  await initiator.page.evaluate(() => { window.__r15.failOffers = true; window.__r15.fail(); });
+  await chat('retry-budget');
+  await until(async () => {
+    const s = await recoverySnapshot(initiator.page);
+    return s.calls === baseline.calls + 3 && s.pcs.length === 0 && s.phase === 'interrupted' || null;
+  }, 'R15 bounded three recovery attempts', 10000);
+  await sleep(2800);
+  const exhausted = await recoverySnapshot(initiator.page);
+  assert(exhausted.calls === baseline.calls + 3 && exhausted.frames === baseline.frames,
+    'R15 retry budget continued or sent failed SDP');
+  await initiator.page.evaluate(() => { window.__r15.failOffers = false; });
+  await rejoin();
+
+  // Both local leave and remote leave cancel an already scheduled retry.
+  for (const [role, part] of [['initiator', initiator], ['answerer', answerer]]) {
+    await ensureVoiceActionsOpen(part.page);
+    const before = await recoverySnapshot(initiator.page);
+    await part.page.evaluate(() => {
+      window.__r15.fail();
+      document.querySelector('#btnVoiceLeave').click();
+    });
+    await sleep(900);
+    const after = await recoverySnapshot(initiator.page);
+    assert(after.calls === before.calls && after.frames === before.frames && after.audio === 0,
+      `R15 ${role} leave did not cancel pending recovery`);
+    assert((await recoverySnapshot(part.page)).phase === 'off', `R15 ${role} leave still wants voice`);
+    await chat(role + '-left-voice');
+    await joinVoice(part.page);
+    await waitRecoveryMedia(parts);
+  }
+
+  // An old awaited createOffer resolving after a room change must stay inert.
+  const beforeLeave = await recoverySnapshot(initiator.page);
+  await initiator.page.evaluate(() => { window.__r15.holdOffer = true; window.__r15.fail(); });
+  await initiator.page.waitForFunction(() => typeof window.__r15.releaseOffer === 'function', { timeout: 5000 });
+  await initiator.page.locator('#leaveRoomBtn').click();
+  await initiator.page.evaluate(() => window.__r15.releaseOffer());
+  await sleep(900);
+  const departed = await recoverySnapshot(initiator.page);
+  assert(departed.frames === beforeLeave.frames && departed.pcs.length === 0 && departed.phase === 'off',
+    'R15 old room offer resumed after leave');
+  assert(parts.every((p) => p.pageErrors.length === 0), 'R15 browser page errors');
+  return { iceFailureRoles: 2, bidirectionalRtpAndSamples: true, maxRetries: 3,
+    noDuplicateTracks: true, chatSurvives: true, leaveCancelsRetries: true, staleRoomOfferIgnored: true };
+}
+
 // Durable-history helpers. The app keeps encrypted per-room records and
 // attachment bytes in IndexedDB (v_donz_si_chat_v3); the raw rows are
 // ciphertext by design, so this check reads raw values and asserts the
@@ -246,6 +433,178 @@ const roomFpOf = (part, room) => part.page.evaluate(async (token0) => {
   return Array.from(new Uint8Array(fpBuf)).slice(0, 12)
     .map((b) => b.toString(16).padStart(2, '0')).join('');
 }, room);
+
+// R09 uses real encrypted IDB rows and real peer/file channels. The fixture
+// exposes only persistence/cursor entry points, to induce the 512-MiB eviction
+// path with a four-byte write instead of allocating a quota-sized file.
+export async function runAttachmentEvictionScenario({ parts, baseUrl }) {
+  assert(parts.length === 2, 'R09 requires two isolated peers');
+  const source = await readFile(new URL('../app.js', import.meta.url), 'utf8');
+  const anchor = '      function maybeRequestChatHistory() {';
+  assert(source.includes(anchor), 'R09 fixture entry missing');
+  const instrumented = source.replace(anchor, `      window.__r09 = {
+        state, persistChatRoom, persistChatAttachmentBytes, deriveChatRoomMaterial,
+        hasChatAttachmentBytes, requestChatHistoryFromPeers, endChatSyncIn,
+        openChatDb, idbRequest, idbTxComplete, CHAT_RETENTION_MAX_FILE_BYTES
+      };\n${anchor}`);
+  for (const part of parts) {
+    await part.context.route('**/app.js*', (route) => route.fulfill({ contentType: 'text/javascript', body: instrumented }));
+    await part.context.addInitScript(() => {
+      window.__r09Frames = [];
+      const send = RTCDataChannel.prototype.send;
+      RTCDataChannel.prototype.send = function (data) {
+        if (typeof data === 'string') {
+          try { window.__r09Frames.push(JSON.parse(data)); } catch {}
+        }
+        return send.call(this, data);
+      };
+    });
+  }
+  const [donor, receiver] = parts;
+  const room = `eviction-r09-${randomBytes(4).toString('hex')}`;
+  const url = `${baseUrl}?embed=1#file=${room}&signal=nostr`;
+  const name = `r09-${randomBytes(3).toString('hex')}.bin`;
+  const bytes = Buffer.from('R09 retained bytes, recovered once');
+  await Promise.all(parts.map((part) => enter(part.page, url)));
+  await Promise.all(parts.map((part) => waitNumber(part.page, '#fileChannelStatus', 4, 'R09 ready file lanes')));
+  await donor.page.setInputFiles('#chatFileInput', { name, mimeType: 'application/octet-stream', buffer: bytes });
+  const card = receiver.page.locator('#chatList .chat-msg').filter({ hasText: name });
+  await card.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 15000 });
+  await Promise.all(parts.map((part) => until(() => part.page.evaluate(async () => {
+    const h = window.__r09, rec = h.state.chatRecords.find((r) => r.kind === 'file');
+    return rec && await h.hasChatAttachmentBytes(h.state.chatRoomCtx, rec.file.aid);
+  }), 'R09 initial bytes durable', 15000)));
+  const donorId = await donor.page.evaluate(() => window.__r09.state.chatRecords.find((r) => r.kind === 'file').id);
+  const identity = await receiver.page.evaluate(() => {
+    const h = window.__r09, rec = h.state.chatRecords.find((r) => r.kind === 'file');
+    return { id: rec.id, aid: rec.file.aid };
+  });
+  assert(identity.id !== donorId, 'R09 live receipt must start with a receiver-local record ID');
+  const assertAttachmentInvariant = async (label) => {
+    const shape = await receiver.page.evaluate(({ aid, name }) => {
+      const records = window.__r09.state.chatRecords.filter((r) => r.kind === 'file' && r.file?.aid === aid);
+      const cards = Array.from(document.querySelectorAll('#chatList .chat-msg'))
+        .filter((el) => el.querySelector('.chat-file-meta')?.textContent?.startsWith(name + ' · '));
+      const buttons = cards.flatMap((el) => Array.from(el.querySelectorAll('[data-chat-dl]')));
+      return { records: records.length, cards: cards.length, buttons: buttons.length,
+        visible: buttons.filter((button) => {
+          const style = getComputedStyle(button);
+          return !button.hidden && style.display !== 'none' && style.visibility !== 'hidden';
+        }).length };
+    }, { aid: identity.aid, name });
+    assert(shape.records === 1 && shape.cards === 1 && shape.buttons === 1 && shape.visible === 1,
+      `R09 ${label} invariant failed ${JSON.stringify(shape)}`);
+  };
+  await assertAttachmentInvariant('initial');
+  const verifyDownload = async () => {
+    const [download] = await Promise.all([
+      receiver.page.waitForEvent('download', { timeout: 10000, predicate: (d) => d.suggestedFilename() === name }),
+      card.locator('[data-chat-dl]').click(),
+    ]);
+    const hash = createHash('sha256');
+    for await (const chunk of await download.createReadStream()) hash.update(chunk);
+    assert(hash.digest('hex') === sha256(bytes), 'R09 recovered download differs from original');
+  };
+  const cases = [];
+  for (const sameId of [false, true]) {
+    for (const crossRoom of [false, true]) {
+      const originalId = sameId ? donorId : identity.id;
+      await receiver.page.evaluate(async ({ originalId, crossRoom, room }) => {
+        const h = window.__r09, ctx = h.state.chatRoomCtx;
+        h.endChatSyncIn('settled');
+        const rec = h.state.chatRecords.find((r) => r.kind === 'file');
+        // Both provider-ID shapes are legitimate stored-record fixtures.
+        rec.id = originalId;
+        await h.persistChatRoom(ctx, h.state.chatRecords, h.state.chatExclusions);
+        const db = await h.openChatDb(), key = ctx.fp + '|' + rec.file.aid;
+        const tx = db.transaction('files', 'readwrite'), store = tx.objectStore('files');
+        const done = h.idbTxComplete(tx), row = await h.idbRequest(store.get(key));
+        row.at = 0; row.total = h.CHAT_RETENTION_MAX_FILE_BYTES - 2;
+        store.put(row, key); await done;
+        const writer = crossRoom ? await h.deriveChatRoomMaterial(room + '-other') : ctx;
+        const written = await h.persistChatAttachmentBytes(writer, 'r09_eviction_filler', new Blob(['1234']), true);
+        if (!written || await h.hasChatAttachmentBytes(ctx, rec.file.aid)) throw Error('R09 real eviction did not remove victim');
+      }, { originalId, crossRoom, room });
+      await donor.page.evaluate(() => { window.__r09Frames.length = 0; });
+      await receiver.page.reload({ waitUntil: 'domcontentloaded' });
+      await until(() => receiver.page.evaluate((aid) => window.__r09Frames.some((frame) =>
+        frame.type === 'chat-sync-pull' && frame.wantAids?.includes(aid)), identity.aid), 'R09 missing bytes requested and pulled', 15000);
+      await card.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 15000 });
+      await until(() => receiver.page.evaluate(async (aid) => {
+        const h = window.__r09;
+        return await h.hasChatAttachmentBytes(h.state.chatRoomCtx, aid) && h.state.chatSyncIn === null;
+      }, identity.aid), 'R09 recovered bytes committed and replay settled', 10000);
+      await assertAttachmentInvariant('recovered');
+      const snapshot = await receiver.page.evaluate((aid) => ({
+        records: window.__r09.state.chatRecords.filter((r) => r.file?.aid === aid).map((r) => r.id),
+        requests: window.__r09Frames.filter((f) => f.type === 'chat-sync-request'),
+        pulls: window.__r09Frames.filter((f) => f.type === 'chat-sync-pull'),
+      }), identity.aid);
+      assert(snapshot.records.length === 1 && snapshot.records[0] === originalId, 'R09 did not preserve exactly one original card');
+      assert(snapshot.requests.every((f) => f.wantAids?.includes(identity.aid) && !f.knownAids.includes(identity.aid)),
+        'R09 request treated an evicted card as held bytes');
+      assert(snapshot.pulls.every((f) => f.wantAids?.includes(identity.aid)), 'R09 pull lost byte targets');
+      const sentCopies = await donor.page.evaluate((aid) => window.__r09Frames.filter((f) => f.type === 'file-meta' && f.hist && f.aid === aid).length, identity.aid);
+      assert(sentCopies === 1, 'R09 provider sent duplicate or no byte copies');
+      await verifyDownload();
+      cases.push({ crossRoom, sameId, copies: sentCopies, originalCard: true, hash: true });
+    }
+  }
+  // Retained bytes after reload must suppress replay, not simply rely on
+  // receiver-side duplicate rejection after another copy has been sent.
+  await donor.page.evaluate(() => { window.__r09Frames.length = 0; });
+  await receiver.page.reload({ waitUntil: 'domcontentloaded' });
+  await card.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 10000 });
+  await assertAttachmentInvariant('retained');
+  await until(() => donor.page.evaluate(() => window.__r09Frames.some((f) => f.type === 'chat-sync-offer')), 'R09 retained-byte offer', 10000);
+  assert(await receiver.page.evaluate((aid) => window.__r09Frames.filter((f) => f.type === 'chat-sync-request')
+    .every((f) => f.knownAids.includes(aid) && !f.wantAids?.includes(aid)), identity.aid), 'R09 durable bytes requested twice');
+  assert(await donor.page.evaluate(() => !window.__r09Frames.some((f) => f.type === 'file-meta' && f.hist)), 'R09 retained bytes replayed');
+  // Pause actual encryption after starting the write; with no durable row
+  // and no live transfer, the pending write itself must reserve this aid.
+  await donor.page.evaluate(() => { window.__r09Frames.length = 0; });
+  await receiver.page.evaluate(async () => {
+    const h = window.__r09, ctx = h.state.chatRoomCtx;
+    h.endChatSyncIn('settled');
+    const rec = h.state.chatRecords.find((r) => r.kind === 'file');
+    const db = await h.openChatDb(), tx = db.transaction('files', 'readwrite');
+    const done = h.idbTxComplete(tx);
+    tx.objectStore('files').delete(ctx.fp + '|' + rec.file.aid); await done;
+    const blob = new Blob(['R09 retained bytes, recovered once']);
+    const slice = blob.slice.bind(blob);
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    blob.slice = (...args) => {
+      const part = slice(...args), read = part.arrayBuffer.bind(part);
+      part.arrayBuffer = () => gate.then(read); return part;
+    };
+    window.__r09Write = { release, done: h.persistChatAttachmentBytes(ctx, rec.file.aid, blob, true) };
+    window.__r09Frames.length = 0;
+    await h.requestChatHistoryFromPeers({ wantAids: new Set([rec.file.aid]) });
+  });
+  assert(await receiver.page.evaluate((aid) => window.__r09Frames.some((f) => f.type === 'chat-sync-request' &&
+    f.knownAids.includes(aid) && !f.wantAids?.includes(aid)), identity.aid), 'R09 pending write triggered duplicate recovery');
+  await until(() => donor.page.evaluate(() => window.__r09Frames.some((f) => f.type === 'chat-sync-offer')), 'R09 pending-write offer', 5000);
+  assert(await donor.page.evaluate(() => !window.__r09Frames.some((f) => f.type === 'file-meta' && f.hist)), 'R09 in-progress write replayed');
+  await receiver.page.evaluate(async () => {
+    window.__r09Write.release();
+    if (!await window.__r09Write.done) throw Error('R09 paused write failed');
+  });
+  // Explicit local deletion remains excluded even though the donor is online.
+  receiver.page.once('dialog', (dialog) => dialog.accept());
+  await card.locator('[data-chat-del]').click();
+  await until(async () => await card.count() === 0, 'R09 local card deleted', 5000);
+  await donor.page.evaluate(() => { window.__r09Frames.length = 0; });
+  await receiver.page.reload({ waitUntil: 'domcontentloaded' });
+  await until(() => receiver.page.evaluate(() => window.__r09Frames.some((f) => f.type === 'chat-sync-request')), 'R09 deletion cursor', 10000);
+  await until(() => donor.page.evaluate(() => window.__r09Frames.some((f) => f.type === 'chat-sync-offer')), 'R09 deletion offer', 5000);
+  assert(await donor.page.evaluate(() => !window.__r09Frames.some((f) => f.type === 'file-meta' && f.hist)), 'R09 deleted bytes replayed');
+  assert(await card.count() === 0, 'R09 deleted card resurrected');
+  assert(await receiver.page.evaluate((aid) => window.__r09Frames.filter((f) => f.type === 'chat-sync-request')
+    .every((f) => f.knownAids.includes(aid) && !f.wantAids?.includes(aid)), identity.aid), 'R09 deletion lost exclusion priority');
+  assert(parts.every((part) => !part.pageErrors.length), 'R09 browser page errors');
+  return { r09: cases, retainedNotRequested: true, pendingWriteNotRequested: true, deletionExcluded: true };
+}
 
 export async function runChatScenario({ parts, baseUrl } = {}) {
   assert(Array.isArray(parts) && parts.length === 3, 'parts must supply three peers (meeting/view/file)');
@@ -2065,4 +2424,568 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
     },
     history: { idb: true, retentionHours: 48, syncSingleDonor: true, donorFailover: true, replayOverReceiveCap: true },
   };
+}
+
+// R10 runs the production replay scheduler and file sender with virtual time.
+// Storage and transport are deterministic seams; no 60-second wall-clock wait.
+export async function runReplaySchedulingRegression() {
+  const { default: vm } = await import('node:vm');
+  const source = await readFile(new URL('../app.js', import.meta.url), 'utf8');
+  const extract = (name) => {
+    const start = source.search(new RegExp(`^      (?:async )?function ${name}\\(`, 'm'));
+    assert(start >= 0, `R10 missing production function ${name}`);
+    const tail = source.slice(start), end = tail.indexOf('\n      }');
+    assert(end >= 0, `R10 incomplete production function ${name}`);
+    return tail.slice(0, end + '\n      }'.length);
+  };
+  const functions = ['sendChatHistoryAttachments', 'chatAttachmentBytesPending', 'waitChatAttachmentBytes',
+    'sendChatHistoryAttachment', 'sendHistFileParallel', 'enqueueChatHistSend', 'releaseChatHistTransfer',
+    'cancelChatSyncReplay', 'waitChatHistSend', 'armChatSyncSilence', 'tObjForChatFile'];
+  let cases = 0;
+  async function scenario({ missing = 0, position = 0, pending = [], commitAt, cancelAt, hardMs = 300000, slowRead = false } = {}) {
+    let now = 1000, nextTimer = 0, serial = 0, finished = false, failure;
+    const timers = new Map(), reads = new Map(), frames = [], confirmed = [];
+    const ctx = { pendingAttachmentWrites: new Map() }, files = new Map();
+    const state = { chatRoomCtx: ctx, chatSyncOut: new Map(), transfers: new Map(), roomEpoch: 1,
+      nextFileSeq: 1, chatRecords: [], chatSyncIn: { donorPeerId: 'donor', hardDeadline: now + hardMs } };
+    const schedule = (fn, ms) => { const id = ++nextTimer; timers.set(id, { at: now + ms, fn }); return id; };
+    const receiptResolve = (seq, stage) => {
+      const receipt = session.fileReceipts.get(seq);
+      if (stage === 'accept') receipt.accepted = true;
+      else receipt.confirmed = true;
+      receipt.waiter?.(true);
+    };
+    const session = { remotePeerId: 'requester', fileAckCapable: true, fileChannels: new Map(),
+      dcCtrl: { readyState: 'open', send(data) {
+        const frame = JSON.parse(data); frames.push({ ...frame, at: now });
+        if (frame.type === 'file-meta') {
+          assert(state.chatSyncIn && now < state.chatSyncIn.hardDeadline, 'R10 intact file arrived after replay expired');
+          f.armChatSyncSilence(state.chatSyncIn);
+          receiptResolve(frame.seq, 'accept');
+        } else if (frame.type === 'file-done') {
+          confirmed.push({ aid: frames.find((x) => x.type === 'file-meta' && x.seq === frame.seq).aid, at: now });
+          f.armChatSyncSilence(state.chatSyncIn);
+          receiptResolve(frame.seq, 'done');
+        }
+      } } };
+    session.fileChannels.set(0, { readyState: 'open', bufferedAmount: 0, send() {
+      f.armChatSyncSilence(state.chatSyncIn);
+    } });
+    const replay = { session, ctx, rid: 'r'.repeat(32), hardDeadline: now + hardMs };
+    state.chatSyncOut.set(session.remotePeerId, replay);
+    const good = { id: 'good', kind: 'file', ts: 1, file: { aid: 'attachment_good', name: 'good.bin', size: 4, mime: 'application/octet-stream' } };
+    const storedBytes = () => ({ blob: { size: 4, slice: () => ({ arrayBuffer: async () => new ArrayBuffer(4) }) } });
+    files.set(good.file.aid, storedBytes());
+    const records = Array.from({ length: missing }, (_, i) => ({ id: `missing-${i}`, kind: 'file', ts: i + 2,
+      file: { aid: `attachment_missing_${i}`, name: `missing-${i}.bin`, size: 4, mime: 'application/octet-stream' } }));
+    records.splice(Math.min(position, records.length), 0, good);
+    for (const [i, kind] of pending.entries()) {
+      const aid = `attachment_pending_${i}`;
+      records.unshift({ id: aid, kind: 'file', file: { ...good.file, aid } });
+      if (kind === 'write') ctx.pendingAttachmentWrites.set(aid, 1);
+      else state.transfers.set(aid, { chatCtx: ctx, chatAid: aid, dir: 'recv',
+        ...(kind === 'failed' ? { failed: true } : kind === 'placeholder' ? { histAwait: true } : {}) });
+    }
+    const no = () => {};
+    const f = vm.createContext({ state, Map, Set, Blob, Uint8Array, TextEncoder, Promise, Math, Number, Array,
+      Date: class extends Date { static now() { return now; } }, performance: { now: () => now },
+      CHAT_SYNC_EXPIRY_MS: 60000, CHAT_BYTES_WAIT_MS: 20000, CHAT_BYTES_POLL_MS: 300,
+      CHAT_SYNC_ATTACHMENT_MAX: 512 * 1024 * 1024, FILE_CHUNK_SIZE: 16384, FILE_ACCEPT_TIMEOUT_MS: 12000,
+      FILE_HIGH_WATERMARK: 1048576, setTimeout: schedule, clearTimeout: (id) => timers.delete(id),
+      isCurrentPeerSession: (se) => se === session || se === receiverSession,
+      loadChatAttachmentBytes: async (_ctx, aid) => {
+        reads.set(aid, (reads.get(aid) || 0) + 1);
+        if (slowRead) await new Promise((resolve) => schedule(resolve, 900));
+        return files.get(aid) || null;
+      },
+      sanitizeIncomingFileName: (x) => x, sanitizeIncomingMime: (x) => x, sanitizeChatName: (x) => x || '',
+      sanitizeChatText: (x) => x, sanitizeChatReplyTo: () => null, chatAidExcluded: () => false,
+      randomString: () => String(++serial), renderTransfers: no, scheduleTransferProgress: no,
+      encodeCtrlFrame: JSON.stringify, encodeFilePacket: (_seq, _idx, buf) => buf,
+      installFileWaiter: (_se, receipt, ms) => new Promise((resolve) => {
+        receipt.waiter = (ok) => { timers.delete(receipt.timer); receipt.waiter = null; resolve(ok); };
+        receipt.timer = schedule(() => receipt.waiter?.(false), ms);
+      }),
+      deleteFileReceipt: (se, seq, receipt) => { timers.delete(receipt.timer); se.fileReceipts.delete(seq); },
+      cancelFileReceipt: (_se, receipt) => { receipt.canceled = true; receipt.waiter?.(false); },
+      endChatSyncIn: () => { state.chatSyncIn = null; }, validFileGeometry: () => true,
+    });
+    const receiverSession = { remotePeerId: 'donor', incomingFiles: new Map() };
+    vm.runInContext('let chatHistSendChain = Promise.resolve();\n' + functions.map(extract).join('\n'), f);
+    f.armChatSyncSilence(state.chatSyncIn);
+    if (commitAt !== undefined) schedule(() => {
+      files.set('attachment_pending_0', storedBytes());
+      ctx.pendingAttachmentWrites.delete('attachment_pending_0');
+      const t = state.transfers.get('attachment_pending_0'); if (t) t.done = true;
+    }, commitAt);
+    if (cancelAt !== undefined) schedule(() => state.chatSyncOut.delete(session.remotePeerId), cancelAt);
+    const started = now;
+    f.sendChatHistoryAttachments(session, ctx, records, replay.rid).then(() => { finished = true; }, (e) => { failure = e; finished = true; });
+    for (let steps = 0; !finished && steps < 2000; steps++) {
+      await new Promise((resolve) => setImmediate(resolve));
+      if (finished) break;
+      const next = [...timers.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+      assert(next, 'R10 replay stranded without a timer');
+      timers.delete(next[0]); now = next[1].at; next[1].fn();
+    }
+    if (failure) throw failure;
+    assert(finished, 'R10 replay did not settle');
+    if (cancelAt === undefined || !slowRead) {
+      assert(confirmed.some((x) => x.aid === good.file.aid && x.at - started < 60000),
+        `R10 intact file not confirmed in first replay: ${JSON.stringify({ cases, frames, reads: [...reads], elapsed: now - started })}`);
+    }
+    for (const rec of records.filter((r) => r.id.startsWith('missing-'))) {
+      assert(reads.get(rec.file.aid) === 1, 'R10 missing bytes polled repeatedly');
+    }
+    for (const kind of ['failed', 'placeholder']) {
+      pending.forEach((value, i) => { if (value === kind) assert(reads.get(`attachment_pending_${i}`) === 1, 'R10 inactive transfer polled'); });
+    }
+    if (commitAt !== undefined) {
+      const late = confirmed.find((x) => x.aid === 'attachment_pending_0');
+      assert(late && late.at - started <= commitAt + 315, 'R10 committed bytes not rechecked promptly');
+      assert(confirmed[0].aid === good.file.aid, 'R10 pending bytes delayed an available file');
+    }
+    if (pending.length && commitAt === undefined) assert(now - started <= Math.min(20015, hardMs), 'R10 waits exceeded shared total budget');
+    if (cancelAt !== undefined) {
+      assert(!frames.some((x) => x.at >= started + cancelAt), 'R10 replay sent after cancellation');
+      assert(now - started <= cancelAt + 300, 'R10 cancellation did not bound a pending wait/read');
+    }
+    // Exercise the ORIGINAL receive-side source gate, without changing its
+    // donor/session checks to accommodate slow replay scheduling.
+    const meta = { hist: true, aid: 'attachment_stale', senderName: '', ts: 1 };
+    const transferCount = state.transfers.size;
+    state.chatSyncIn = null;
+    assert(f.tObjForChatFile(receiverSession, meta, 999, 4, 1, 'late.bin', 'application/octet-stream', '') === false,
+      'R10 ended replay accepted an old-session frame');
+    state.chatSyncIn = { donorPeerId: 'different-donor' };
+    assert(f.tObjForChatFile(receiverSession, meta, 999, 4, 1, 'late.bin', 'application/octet-stream', '') === false,
+      'R10 replacement replay accepted an old donor');
+    assert(state.transfers.size === transferCount && receiverSession.incomingFiles.size === 0, 'R10 stale frame registered bytes');
+    cases++;
+    return { elapsed: now - started, confirmed };
+  }
+  for (const missing of [0, 2, 3, 12]) {
+    for (const position of new Set([0, Math.floor(missing / 2), missing])) await scenario({ missing, position });
+  }
+  await scenario({ missing: 3, position: 3, pending: ['write', 'recv'], commitAt: 900 });
+  await scenario({ missing: 3, position: 3, pending: ['recv'], commitAt: 900 });
+  await scenario({ missing: 12, position: 12, pending: ['failed', 'placeholder'] });
+  await scenario({ pending: ['write', 'recv', 'write', 'recv'] });
+  await scenario({ pending: ['write', 'recv'], hardMs: 750 });
+  await scenario({ pending: ['write', 'recv'], cancelAt: 450 });
+  await scenario({ slowRead: true, cancelAt: 450 });
+  return { cases, firstReplayConfirmed: true, sharedWaitBudgetMs: 20000, staleFramesRejected: true };
+}
+
+// R11 uses the production pull/cancel/receipt and serialized sender paths.
+// A's storage ACK (or Blob read) stays pending while B requests the same aid.
+export async function runReplayCancellationRegression() {
+  const { default: vm } = await import('node:vm');
+  const source = await readFile(new URL('../app.js', import.meta.url), 'utf8');
+  const extract = (name) => {
+    const start = source.search(new RegExp(`^      (?:async )?function ${name}\\(`, 'm'));
+    assert(start >= 0, `R11 missing production function ${name}`);
+    const tail = source.slice(start), end = tail.indexOf('\n      }');
+    assert(end >= 0, `R11 incomplete production function ${name}`);
+    return tail.slice(0, end + '\n      }'.length);
+  };
+  const functions = ['normalizeChatSyncAid', 'normalizeChatSyncCursor', 'chatSyncReplayPlan',
+    'handleChatSyncPull', 'handleChatSyncCancel', 'handleFileReceipt',
+    'resolveFileWaiter', 'installFileWaiter', 'deleteFileReceipt', 'cancelFileReceipt', 'settleAllFileReceipts',
+    'sendChatHistoryAttachments', 'chatAttachmentBytesPending', 'waitChatAttachmentBytes',
+    'sendChatHistoryAttachment', 'sendHistFileParallel', 'enqueueChatHistSend',
+    'releaseChatHistTransfer', 'cancelChatSyncReplay', 'waitChatHistSend'];
+  let cases = 0;
+  async function scenario(stage, { disconnect = false, sameRequester = false } = {}) {
+    let now = 1000, timerSeq = 0, serial = 0, loadCount = 0, releaseRead;
+    let f, oldSlot, oldTransfer, oldReceipt, oldTimer, ackCount = 0;
+    const timers = new Map(), frames = [], chunks = [];
+    const ctx = {}, ridA = 'a'.repeat(32), ridB = 'b'.repeat(32);
+    const state = { chatRoomCtx: ctx, chatSyncOut: new Map(), transfers: new Map(),
+      peers: new Map(), roomEpoch: 1, nextFileSeq: 1 };
+    const schedule = (fn, ms) => { const id = ++timerSeq; timers.set(id, { at: now + ms, fn }); return id; };
+    const record = { id: 'file-card', from: 'author', ts: 1, kind: 'file', text: 'same attachment',
+      file: { aid: 'attachment_shared', name: 'retained.bin', mime: 'application/octet-stream', size: 12 } };
+    const assertReleased = () => {
+      assert(oldSlot.canceled && oldSlot.waits.size === 0 && !oldSlot.receipt && !oldSlot.transfer,
+        `R11 ${stage} canceled slot retained its waits/objects`);
+      if (oldReceipt) assert(oldReceipt.canceled && !oldReceipt.waiter && !oldReceipt.timer
+        && !a.fileReceipts.has(oldReceipt.seq), `R11 ${stage} old receipt remained live`);
+      if (oldTimer) assert(!timers.has(oldTimer), 'R11 canceled receipt kept its deadline timer');
+      if (oldTransfer) assert(!oldTransfer.histBlob && !state.transfers.has(oldTransfer.id), 'R11 canceled transfer retained Blob/row');
+    };
+    const makeSession = (id) => {
+      const se = { remotePeerId: id, fileAckCapable: true, fileReceipts: new Map(), fileChannels: new Map(),
+        dcCtrl: { readyState: 'open', send(data) {
+          assert(this.readyState === 'open', 'R11 sent on closed ctrl');
+          const frame = JSON.parse(data); frames.push({ ...frame, peer: id, at: now });
+          if (frame.type === 'chat-sync-cancel-ack') { ackCount++; assertReleased(); }
+          if (frame.type === 'file-meta' && !(id === 'A' && frame.seq === 1 && stage === 'accept')) {
+            f.handleFileReceipt(se, { type: 'file-accept', seq: frame.seq });
+          }
+        } } };
+      se.fileChannels.set(0, { readyState: 'open', bufferedAmount: 0, send(packet) {
+        chunks.push({ peer: id, ...packet, at: now });
+      } });
+      state.peers.set(id, se);
+      return se;
+    };
+    const a = makeSession('A'), b = sameRequester ? a : makeSession('B');
+    const no = () => {};
+    f = vm.createContext({ state, Promise, Map, Set, Number, Math, Array, Uint8Array, TextEncoder,
+      Date: class extends Date { static now() { return now; } }, performance: { now: () => now },
+      setTimeout: schedule, clearTimeout: (id) => timers.delete(id),
+      CHAT_SYNC_MAX_RECORDS: 100, CHAT_SYNC_BATCH_MAX_BYTES: 32768, CHAT_SYNC_BATCH_MAX_RECORDS: 20,
+      CHAT_SYNC_ATTACHMENT_MAX: 1048576, CHAT_BYTES_WAIT_MS: 20000, CHAT_BYTES_POLL_MS: 300,
+      FILE_CHUNK_SIZE: 4, FILE_ACCEPT_TIMEOUT_MS: 12000, FILE_HIGH_WATERMARK: 1048576,
+      isCurrentPeerSession: (se) => state.peers.get(se.remotePeerId) === se,
+      withChatPersistLock: (task) => Promise.resolve().then(task),
+      openChatDb: async () => ({ transaction: () => ({ objectStore: () => ({ get: () => ({}) }) }) }),
+      CHAT_IDB_MSGS: 'messages', idbRequest: async (x) => x,
+      decryptChatRecords: async () => ({ records: [record] }), chatExclusionsFromRoom: () => new Map(),
+      chatAidExcluded: () => false, sanitizeIncomingFileName: (x) => x, sanitizeIncomingMime: (x) => x,
+      sanitizeChatName: (x) => x || '', sanitizeChatText: (x) => x,
+      encodeCtrlFrame: JSON.stringify, encodeFilePacket: (seq, idx) => ({ seq, idx }),
+      renderTransfers: no, scheduleTransferProgress: no, randomString: () => String(++serial),
+      loadChatAttachmentBytes: async () => {
+        const first = ++loadCount === 1;
+        if (first && stage === 'storage') await new Promise((resolve) => { releaseRead = resolve; });
+        return { blob: { slice(start, end) { return { arrayBuffer: async () => {
+          if (first && stage === 'read' && start === 4) await new Promise((resolve) => { releaseRead = resolve; });
+          return new ArrayBuffer(end - start);
+        } }; } } };
+      },
+    });
+    vm.runInContext('let chatHistSendChain = Promise.resolve();\n' + functions.map(extract).join('\n'), f);
+    const flush = () => new Promise((resolve) => setImmediate(resolve));
+    const advance = async () => {
+      await flush();
+      const next = [...timers.entries()].sort((x, y) => x[1].at - y[1].at)[0];
+      assert(next && next[1].at < 2000, `R11 ${stage} blocked until an old deadline`);
+      timers.delete(next[0]); now = next[1].at; next[1].fn();
+      await flush();
+    };
+    const atStage = () => stage === 'storage' ? !!releaseRead
+      : stage === 'accept' ? a.fileReceipts.get(1)?.stage === 'accept'
+      : stage === 'read' ? !!releaseRead
+      : stage === 'transfer' ? chunks.some((x) => x.peer === 'A')
+      : frames.some((x) => x.peer === 'A' && x.type === 'file-done');
+    f.handleChatSyncPull(a, { rid: ridA });
+    for (let steps = 0; !atStage() && steps < 20; steps++) { await flush(); if (!atStage()) await advance(); }
+    assert(atStage(), `R11 did not reach ${stage}`);
+    const replayA = state.chatSyncOut.get('A');
+    oldSlot = replayA.pendingSend; oldTransfer = oldSlot.transfer; oldReceipt = oldSlot.receipt; oldTimer = oldReceipt?.timer;
+    // These are unrelated live-file receipts on A's SAME ctrl channel.
+    const liveAccept = { seq: 900001, stage: 'accept' }, liveDone = { seq: 900002, stage: 'done', accepted: true };
+    let acceptedLive = false, confirmedLive = false;
+    a.fileReceipts.set(liveAccept.seq, liveAccept); a.fileReceipts.set(liveDone.seq, liveDone);
+    f.installFileWaiter(a, liveAccept, 5000).then((ok) => { acceptedLive = ok; });
+    f.installFileWaiter(a, liveDone, 5000).then((ok) => { confirmedLive = ok; });
+    if (!sameRequester) {
+      f.handleChatSyncPull(b, { rid: ridB });
+      await flush();
+      assert(frames.some((x) => x.peer === 'B' && x.type === 'chat-history' && x.batch.length), 'R11 B did not receive queued cards');
+      assert(loadCount === 1 && !frames.some((x) => x.peer === 'B' && x.type === 'file-meta'), 'R11 B read Blob before acquiring execution');
+    }
+    // Invalid request/session identities must not release A or touch receipts.
+    f.handleChatSyncCancel(a, { rid: 'x'.repeat(32) });
+    f.handleChatSyncCancel({ ...a }, { rid: ridA });
+    assert(state.chatSyncOut.get('A') === replayA && !oldSlot.canceled && ackCount === 0, 'R11 stale cancel affected active replay');
+    now++;
+    if (disconnect) {
+      a.dcCtrl.readyState = 'closed';
+      f.settleAllFileReceipts(a);
+    } else {
+      f.handleChatSyncCancel(a, { rid: ridA });
+      assert(ackCount === 1, 'R11 exact cancel was not acknowledged');
+      assert(!liveAccept.canceled && !liveDone.canceled && liveAccept.waiter && liveDone.waiter,
+        'R11 cancel disturbed unrelated live-file waiters');
+      // Chat remains sendable on the same transport after replay cancellation.
+      a.dcCtrl.send(JSON.stringify({ type: 'chat', text: 'chat remains live' }));
+      f.handleFileReceipt(a, { type: 'file-accept', seq: liveAccept.seq });
+      f.handleFileReceipt(a, { type: 'file-done-ack', seq: liveDone.seq });
+      await flush();
+      assert(acceptedLive && confirmedLive, 'R11 unrelated receipt could not complete');
+      assert(frames.some((x) => x.type === 'chat' && x.text === 'chat remains live'), 'R11 cancel closed chat ctrl');
+      f.deleteFileReceipt(a, liveAccept.seq, liveAccept); f.deleteFileReceipt(a, liveDone.seq, liveDone);
+    }
+    assertReleased();
+    if (sameRequester) f.handleChatSyncPull(b, { rid: ridB });
+    await flush();
+    const seqA = oldTransfer?.seq || 0;
+    for (let steps = 0; !frames.some((x) => x.peer === b.remotePeerId && x.type === 'file-done' && x.seq !== seqA) && steps < 20; steps++) await advance();
+    const metaB = frames.find((x) => x.peer === b.remotePeerId && x.type === 'file-meta' && x.seq !== seqA);
+    assert(metaB && metaB.at < 2000 && metaB.aid === record.file.aid, `R11 ${stage} B waited for A's old deadline`);
+    assert(frames.some((x) => x.type === 'chat-history' && x.rid === ridB && x.batch.length), 'R11 B records missing');
+    const receiptB = b.fileReceipts.get(metaB.seq), replayB = state.chatSyncOut.get(b.remotePeerId);
+    assert(receiptB?.stage === 'done' && receiptB.waiter && !receiptB.confirmed, 'R11 B did not wait for its own commit ACK');
+    const timerB = receiptB.timer, waiterB = receiptB.waiter, frameCount = frames.length, chunkCount = chunks.length;
+    f.handleFileReceipt(a, { type: 'file-accept', seq: seqA });
+    f.handleFileReceipt(a, { type: 'file-done-ack', seq: seqA });
+    f.handleChatSyncCancel(a, { rid: ridA });
+    if (releaseRead) releaseRead();
+    await flush();
+    assert(state.chatSyncOut.get(b.remotePeerId) === replayB && b.fileReceipts.get(metaB.seq) === receiptB
+      && receiptB.waiter === waiterB && receiptB.timer === timerB && !receiptB.confirmed,
+    'R11 late A ACK/cancel polluted B');
+    assert(frames.length === frameCount && chunks.length === chunkCount, 'R11 retired task sent after late IO/ACK');
+    f.handleFileReceipt(b, { type: 'file-done-ack', seq: metaB.seq });
+    await flush();
+    assert(!state.chatSyncOut.has(b.remotePeerId) && b.fileReceipts.size === 0 && state.transfers.size === 0,
+      'R11 successful B left replay/receipt/transfer references');
+    assert(timers.size === 0, `R11 ${stage} leaked ${timers.size} timers`);
+    cases++;
+  }
+  for (const stage of ['accept', 'transfer', 'read', 'done', 'storage']) {
+    await scenario(stage);
+    await scenario(stage, { disconnect: true });
+  }
+  await scenario('done', { sameRequester: true });
+  return { cases, cancelReleasesQueue: true, disconnectReleasesQueue: true, lateAckIsolated: true, liveReceiptsPreserved: true };
+}
+
+// D03 executes the production heartbeat, sweep, watchdog, teardown and donor
+// selection with a frozen clock. RTC transport and retained-byte reads are
+// seams; getStats deliberately never settles while liveness keeps running.
+export async function runCtrlLivenessRegression() {
+  const { default: vm } = await import('node:vm');
+  const source = await readFile(new URL('../app.js', import.meta.url), 'utf8');
+  const extract = (name) => {
+    const start = source.search(new RegExp(`^      (?:async )?function ${name}\\(`, 'm'));
+    assert(start >= 0, `D03 missing production function ${name}`);
+    const tail = source.slice(start), end = tail.indexOf('\n      }');
+    assert(end >= 0, `D03 incomplete production function ${name}`);
+    return tail.slice(0, end + '\n      }'.length);
+  };
+  const functions = ['isCurrentPeerSession', 'isPeerSessionEstablished', 'wasPeerSessionEstablished',
+    'clearPeerConnectWatchdog', 'armPeerConnectWatchdog', 'isPeerCtrlTimedOut', 'sweepPeerLiveness',
+    'armCtrlHeartbeat', 'setupCtrlChannel', 'triggerP2pFailure', 'cleanupPeer', 'startStatsLoop', 'stopStatsLoop',
+    'endChatSyncIn', 'requestChatHistoryFromPeers', 'pickChatSyncDonor', 'armChatSyncSilence'];
+  const constants = ['P2P_CONNECT_TIMEOUT_MS', 'PING_GRACE_MS', 'CTRL_PING_INTERVAL_MS',
+    'CHAT_SYNC_OFFER_WINDOW_MS', 'CHAT_SYNC_MAX_ATTEMPTS', 'CHAT_SYNC_RETRY_DELAY_MS', 'CHAT_SYNC_EXPIRY_MS'];
+  const declarations = constants.map((name) => {
+    const declaration = source.match(new RegExp(`^      const ${name} = [^;]+;`, 'm'));
+    assert(declaration, `D03 missing production constant ${name}`);
+    return declaration[0];
+  }).join('\n');
+  let cases = 0;
+  const fixture = () => {
+    let now = 100000, serial = 0, nextTimer = 0, statsCalls = 0;
+    const started = now, timers = new Map(), frames = [], closed = [], repaired = [];
+    const state = { peers: new Map(), runId: 1, roomEpoch: 1, mode: 'view', roomId: 'd03',
+      signalMethod: 'nostr', selectedViewPeerId: 'a', localStream: null, chatSyncOut: new Map(),
+      transfers: new Map(), chatRoomCtx: { clearGeneration: 0 }, chatRecords: [], chatExclusions: new Map() };
+    const schedule = (fn, ms, repeat = 0) => {
+      const id = ++nextTimer; timers.set(id, { fn, at: now + ms, repeat }); return id;
+    };
+    const no = () => {};
+    const seams = Object.fromEntries(['syncPeerBridge', 'updateAutoFallback', 'teardownVoicePeer',
+      'teardownTrickle', 'settleAllFileReceipts', 'failIncomingFiles', 'clearChatTypingPeer', 'removeVideoTile',
+      'updatePeerCount', 'updateFileChannelBadge', 'renderConnectedStatus', 'renderReceiverMonitors',
+      'renderViewQualityControls', 'resetReadSync', 'renderSelfInfoLine', 'resetStatsReadout',
+      'retireReplayReceive', 'renderTransfers', 'refreshChatFileCards', 'setChatStatus', 'showToast',
+      'setGlobalStatus', 'sendMediaState', 'sendDeviceInfo', 'sendDeviceInfoSyncRequest', 'deviceInfoNoteSent',
+      'scheduleDeviceInfoSync', 'sendDisplayNameSyncRequest', 'sendDisplayName', 'scheduleDisplayNameSync',
+      'sendChatHello', 'requestMissingReads', 'sendVoiceState', 'updateChatStatus', 'updateVoiceUI',
+      'maybeRequestChatHistory', 'initFilePeerConnection', 'sendViewerQualityRequest'].map((name) => [name, no]));
+    const f = vm.createContext({ ...seams, state, Map, Set, Promise, Number, Math, Array,
+      Date: class extends Date { static now() { return now; } },
+      setTimeout: (fn, ms) => schedule(fn, ms), clearTimeout: (id) => timers.delete(id),
+      setInterval: (fn, ms) => schedule(fn, ms, ms), clearInterval: (id) => timers.delete(id),
+      encodeCtrlFrame: JSON.stringify, decodeCtrlFrame: JSON.parse, t: (key) => key, shortPeerId: (id) => id,
+      isCurrentRun: (id) => id === state.runId, hasConnectedPeer: () => [...state.peers.values()].some((s) => s.connected),
+      isPeerTransportConnected: (s) => s.connected, scheduleP2pFastRepair: (id) => repaired.push(id),
+      openCtrlSessions: () => [...state.peers.values()].filter((s) => s.dcCtrl?.readyState === 'open'),
+      randomString: () => String(++serial), chatAttachmentByteAids: async () => new Set(),
+      normalizeChatSyncAid: (aid) => aid,
+      normalizeChatSyncCursor: (c) => ({ knownAids: new Set(c.knownAids), wantAids: new Set(c.wantAids) }),
+      CHAT_SYNC_MAX_RECORDS: 400,
+      els: { p2pErrorDiag: {}, p2pErrorOverlay: { classList: { remove: no } } },
+    });
+    vm.runInContext('let runRoomToken = null;\n' + declarations + '\n' + functions.map(extract).join('\n'), f);
+    const add = (id, { ctrl = 'open', pong = true, manual = false, pc, boundAt = now } = {}) => {
+      const session = { remotePeerId: id, pc: pc || { connectionState: 'connected', iceConnectionState: 'connected',
+        getStats() { statsCalls++; return new Promise(no); }, close() { closed.push({ id, at: now }); } },
+        manual, runId: 1, connected: true, boundAt, everOpenedCtrl: ctrl === 'open', watchdog: null,
+        pingTimer: null, fileChannels: new Map(), fileReceipts: new Map(), incomingFiles: new Map() };
+      if (ctrl !== null) {
+        // Install handlers before opening, without invoking unrelated room UI.
+        const dc = session.dcCtrl = { readyState: 'connecting', send(data) {
+          const frame = JSON.parse(data); frames.push({ id, ...frame, at: now });
+          if (frame.type === 'dc-ping' && pong) dc.onmessage?.({ data: '{"type":"dc-pong"}' });
+          if (frame.type === 'chat-sync-request') state.chatSyncIn.offers.set(id, { count: 1 });
+        }, close() { this.readyState = 'closed'; } };
+        state.peers.set(id, session);
+        f.setupCtrlChannel(session);
+        dc.readyState = ctrl;
+      } else {
+        session.dcCtrl = null;
+        state.peers.set(id, session);
+        f.armCtrlHeartbeat(session);
+      }
+      return session;
+    };
+    const advance = async (ms) => {
+      const end = now + ms;
+      for (;;) {
+        const next = [...timers.entries()].filter(([, timer]) => timer.at <= end)
+          .sort((a, b) => a[1].at - b[1].at || a[0] - b[0])[0];
+        if (!next) break;
+        const [id, timer] = next; now = timer.at;
+        if (timer.repeat) timer.at += timer.repeat;
+        else timers.delete(id);
+        // Do not await a stats callback: native getStats may remain pending.
+        timer.fn();
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      now = end;
+      await new Promise((resolve) => setImmediate(resolve));
+    };
+    const donor = () => {
+      add('b');
+      state.transfers.set('pending', { histAid: 'missing_aid', histAwait: true });
+      state.chatSyncIn = { donorPeerId: 'a', pendingHistIds: ['pending'], attempt: 0, triedDonors: new Set() };
+    };
+    const assertFailedOver = async (deadline) => {
+      assert(!state.peers.has('a') && state.peers.has('b'), 'D03 dead donor retained or alternative peer removed');
+      assert(closed.filter((c) => c.id === 'a').length === 1, 'D03 session transport not closed exactly once');
+      await advance(3800);
+      assert(state.chatSyncIn?.donorPeerId === 'b',
+        `D03 retained-history provider did not switch: ${JSON.stringify({ now, sync: state.chatSyncIn,
+          frames: frames.filter((frame) => frame.type.startsWith('chat-sync-')) })}`);
+      const pull = frames.find((frame) => frame.id === 'b' && frame.type === 'chat-sync-pull');
+      assert(pull && pull.at - started <= deadline + 3800 && pull.wantAids.includes('missing_aid'),
+        'D03 donor retry missed its deadline or lost the missing attachment cursor');
+      assert(!frames.some((frame) => frame.id === 'a' && frame.type === 'chat-sync-request'), 'D03 queried removed donor');
+      f.sweepPeerLiveness();
+      assert(closed.filter((c) => c.id === 'a').length === 1 && repaired.filter((id) => id === 'a').length === 1,
+        'D03 heartbeat/global sweep repeated cleanup or rediscovery');
+    };
+    return { f, state, timers, frames, closed, repaired, add, advance, donor, assertFailedOver,
+      now: () => now, statsCalls: () => statsCalls };
+  };
+
+  // ICE success is not ctrl success. Preserve the whole initial bind grace,
+  // even when the ordinary ICE watchdog has already stopped being decisive.
+  for (const ctrl of [null, 'connecting']) {
+    const h = fixture(), a = h.add('a', { ctrl }); h.donor();
+    h.f.armPeerConnectWatchdog(a); h.f.startStatsLoop();
+    await h.advance(14999);
+    assert(h.state.peers.get('a') === a, 'D03 never-open ctrl expired before bind grace');
+    await h.advance(1);
+    await h.assertFailedOver(15000);
+    assert(h.statsCalls() === 1, 'D03 stats poll was not held pending');
+    cases++;
+  }
+  for (const globalSweep of [false, true]) {
+    const h = fixture(), a = h.add('a', { pong: false }); h.donor();
+    if (globalSweep) h.f.startStatsLoop();
+    await h.advance(16000);
+    assert(h.state.peers.get('a') === a, 'D03 exact pong grace boundary expired');
+    await h.advance(globalSweep ? 1000 : 4000);
+    await h.assertFailedOver(globalSweep ? 17000 : 20000);
+    if (globalSweep) assert(h.statsCalls() === 1, 'D03 hung stats blocked or restarted the poll');
+    cases++;
+  }
+  // A transiently absent, previously-open ctrl must not inherit the global
+  // never-open deadline. It recovers before its next heartbeat observes it.
+  {
+    const h = fixture(), a = h.add('a'); h.f.startStatsLoop();
+    await h.advance(14000); a.dcCtrl.readyState = 'connecting';
+    await h.advance(1500);
+    assert(h.state.peers.get('a') === a, 'D03 global sweep made rebind absence more aggressive');
+    a.dcCtrl.readyState = 'open';
+    await h.advance(20000);
+    assert(h.state.peers.get('a') === a && h.closed.length === 0, 'D03 recovered ctrl was removed');
+    cases++;
+  }
+  // Both genuine old-closure recovery paths remain: heartbeat handover and
+  // traffic takeover. Neither is the dead current-object candidate branch.
+  for (const via of ['heartbeat', 'message']) {
+    const h = fixture(), old = h.add('a');
+    await h.advance(6000);
+    const live = { ...old, dcCtrl: null, pingTimer: null, lastPong: 0, connected: false };
+    h.state.peers.set('a', live);
+    if (via === 'message') await old.dcCtrl.onmessage({ data: '{"type":"dc-pong"}' });
+    else await h.advance(2000);
+    assert(live.dcCtrl === old.dcCtrl && live.pingTimer, `D03 ${via} did not adopt live ctrl`);
+    h.f.startStatsLoop(); await h.advance(20000);
+    assert(h.state.peers.get('a') === live && h.closed.length === 0, `D03 ${via} takeover lost replacement`);
+    cases++;
+  }
+  // Expected-session guards and detached-old-timer guards protect a genuinely
+  // different successor PC from old cleanup, timeout and channel adoption.
+  {
+    const h = fixture(), old = h.add('a', { pong: false });
+    const successor = h.add('a'), channel = successor.dcCtrl;
+    await old.dcCtrl.onmessage({ data: '{"type":"dc-pong"}' });
+    old.dcCtrl.onclose();
+    assert(successor.dcCtrl === channel && successor.lastPong === 0, 'D03 stale channel hijacked open successor');
+    old.detached = true;
+    h.f.cleanupPeer('a', old); h.f.triggerP2pFailure(old, 'stale');
+    h.f.startStatsLoop(); await h.advance(30000);
+    assert(h.state.peers.get('a') === successor && h.closed.length === 0, 'D03 stale callbacks removed successor');
+    assert(old.pingTimer === null, 'D03 detached heartbeat retained its interval');
+    cases++;
+  }
+  // The global pass restores a lost timer rather than trusting ICE forever.
+  {
+    const h = fixture(), a = h.add('a', { pong: false }); h.donor();
+    h.timers.delete(a.pingTimer); a.pingTimer = null;
+    h.f.startStatsLoop();
+    assert(a.pingTimer, 'D03 global sweep failed to restore heartbeat');
+    await h.advance(17000); await h.assertFailedOver(17000);
+    cases++;
+  }
+  for (const opens of [false, true]) {
+    const h = fixture(), a = h.add('a', { ctrl: 'connecting', manual: true });
+    h.f.startStatsLoop(); await h.advance(60000);
+    assert(h.state.peers.get('a') === a && a.watchdog === null, 'D03 manual publication started handoff deadline');
+    h.f.armPeerConnectWatchdog(a); // existing copy/apply handoff paths call this
+    await h.advance(14999);
+    assert(h.state.peers.get('a') === a, 'D03 manual handoff expired early');
+    if (opens) { a.dcCtrl.readyState = 'open'; a.dcCtrl.onopen(); }
+    await h.advance(opens ? 20000 : 1);
+    assert(opens ? h.state.peers.get('a') === a && a.watchdog === null && h.closed.length === 0
+      : !h.state.peers.has('a') && h.closed.length === 1, 'D03 manual watchdog lost handoff/open semantics');
+    cases++;
+  }
+  return { cases, bindGraceMs: 15000, pongGraceMs: 12000, donorSwitched: true,
+    singleCleanup: true, rebindPreserved: true, manualHandoffPreserved: true, hungStatsIndependent: true };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href && process.argv.includes('--d03')) {
+  console.log(JSON.stringify(await runCtrlLivenessRegression()));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href && process.argv.includes('--r11')) {
+  console.log(JSON.stringify(await runReplayCancellationRegression()));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href && process.argv.includes('--r10')) {
+  console.log(JSON.stringify(await runReplaySchedulingRegression()));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href && process.argv.includes('--r09')) {
+  const { createChatHarness } = await import('./chat-harness.mjs');
+  const harness = createChatHarness();
+  try {
+    const { relayUrl, baseUrl } = await harness.setup();
+    const parts = await Promise.all([harness.createPage(relayUrl), harness.createPage(relayUrl)]);
+    console.log(JSON.stringify(await runAttachmentEvictionScenario({ parts, baseUrl })));
+  } finally {
+    await harness.teardown();
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href && process.argv.includes('--voice-recovery')) {
+  const { createChatHarness } = await import('./chat-harness.mjs');
+  const harness = createChatHarness();
+  try {
+    const { relayUrl, baseUrl } = await harness.setup();
+    const parts = await Promise.all([harness.createPage(relayUrl), harness.createPage(relayUrl)]);
+    console.log(JSON.stringify(await runVoiceRecoveryScenario({ parts, baseUrl })));
+  } finally {
+    await harness.teardown();
+  }
 }

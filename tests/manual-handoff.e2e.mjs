@@ -9,16 +9,10 @@
 // stripped from every native RTCPeerConnection. Run from tests/: npm run test:manual
 
 import { chromium } from 'playwright';
-import http from 'node:http';
-import { isAppAsset } from './static-assets.mjs';
-import fs from 'node:fs/promises';
-import path from 'node:path';
+import { startStaticServer } from './static-assets.mjs';
 import { randomBytes } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 import { crc32, decodeManualCode, encodeManualCode } from '../manual-code.js';
 
-const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(TESTS_DIR, '..');
 const TOKEN = randomBytes(3).toString('hex');
 const assert = (condition, message) => { if (!condition) throw new Error(message); };
 // Deterministic one-character corruption: flip body char 8, the first
@@ -51,31 +45,7 @@ const rawManualCode = (payload) => {
 const codecErrorMessage = async (code) => {
   try { await decodeManualCode(code); return ''; } catch (err) { return err && err.message || String(err); }
 };
-const MIME = {
-  '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript',
-  '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml',
-  '.png': 'image/png', '.ico': 'image/x-icon',
-};
 
-function startStaticServer() {
-  const server = http.createServer(async (req, res) => {
-    try {
-      const url = new URL(req.url, 'http://127.0.0.1');
-      const rel = url.pathname === '/' ? '/index.html' : url.pathname;
-      const allowed = isAppAsset(rel);
-      if (!allowed) { res.writeHead(404); return res.end(); }
-      const file = path.normalize(path.join(REPO_ROOT, rel));
-      if (!file.startsWith(REPO_ROOT)) { res.writeHead(403); return res.end(); }
-      res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream' });
-      res.end(await fs.readFile(file));
-    } catch {
-      res.writeHead(404);
-      res.end();
-    }
-  });
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () =>
-    resolve({ server, port: server.address().port })));
-}
 
 const browsers = [];
 const peers = [];

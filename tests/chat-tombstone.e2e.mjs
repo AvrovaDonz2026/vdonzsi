@@ -20,15 +20,9 @@
 
 import { chromium } from 'playwright';
 import { WebSocketServer } from 'ws';
-import http from 'node:http';
-import { isAppAsset } from './static-assets.mjs';
-import fs from 'node:fs/promises';
-import path from 'node:path';
+import { startStaticServer } from './static-assets.mjs';
 import { createHash, randomBytes } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 
-const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(TESTS_DIR, '..');
 const TOK = randomBytes(3).toString('hex');
 const t0 = Date.now();
 const elapsed = () => ((Date.now() - t0) / 1000).toFixed(1);
@@ -37,24 +31,7 @@ const sha256 = (b) => createHash('sha256').update(b).digest('hex');
 const assert = (c, m) => { if (!c) throw new Error(m); };
 const log = (stage, msg) => console.log(`[${stage} +${elapsed()}s] ${msg}`);
 
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
 
-function startStaticServer() {
-  const server = http.createServer(async (req, res) => {
-    try {
-      const url = new URL(req.url, 'http://127.0.0.1');
-      const rel = url.pathname === '/' ? '/index.html' : url.pathname;
-      const allowed = isAppAsset(rel);
-      if (!allowed) { res.writeHead(404); return res.end(); }
-      const file = path.normalize(path.join(REPO_ROOT, rel));
-      if (!file.startsWith(REPO_ROOT)) { res.writeHead(403); return res.end(); }
-      const body = await fs.readFile(file);
-      res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream' });
-      res.end(body);
-    } catch { res.writeHead(404); res.end(); }
-  });
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port })));
-}
 
 // Minimal local Nostr relay: same shape the app's signal=nostr knob uses.
 function startRelay() {
@@ -289,6 +266,156 @@ try {
     })));
   }
 
+  // R03: hold the first read of two real sends so the third attachment is
+  // genuinely queued. Probe the native send boundary (ctrl AND file lanes),
+  // not application state: a forgotten filename must never leave the sender.
+  // Run just these cases with: node tests/chat-tombstone.e2e.mjs --r03
+  {
+    const sender = await createPage();
+    const receiver = await createPage();
+    const card = (page, name) => page.locator('#chatList .chat-msg').filter({ hasText: name });
+    async function downloadHash(page, name) {
+      const button = card(page, name).locator('[data-chat-dl]');
+      await button.waitFor({ state: 'visible', timeout: 15000 });
+      const pending = page.waitForEvent('download', { timeout: 15000 });
+      await button.click();
+      const dl = await pending;
+      assert(dl.suggestedFilename() === name, `R03 wrong download name: ${dl.suggestedFilename()}`);
+      const stream = await dl.createReadStream();
+      const chunks = [];
+      for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+      return sha256(Buffer.concat(chunks));
+    }
+    async function deleteOne(page, name) {
+      page.once('dialog', (dialog) => dialog.accept());
+      await card(page, name).locator('[data-chat-del]').click();
+      await until(async () => await card(page, name).count() === 0, `R03 ${name} deleted`);
+    }
+    try {
+      for (const mode of ['single', 'batch', 'clear', 'active']) {
+        const room = `r03-${mode}-${TOK}`;
+        const roomUrl = `${baseUrl}?embed=1#file=${room}&signal=nostr`;
+        await enter(sender.page, roomUrl);
+        await enter(receiver.page, roomUrl);
+        await Promise.all([sender, receiver].map((p) => waitNumber(p.page, '#fileChannelStatus', 4, `R03 ${mode} lanes ready`)));
+        // A live text establishes chat capability before the attachment gate.
+        const marker = `r03-ready-${mode}-${TOK}`;
+        await send(receiver.page, marker);
+        await waitText(sender.page, marker);
+        const fileNames = [1, 2, 3].map((n) => `r03-${mode}-${n}-${TOK}.bin`);
+        const fixture = Buffer.alloc(4096, 37);
+        await sender.page.evaluate((names) => {
+          const probe = window.__r03 = { frames: [], reads: [], released: false };
+          let release;
+          const gate = new Promise((resolve) => { release = resolve; });
+          probe.release = () => { probe.released = true; release(); };
+          const origSlice = File.prototype.slice;
+          const origRead = Blob.prototype.arrayBuffer;
+          File.prototype.slice = function (...args) {
+            const blob = origSlice.apply(this, args);
+            if (names.includes(this.name)) {
+              const name = this.name;
+              blob.arrayBuffer = async function () {
+                probe.reads.push(name);
+                await gate;
+                return origRead.call(this);
+              };
+            }
+            return blob;
+          };
+          const origSend = RTCDataChannel.prototype.send;
+          RTCDataChannel.prototype.send = function (data) {
+            const result = origSend.call(this, data);
+            if (this.label === 'ctrl' && typeof data === 'string') {
+              const msg = JSON.parse(data);
+              if (Number.isInteger(msg.seq)) probe.frames.push({ type: msg.type, seq: msg.seq, name: msg.name });
+            } else if (data instanceof ArrayBuffer && data.byteLength >= 8) {
+              probe.frames.push({ type: 'chunk', seq: new DataView(data).getUint32(0, true) });
+            }
+            return result;
+          };
+        }, fileNames);
+        await sender.page.setInputFiles('#chatFileInput', fileNames.map((name) => ({
+          name, mimeType: 'application/octet-stream', buffer: fixture,
+        })));
+        await sender.page.waitForFunction(() => new Set(window.__r03.reads).size === 2, null, { timeout: 15000 });
+        const before = await sender.page.evaluate(() => window.__r03.frames.slice());
+        const metas = before.filter((frame) => frame.type === 'file-meta');
+        assert(metas.length === 2 && metas.every((frame, i) => frame.name === fileNames[i]),
+          `R03 ${mode} must hold exactly the first two sends: ${JSON.stringify(before)}`);
+        const thirdSeq = metas[1].seq + 1;
+        assert(await card(sender.page, fileNames[2]).count() === 1, `R03 ${mode} third card not queued`);
+        assert(await card(receiver.page, fileNames[2]).count() === 0, `R03 ${mode} third metadata sent before deletion`);
+        if (mode === 'single') {
+          await deleteOne(sender.page, fileNames[2]);
+        } else if (mode === 'batch') {
+          const extra = `r03-batch-selected-${TOK}`;
+          await send(sender.page, extra);
+          await card(sender.page, fileNames[2]).click({ button: 'right' });
+          await sender.page.locator('#chatContextMenu [data-chat-action="select"]').click();
+          await card(sender.page, extra).click();
+          assert(await sender.page.locator('#chatList .chat-selected').count() === 2, 'R03 batch must select two records');
+          sender.page.once('dialog', (dialog) => dialog.accept());
+          await sender.page.locator('#chatSelectionDelete').click();
+          await until(async () => await card(sender.page, fileNames[2]).count() === 0, 'R03 batch third card removed');
+          assert(await card(sender.page, extra).count() === 0, 'R03 batch selected text survived');
+        } else if (mode === 'clear') {
+          await openRoomDetails(sender.page);
+          sender.page.once('dialog', (dialog) => dialog.accept());
+          await sender.page.locator('#chatClearBtn').click();
+          await until(async () => await sender.page.locator('#chatList .chat-msg').count() === 0, 'R03 clear removes queued and active cards');
+          await sender.page.click('#roomDetailsBtn');
+        } else {
+          // Metadata already exists remotely: deletion must explicitly abort,
+          // even while its native read is held, not claim remote withdrawal.
+          await deleteOne(sender.page, fileNames[0]);
+        }
+        if (mode === 'active' || mode === 'clear') {
+          const aborted = mode === 'clear' ? fileNames.slice(0, 2) : [fileNames[0]];
+          for (const name of aborted) {
+            await until(async () => /failed|失败/i.test(await card(receiver.page, name).innerText()), `R03 ${mode} explicit remote failure before read release`);
+            assert(!await card(receiver.page, name).locator('[data-chat-dl]').isVisible(),
+              `R03 ${mode} aborted attachment became downloadable`);
+          }
+        }
+        await sender.page.evaluate(() => window.__r03.release());
+        const completed = mode === 'clear' ? [] : mode === 'active' ? fileNames.slice(1) : fileNames.slice(0, 2);
+        for (const name of completed) {
+          assert(await downloadHash(receiver.page, name) === sha256(fixture), `R03 ${mode} ${name} delivery corrupted`);
+        }
+        // A final real delivery is a queue-drain barrier. An accidentally
+        // retained third task would have dispatched before this fourth task.
+        const barrier = `r03-barrier-${mode}-${TOK}.bin`;
+        await sender.page.setInputFiles('#chatFileInput', { name: barrier, mimeType: 'application/octet-stream', buffer: fixture });
+        assert(await downloadHash(receiver.page, barrier) === sha256(fixture), `R03 ${mode} queue did not recover`);
+        const frames = await sender.page.evaluate(() => window.__r03.frames.slice());
+        if (mode !== 'active') {
+          assert(!frames.some((frame) => frame.seq === thirdSeq), `R03 ${mode} deleted queued task sent frames: ${JSON.stringify(frames)}`);
+          assert(await card(receiver.page, fileNames[2]).count() === 0, `R03 ${mode} deleted queued card reached receiver`);
+        }
+        for (const name of completed) {
+          const seq = frames.find((frame) => frame.type === 'file-meta' && frame.name === name)?.seq;
+          assert(seq && frames.some((frame) => frame.seq === seq && frame.type === 'file-done')
+            && !frames.some((frame) => frame.seq === seq && frame.type === 'file-abort'),
+          `R03 ${mode} surviving send did not finish normally: ${JSON.stringify(frames)}`);
+        }
+        for (const meta of metas.filter((_, i) => mode === 'clear' || (mode === 'active' && i === 0))) {
+          const terminal = frames.filter((frame) => frame.seq === meta.seq && (frame.type === 'file-abort' || frame.type === 'file-done' || frame.type === 'chunk'));
+          assert(terminal.length === 1 && terminal[0].type === 'file-abort',
+            `R03 ${mode} canceled in-flight send faked completion: ${JSON.stringify(terminal)}`);
+          assert(await card(receiver.page, meta.name).count() === 1
+            && /failed|失败/i.test(await card(receiver.page, meta.name).innerText()),
+          `R03 ${mode} must retain the explicit failed remote card`);
+        }
+        log(`R03-${mode}`, 'PASS queued deletion zero frames/cards; surviving sends verified; in-flight cancellation explicit');
+      }
+    } finally {
+      await sender.close();
+      await receiver.close();
+    }
+  }
+
+  if (!process.argv.includes('--r03')) {
   // Three peers: S (sender), R (deleter/clearer), D (second donor).
   const s = await createPage();
   const r = await createPage();
@@ -1053,6 +1180,7 @@ try {
   }
 
   log('result', 'PASS tombstone/byte-cleanup regression');
+  }
   ok = true;
 } catch (e) {
   console.error('FAIL', e && (e.stack || e.message || e));

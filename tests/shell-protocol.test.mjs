@@ -23,6 +23,9 @@ test('valid room reports accept the versionless and v1 wire forms', () => {
   assert.equal(isRoomReport(report(SHELL_MSG.PREVIEW, { text: '', ts: 0 })), true);
   assert.equal(isRoomReport(report(SHELL_MSG.DRAFT, { draft: false })), true);
   assert.equal(isRoomReport(report(SHELL_MSG.LEAVE)), true);
+  assert.equal(isRoomReport(report(SHELL_MSG.CAPABILITY, { roomId: 'protocol-room', epoch: 7, apply: true })), true);
+  assert.equal(isRoomReport(report(SHELL_MSG.APPLY_RESULT, { epoch: 7, requestId: 'apply-1', ok: true, reason: 'applied' })), true);
+  assert.equal(isRoomReport(report(SHELL_MSG.APPLY_RESULT, { epoch: 7, requestId: 'apply-1', ok: false, reason: 'switched' })), true);
 });
 
 test('valid room commands cover visibility, mobile cover, and read clearing', () => {
@@ -35,6 +38,8 @@ test('valid room commands cover visibility, mobile cover, and read clearing', ()
   // LEAVE is the one lifecycle frame valid in both directions: the parent
   // requests a graceful leave and the frame acknowledges it.
   assert.equal(isRoomCommand(command(SHELL_MSG.LEAVE)), true);
+  assert.equal(isRoomCommand(command(SHELL_MSG.SESSION, { epoch: 7 })), true);
+  assert.equal(isRoomCommand(command(SHELL_MSG.APPLY_NODES, { epoch: 7, requestId: 'apply-1' })), true);
 });
 
 test('reports and commands are direction-specific except LEAVE', () => {
@@ -75,6 +80,10 @@ test('malformed envelopes, arrays, and wrong versions are rejected without coerc
   assert.equal(isRoomCommand({ type: SHELL_MSG.VISIBLE, visible: true, extra: true }), false);
   assert.equal(isRoomCommand({ type: SHELL_MSG.VISIBLE, visible: true, v: '1' }), false);
   assert.equal(isRoomCommand({ type: SHELL_MSG.LEAVE, v: 0 }), false);
+  assert.equal(isRoomReport({ type: SHELL_MSG.CAPABILITY, roomId: 'x', epoch: 1, apply: true, extra: 1 }), false);
+  assert.equal(isRoomCommand({ type: SHELL_MSG.APPLY_NODES, epoch: 1, requestId: 'bad id' }), false);
+  assert.equal(isRoomCommand({ type: SHELL_MSG.APPLY_NODES, epoch: -1, requestId: 'apply-1' }), false);
+  assert.equal(isRoomReport({ type: SHELL_MSG.APPLY_RESULT, epoch: 1, requestId: 'apply-1', ok: false, reason: 'oops' }), false);
 });
 
 test('required fields and bounded values protect unread and preview state', () => {

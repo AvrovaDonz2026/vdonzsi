@@ -53,48 +53,19 @@
 // stripped from every native RTCPeerConnection (host-only ICE on loopback).
 // Manual signaling only — no tracker/relay is contacted.
 // Run from tests/: npm run test:multiroom   (node multiroom.e2e.mjs)
+// R05 only: node tests/multiroom.e2e.mjs --r05 (from the repository root).
 
 import { chromium } from 'playwright';
-import http from 'node:http';
-import { isAppAsset } from './static-assets.mjs';
-import fs from 'node:fs/promises';
-import path from 'node:path';
+import { startStaticServer } from './static-assets.mjs';
 import { randomBytes } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 
-const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(TESTS_DIR, '..');
 const TOKEN = randomBytes(3).toString('hex');
 const ROOM_A = `multiroom-a-${TOKEN}`;
 const ROOM_B = `multiroom-b-${TOKEN}`;
 const ROOM_C = `multiroom-c-push-${TOKEN}`;
 const SAVED_KEY = 'v_donz_si_saved_rooms_v1';
 const assert = (condition, message) => { if (!condition) throw new Error(message); };
-const MIME = {
-  '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript',
-  '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml',
-  '.png': 'image/png', '.ico': 'image/x-icon',
-};
 
-function startStaticServer() {
-  const server = http.createServer(async (req, res) => {
-    try {
-      const url = new URL(req.url, 'http://127.0.0.1');
-      const rel = url.pathname === '/' ? '/index.html' : url.pathname;
-      const allowed = isAppAsset(rel);
-      if (!allowed) { res.writeHead(404); return res.end(); }
-      const file = path.normalize(path.join(REPO_ROOT, rel));
-      if (!file.startsWith(REPO_ROOT)) { res.writeHead(403); return res.end(); }
-      res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream' });
-      res.end(await fs.readFile(file));
-    } catch {
-      res.writeHead(404);
-      res.end();
-    }
-  });
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () =>
-    resolve({ server, port: server.address().port })));
-}
 
 const browsers = [];
 const contexts = [];
@@ -514,6 +485,196 @@ const MSG = {
   cBgWhileInA: `mroom-Cpush-bg-while-viewing-A-${TOKEN}`,
 };
 
+// R05: route changes are transactions, not saved-list-only metadata edits.
+// A real connected second room must survive every outcome. The local Nostr
+// endpoint is intercepted at the WebSocket boundary (no public services).
+async function runR05(local, remote, baseUrl) {
+  const room = `r05-config-${TOKEN}`;
+  const other = `r05-connected-${TOKEN}`;
+  const endpoint = 'ws://127.0.0.1:22905/r05-nostr';
+  const subscriptions = [];
+  const unexpectedSockets = [];
+  await local.context().routeWebSocket(/.*/, (socket) => {
+    if (socket.url() !== endpoint) {
+      unexpectedSockets.push(socket.url());
+      socket.close();
+      return;
+    }
+    socket.onMessage((raw) => {
+      const message = JSON.parse(String(raw));
+      if (message[0] === 'REQ') {
+        subscriptions.push(message[1]);
+        socket.send(JSON.stringify(['EOSE', message[1]]));
+      }
+    });
+  });
+  await local.context().addInitScript(() => {
+    window.__r05Document = crypto.randomUUID();
+    window.__r05Sockets = [];
+    const NativeWS = window.WebSocket;
+    window.WebSocket = class extends NativeWS {
+      constructor(...args) {
+        super(...args);
+        window.__r05Sockets.push(this);
+      }
+    };
+  });
+  await local.goto(baseUrl);
+  await local.evaluate(([key, target, connected, relay]) => {
+    localStorage.setItem(key, JSON.stringify([
+      { roomId: target, mode: 'file', signal: 'manual', ts: 1 },
+      { roomId: connected, mode: 'file', signal: 'manual', ts: 2 },
+    ]));
+    localStorage.setItem('v_donz_si_nostr_v1', JSON.stringify([relay]));
+  }, [SAVED_KEY, room, other, endpoint]);
+  const otherView = await enterShellRoom(local, baseUrl, 'file', other, 'R05 other room');
+  const remoteView = await enterShellRoom(remote, baseUrl, 'view', other, 'R05 remote');
+  await pairManual(otherView, remoteView, 'R05 unaffected room');
+  const otherDocument = await otherView.evaluate(() => window.__r05Document);
+  const otherPCs = await pcStates(otherView);
+  let ping = 0;
+  const assertOther = async (label) => {
+    assert(await otherView.evaluate(() => window.__r05Document) === otherDocument, `${label}: other iframe reloaded`);
+    const now = await pcStates(otherView);
+    assert(JSON.stringify(now.map((pc) => pc.id)) === JSON.stringify(otherPCs.map((pc) => pc.id)), `${label}: other connections rebuilt: ${JSON.stringify(now)}`);
+    await assertPcConnected(otherView, `${label}: local connection`);
+    await assertPcConnected(remoteView, `${label}: remote connection`);
+    const text = `r05-still-connected-${TOKEN}-${++ping}`;
+    await sendChat(remoteView, text, label);
+    await waitForChatText(otherView, text, label);
+  };
+  await joinRoomFromSidebar(local, room, 'R05 initial file room');
+  await waitForLiveFlag(local, room, true, 'R05 initial ready');
+  const documentOf = async () => (await roomView(local, room)).evaluate(() => window.__r05Document);
+  const savedOf = () => local.evaluate(([key, id]) => JSON.parse(localStorage.getItem(key)).find((r) => r.roomId === id), [SAVED_KEY, room]);
+  const assertConfig = async (mode, signal, label) => {
+    const view = await roomView(local, room, label);
+    await view.waitForFunction(() => !!document.getElementById('chatUrlInput')?.value);
+    if (signal !== 'manual') {
+      await view.waitForFunction((relay) => window.__r05Sockets.some((socket) => socket.url === relay && socket.readyState === WebSocket.OPEN), endpoint);
+    }
+    const snapshot = await view.evaluate(() => ({
+      hash: location.hash,
+      links: ['chatUrlInput', 'viewUrlInput', 'meetingUrlInput', 'obsUrlInput'].map((id) => document.getElementById(id).value),
+      meeting: !document.getElementById('meetingLinkWrap').classList.contains('hidden'),
+      media: !document.getElementById('roomMediaPanel').classList.contains('hidden'),
+      manual: !document.getElementById('manualPanel').classList.contains('hidden'),
+      chatEnabled: !document.getElementById('chatInput').disabled,
+      cameraEnabled: !document.getElementById('btnStartCam').disabled,
+      sockets: window.__r05Sockets.map((socket) => ({ url: socket.url, state: socket.readyState })),
+    }));
+    const inner = new URLSearchParams(snapshot.hash.slice(1));
+    const outer = new URLSearchParams(new URL(local.url()).hash.slice(1));
+    for (const [name, params] of [['iframe', inner], ['outer', outer]]) {
+      assert(params.get(mode) === room && params.get('signal') === signal, `${label}: ${name} configuration mismatch`);
+    }
+    for (const [i, role] of ['file', 'view', 'push', 'view'].entries()) {
+      const params = new URLSearchParams(new URL(snapshot.links[i]).hash.slice(1));
+      assert(params.get(role) === room && params.get('signal') === signal, `${label}: share link mismatch: ${snapshot.links[i]}`);
+    }
+    const saved = await savedOf();
+    assert(saved.mode === mode && saved.signal === signal, `${label}: saved preference mismatch`);
+    assert(snapshot.meeting === (mode === 'push') && snapshot.media === (mode === 'push'), `${label}: wrong meeting/media controls`);
+    assert(snapshot.manual === (signal === 'manual') && snapshot.chatEnabled && snapshot.cameraEnabled, `${label}: wrong usable controls`);
+    if (signal === 'manual') assert(snapshot.sockets.length === 0, `${label}: manual engine opened signaling sockets`);
+    else assert(snapshot.sockets.length > 0 && snapshot.sockets.every((socket) => socket.url === endpoint), `${label}: wrong signaling endpoint`);
+    await assertOther(label);
+  };
+  const startFromHome = async (mode, signal) => {
+    await local.locator('#brandHomeBtn').click();
+    await local.locator('#roomInput').fill(room);
+    await local.locator('#signalSelect').selectOption(signal);
+    await local.locator(mode === 'push' ? '#startPushBtn' : '#startFileBtn').click();
+  };
+  await assertConfig('file', 'manual', 'R05 initial');
+  const initialDocument = await documentOf();
+  await startFromHome('file', 'manual');
+  await waitForVisibleRoom(local, room, 'R05 identical file config');
+  assert(await documentOf() === initialDocument, 'R05 identical config rebuilt iframe');
+  await assertConfig('file', 'manual', 'R05 identical file config');
+
+  // Dismissing a mode-change confirmation leaves URL, preference, controls,
+  // draft and the original actual engine intact.
+  const initialSaved = JSON.stringify(await savedOf());
+  await (await roomView(local, room)).locator('#chatInput').fill('keep this draft');
+  const cancelled = local.waitForEvent('dialog').then((dialog) => dialog.dismiss());
+  await local.evaluate((id) => { location.hash = `push=${id}&signal=manual`; }, room);
+  await cancelled;
+  assert(await documentOf() === initialDocument, 'R05 cancel rebuilt iframe');
+  assert(JSON.stringify(await savedOf()) === initialSaved, 'R05 cancel changed saved preference');
+  assert(await (await roomView(local, room)).locator('#chatInput').inputValue() === 'keep this draft', 'R05 cancel lost draft');
+  await assertConfig('file', 'manual', 'R05 cancelled mode change');
+
+  // Hold the new module before READY: no premature preference/address
+  // commit, and the original room must remain usable until promotion.
+  let heldRoute;
+  let notifyHeld;
+  const requestHeld = new Promise((resolve) => { notifyHeld = resolve; });
+  let action = 'hold';
+  await local.route('**/app.js', async (route) => {
+    if (route.request().frame().parentFrame() && action === 'hold') {
+      action = '';
+      heldRoute = route;
+      notifyHeld();
+    } else if (route.request().frame().parentFrame() && action === 'fail') {
+      action = '';
+      await route.abort();
+    } else await route.continue();
+  });
+  const acceptedMode = local.waitForEvent('dialog').then((dialog) => dialog.accept());
+  await startFromHome('push', 'manual');
+  await acceptedMode;
+  await requestHeld;
+  assert(await documentOf() === initialDocument, 'R05 replaced original before READY');
+  assert(new URL(local.url()).hash === '', 'R05 adopted pending mode address');
+  assert(JSON.stringify(await savedOf()) === initialSaved, 'R05 saved pending mode before READY');
+  await assertOther('R05 mode startup pending');
+  await heldRoute.continue();
+  await local.waitForFunction((id) => location.hash === `#push=${id}&signal=manual`, room);
+  const pushDocument = await documentOf();
+  assert(pushDocument !== initialDocument, 'R05 file→push kept old engine');
+  await assertConfig('push', 'manual', 'R05 file→push');
+
+  // Fail only the next replacement module and shorten only its existing
+  // readiness deadline; no old frame/session is stopped on the failure.
+  action = 'fail';
+  await local.evaluate(() => {
+    const native = window.setTimeout;
+    window.setTimeout = function (callback, delay, ...args) {
+      if (delay === 20000) {
+        window.setTimeout = native;
+        return native(callback, 250, ...args);
+      }
+      return native(callback, delay, ...args);
+    };
+  });
+  const beforeFailure = JSON.stringify(await savedOf());
+  const acceptedSignal = local.waitForEvent('dialog').then((dialog) => dialog.accept());
+  await local.evaluate((id) => { location.hash = `push=${id}&signal=nostr`; }, room);
+  await acceptedSignal;
+  await local.waitForFunction(() => !document.querySelector('[data-room-pending]'));
+  assert(action === '', 'R05 failure fixture never intercepted replacement module');
+  assert(await documentOf() === pushDocument, 'R05 failure discarded original engine');
+  assert(JSON.stringify(await savedOf()) === beforeFailure, 'R05 failure changed saved preference');
+  await assertConfig('push', 'manual', 'R05 failed signal change');
+
+  const acceptedNostr = local.waitForEvent('dialog').then((dialog) => dialog.accept());
+  await startFromHome('push', 'nostr');
+  await acceptedNostr;
+  await local.waitForFunction((id) => location.hash === `#push=${id}&signal=nostr`, room);
+  const nostrDocument = await documentOf();
+  assert(nostrDocument !== pushDocument, 'R05 manual→nostr kept old engine');
+  await assertConfig('push', 'nostr', 'R05 manual→nostr');
+  assert(subscriptions.length > 0 && unexpectedSockets.length === 0, `R05 endpoint mismatch: ${unexpectedSockets}`);
+  const socketsBefore = await (await roomView(local, room)).evaluate(() => window.__r05Sockets.length);
+  await startFromHome('push', 'nostr');
+  await waitForVisibleRoom(local, room, 'R05 identical Nostr config');
+  assert(await documentOf() === nostrDocument, 'R05 identical Nostr config rebuilt iframe');
+  assert(await (await roomView(local, room)).evaluate(() => window.__r05Sockets.length) === socketsBefore, 'R05 identical Nostr config reopened signaling');
+  await assertConfig('push', 'nostr', 'R05 identical Nostr config');
+  console.log('[R05] PASS file→push, manual→nostr, identical configs, failed startup, cancellation; connected room untouched');
+}
+
 let ok = false;
 let browser = null;
 let staticServerRef = null;
@@ -555,6 +716,8 @@ try {
   diagPages.push(['local', local], ['remoteA-shell', remoteA], ['remoteB-shell', remoteB], ['remoteC-shell', remoteC]);
   assert(localCtx.pages().length === 1, 'local tab must be a single page');
 
+  await runR05(local, remoteA, baseUrl);
+  if (!process.argv.includes('--r05')) {
   // Seed the saved list so all three rooms are sidebar-addressable:
   // A/B are #file conversation rooms, C is a #push meeting room (step 7).
   await local.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
@@ -910,14 +1073,51 @@ try {
   }
   console.log(`[refresh] saved list intact; A history=${JSON.stringify(restoredA)} B history=${JSON.stringify(restoredB)}`);
 
+  // D01: a same-origin tab may delete A's saved preference while this tab
+  // keeps A's iframe running.  Selection and the outer hash must use the
+  // runtime frame snapshot, not the now-stale saved list.
+  await switchVisible(local, ROOM_B, 'D01 start on B');
+  const d01Identity = await local.evaluate((room) => {
+    const frame = document.querySelector(`iframe[data-room-frame][data-room-id="${room}"]`);
+    if (!frame) return '';
+    frame.dataset.d01Identity = 'runtime-a';
+    return frame.dataset.d01Identity;
+  }, ROOM_A);
+  assert(d01Identity, 'D01 could not capture A frame identity');
+  const d01Other = await localCtx.newPage();
+  await d01Other.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await d01Other.locator(`.saved-room[data-room-id="${ROOM_A}"] .saved-room-remove`).click();
+  await d01Other.waitForFunction((room) => !document.querySelector(`.saved-room[data-room-id="${room}"]`), ROOM_A);
+  await local.waitForFunction((room) => !!document.querySelector(`.conversation-row[data-room-id="${room}"]`), ROOM_A);
+  await switchVisible(local, ROOM_A, 'D01 B to A');
+  await switchVisible(local, ROOM_B, 'D01 A to B');
+  await switchVisible(local, ROOM_A, 'D01 B back to A');
+  const d01After = await local.evaluate((room) => ({
+    hash: decodeURIComponent(window.location.hash),
+    identity: document.querySelector(`iframe[data-room-frame][data-room-id="${room}"]`)?.dataset.d01Identity || '',
+  }), ROOM_A);
+  assert(d01After.hash.includes(`#file=${ROOM_A}`) && d01After.hash.includes('signal=manual'),
+    `D01 runtime hash lost after cross-tab deletion: ${d01After.hash}`);
+  assert(d01After.identity === d01Identity, 'D01 switching replaced the active A iframe');
+  await local.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
+  await waitForLiveFlag(local, ROOM_A, true, 'D01 A remains the outer route after refresh');
+  assert(decodeURIComponent(await local.evaluate(() => window.location.hash)).includes(`#file=${ROOM_A}`),
+    'D01 refresh did not restore A from the runtime hash');
+  await d01Other.close();
+  // Refresh intentionally auto-joins only the outer A route; restore the
+  // other retained frames before the suite's final isolation sweep.
+  await joinRoomFromSidebar(local, ROOM_B, 'D01 restore B after refresh');
+  await joinRoomFromSidebar(local, ROOM_C, 'D01 restore C after refresh');
+
   assert(localCtx.pages().length === 1, `local tab spawned extra pages: ${localCtx.pages().length}`);
   await assertNetworkIsolation([
     await roomView(local, ROOM_A, 'frame A'), await roomView(local, ROOM_B, 'frame B'), await roomView(local, ROOM_C, 'frame C'),
     remoteAView, remoteBView2, remoteCView,
   ]);
 
-  ok = true;
   console.log('[result] PASS multiroom: single-tab A+B(+push C) concurrent, switch no-disconnect, bg unread, independent leave, refresh isolation');
+  }
+  ok = true;
 } catch (error) {
   console.error('FAIL multiroom:', error && (error.stack || error.message || error));
   await dumpDiagnostics(diagPages).catch(() => {});

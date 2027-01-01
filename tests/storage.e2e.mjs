@@ -21,15 +21,10 @@
 
 import { chromium, firefox } from 'playwright';
 import { WebSocketServer } from 'ws';
-import http from 'node:http';
-import { isAppAsset } from './static-assets.mjs';
+import { startStaticServer as startAppStaticServer } from './static-assets.mjs';
 import fs from 'node:fs/promises';
-import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 
-const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(TESTS_DIR, '..');
 const TOK = randomBytes(3).toString('hex');
 const t0 = Date.now();
 const elapsed = () => ((Date.now() - t0) / 1000).toFixed(1);
@@ -37,27 +32,16 @@ const log = (stage, msg) => console.log(`[${stage} +${elapsed()}s] ${msg}`);
 const assert = (c, m) => { if (!c) throw new Error(m); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
 
 function startStaticServer() {
-  const server = http.createServer(async (req, res) => {
-    try {
-      const url = new URL(req.url, 'http://127.0.0.1');
-      const rel = url.pathname === '/' ? '/index.html' : url.pathname;
-      if (url.pathname === '/__seed.html') {
+  return startAppStaticServer({
+    routes: {
+      '/__seed.html': (_req, res) => {
         res.writeHead(200, { 'content-type': 'text/html' });
-        return res.end('<!DOCTYPE html><title>seed</title>');
-      }
-      const allowed = isAppAsset(rel);
-      if (!allowed) { res.writeHead(404); return res.end(); }
-      const file = path.normalize(path.join(REPO_ROOT, rel));
-      if (!file.startsWith(REPO_ROOT)) { res.writeHead(403); return res.end(); }
-      const body = await fs.readFile(file);
-      res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream' });
-      res.end(body);
-    } catch { res.writeHead(404); res.end(); }
+        res.end('<!DOCTYPE html><title>seed</title>');
+      },
+    },
   });
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port })));
 }
 
 // Minimal local Nostr relay: answers every subscription with EOSE. Enough
@@ -736,6 +720,114 @@ try {
       await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
       log(name, 'clear during suspended decrypt kept only post-clear send; tombstones survive leave/reload');
+    }
+
+    // ---- R01: two same-origin room tabs intentionally hold different
+    // snapshots. A stale tab leaving must merge only its incremental intent;
+    // it must not replace an append, clear tombstone, or single-delete from
+    // the other tab. A third fresh page observes the durable result, so this
+    // covers the actual browser/IndexedDB boundary rather than page internals.
+    {
+      const r01Tok = `st-r01-${TOK}`;
+      const r01Url = `${baseUrl}?embed=1#push=${encodeURIComponent(r01Tok)}&signal=nostr`;
+      const baseText = `r01-base-${TOK}`;
+      const appendText = `r01-append-${TOK}`;
+      const clearText = `r01-clear-${TOK}`;
+      const deleteText = `r01-delete-${TOK}`;
+      const openRoom = async (p) => {
+        await p.goto(r01Url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+        await p.waitForSelector('#chatInput', { state: 'visible', timeout: 30000 });
+      };
+      const send = async (p, text) => {
+        await p.fill('#chatInput', text);
+        await p.click('#chatSendBtn');
+        await poll(() => p.evaluate((v) => (document.getElementById('chatList')?.textContent || '').includes(v), text),
+          `${name} R01 sent ${text}`, 20000);
+      };
+      const r01B = await context.newPage();
+      const r01C = await context.newPage();
+      await openRoom(page);
+      await send(page, baseText);
+      await poll(async () => {
+        const e = await callHelpers(page, async (h, t) => h.readEntry(t.tok), { tok: r01Tok });
+        return e && e.records.some((r) => r.text === baseText) ? e : null;
+      }, `${name} R01 baseline durable`, 20000);
+
+      // B loads the baseline and then stays stale while A appends.
+      await openRoom(r01B);
+      await poll(() => r01B.evaluate((v) => (document.getElementById('chatList')?.textContent || '').includes(v), baseText),
+        `${name} R01 stale tab baseline`, 20000);
+      await send(page, appendText);
+      await poll(async () => {
+        const e = await callHelpers(page, async (h, t) => h.readEntry(t.tok), { tok: r01Tok });
+        return e && e.records.some((r) => r.text === appendText) ? e : null;
+      }, `${name} R01 append durable before stale leave`, 20000);
+      await r01B.locator('#leaveRoomBtn').click();
+      await r01B.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await poll(async () => {
+        const e = await callHelpers(page, async (h, t) => h.readEntry(t.tok), { tok: r01Tok });
+        return e && e.records.some((r) => r.text === appendText) ? e : null;
+      }, `${name} R01 stale leave preserves append`, 20000);
+      await page.locator('#leaveRoomBtn').click();
+      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+
+      // Re-enter both tabs with a shared snapshot, then A clears while B is
+      // stale. B's reverse leave must not resurrect the cleared cards.
+      await openRoom(page);
+      await openRoom(r01B);
+      await poll(() => r01B.evaluate((v) => (document.getElementById('chatList')?.textContent || '').includes(v), appendText),
+        `${name} R01 clear stale tab loaded`, 20000);
+      page.once('dialog', (dialog) => dialog.accept().catch(() => {}));
+      await page.locator('#roomDetailsBtn').click();
+      await page.locator('#roomDetailsPanel').waitFor({ state: 'visible', timeout: 20000 });
+      await page.locator('#chatClearBtn').click();
+      await poll(async () => {
+        const e = await callHelpers(page, async (h, t) => h.readEntry(t.tok), { tok: r01Tok });
+        return e && e.records.length === 0 && e.exclusions.some((x) => x && x.id) ? e : null;
+      }, `${name} R01 clear durable tombstones`, 20000);
+      await r01B.locator('#leaveRoomBtn').click();
+      await r01B.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await page.locator('#leaveRoomBtn').click();
+      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await openRoom(r01C);
+      await poll(() => r01C.evaluate(() => !(document.getElementById('chatList')?.textContent || '').includes('r01-append-')),
+        `${name} R01 clear not resurrected on observer`, 20000);
+      await r01C.locator('#leaveRoomBtn').click();
+      await r01C.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+
+      // Single delete has its own tombstone identity. Keep a second card so
+      // the observer proves this is not an accidental whole-room replacement.
+      await openRoom(page);
+      await send(page, clearText);
+      await send(page, deleteText);
+      await poll(async () => {
+        const e = await callHelpers(page, async (h, t) => h.readEntry(t.tok), { tok: r01Tok });
+        return e && e.records.some((r) => r.text === deleteText) ? e : null;
+      }, `${name} R01 delete fixture durable`, 20000);
+      await openRoom(r01B);
+      await poll(() => r01B.evaluate((v) => (document.getElementById('chatList')?.textContent || '').includes(v), deleteText),
+        `${name} R01 delete stale tab loaded`, 20000);
+      page.once('dialog', (dialog) => dialog.accept().catch(() => {}));
+      await page.locator('.chat-msg').filter({ hasText: deleteText }).locator('[data-chat-del]').click();
+      await poll(async () => {
+        const e = await callHelpers(page, async (h, t) => h.readEntry(t.tok), { tok: r01Tok });
+        return e && !e.records.some((r) => r.text === deleteText)
+          && e.exclusions.some((x) => x && x.id) ? e : null;
+      }, `${name} R01 single delete durable tombstone`, 20000);
+      await r01B.locator('#leaveRoomBtn').click();
+      await r01B.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await page.locator('#leaveRoomBtn').click();
+      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await openRoom(r01C);
+      await poll(() => r01C.evaluate((v) => {
+        const text = document.getElementById('chatList')?.textContent || '';
+        return text.includes(v.keep) && !text.includes(v.drop);
+      }, { keep: clearText, drop: deleteText }), `${name} R01 observer keeps non-deleted card`, 20000);
+      await r01C.locator('#leaveRoomBtn').click();
+      await r01C.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await r01B.close();
+      await r01C.close();
+      log(name, 'R01 cross-tab append/clear/single-delete stale-leave regression passed');
     }
 
     // ---- IDB onversionchange: a newer same-origin tab invalidates the cached

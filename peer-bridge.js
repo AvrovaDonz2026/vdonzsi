@@ -48,6 +48,10 @@ const FILE_REBUILD_SETTLE_MS = 120;
 const VOICE_ICE_TIMEOUT_MS = 2800;
 const MAX_PER_CANDIDATE_ATTEMPTS = 2;
 const MAX_TOTAL_ATTEMPTS = 8;
+// A route that remains connected for this window is a new recovery epoch, not
+// another consecutive construction failure. The total-attempt cap still bounds
+// the lifetime work done for one discovery observation.
+const STABLE_ROUTE_WINDOW_MS = 4000;
 const CAP_REFRESH_MS = 5000;
 const MAX_DISCOVERY = 128;
 
@@ -617,6 +621,7 @@ export class PeerBridge {
       state: 'requested', pc: null, dc: null, watchedDcs: new Set(),
       onPeerCalled: false, closeNotified: false, closed: false,
       timers: new Set(), requestTimerEntry: null, connectTimerEntry: null,
+      stabilityTimerEntry: null, retryBudgetRestored: false,
       pendingCandidates: [], signaling: false
     };
     this.routes.set(routeId, route);
@@ -733,6 +738,7 @@ export class PeerBridge {
       state: 'invited', pc, dc: null, watchedDcs: new Set(),
       onPeerCalled: false, closeNotified: false, closed: false,
       timers: new Set(), requestTimerEntry: null, connectTimerEntry: null,
+      stabilityTimerEntry: null, retryBudgetRestored: false,
       pendingCandidates: [], signaling: false
     };
     this.routes.set(routeId, route);
@@ -795,6 +801,7 @@ export class PeerBridge {
       if (state === 'connected') {
         route.state = 'active';
         this._clearEndpointConnectTimer(route);
+        this._armEndpointStabilityTimer(route);
       } else if (state === 'failed' || state === 'closed') {
         this._failEndpointRoute(route, 'pc-' + state, {
           notifyVia: true, callOnClose: true, rediscover: route.initiator
@@ -817,6 +824,7 @@ export class PeerBridge {
       if (this.closed || route.closed) return;
       route.state = 'active';
       this._clearEndpointConnectTimer(route);
+      this._armEndpointStabilityTimer(route);
     });
     dc.addEventListener('close', () => {
       if (this.closed || route.closed) return;
@@ -900,6 +908,32 @@ export class PeerBridge {
       try { this.onCloseFn(route.remoteId, route.pc); } catch (_) {}
     }
     if (!this.closed && o.rediscover) this._onRouteLost(route, o);
+  }
+
+  // Count only consecutive construction failures against the per-candidate
+  // budget. A route that stayed active for the stability window earns a fresh
+  // opportunity, while totalAttempts remains monotonic and capped.
+  _armEndpointStabilityTimer(route) {
+    if (this.closed || !route || route.closed || route.stabilityTimerEntry
+      || route.retryBudgetRestored || route.state !== 'active') return;
+    route.stabilityTimerEntry = this._setTimer(route.timers, () => {
+      route.stabilityTimerEntry = null;
+      if (this.closed || route.closed || route.state !== 'active') return;
+      const pcConnected = route.pc && route.pc.connectionState === 'connected';
+      const ctrlOpen = route.dc && route.dc.readyState === 'open';
+      if (pcConnected || ctrlOpen) this._restoreEndpointRetryBudget(route);
+    }, STABLE_ROUTE_WINDOW_MS);
+  }
+
+  _restoreEndpointRetryBudget(route) {
+    if (!route || route.retryBudgetRestored) return;
+    route.retryBudgetRestored = true;
+    const obs = this.discovery.get(route.remoteId);
+    if (!obs || !obs.attempts) return;
+    // Keep totalAttempts intact: this is a bounded recovery epoch, not an
+    // unlimited retry loop. Only the candidate used by this stable route gets
+    // its consecutive-failure counter restored.
+    obs.attempts.delete(route.via);
   }
 
   _onRouteLost(route, opts) {
@@ -1361,8 +1395,9 @@ export class PeerBridge {
       this._terminateBridgeRoute(route, 'ctrl-queue-limit');
       return;
     }
+    const fileFailureEpoch = route.fileFailureEpoch || 0;
     route.ctrlChain = route.ctrlChain.then(async () => {
-      try { await this._processBridgeCtrl(route, fromSide, data, msg); } catch (_) {}
+      try { await this._processBridgeCtrl(route, fromSide, data, msg, fileFailureEpoch); } catch (_) {}
       finally {
         route.chainCount = Math.max(0, route.chainCount - 1);
         route.chainBytes = Math.max(0, route.chainBytes - data.length);
@@ -1428,7 +1463,7 @@ export class PeerBridge {
     return side === 'low' ? route.lowId : route.highId;
   }
 
-  async _processBridgeCtrl(route, fromSide, raw, msg) {
+  async _processBridgeCtrl(route, fromSide, raw, msg, fileFailureEpoch = route.fileFailureEpoch || 0) {
     if (this.closed || route.closed) return;
     const other = this._otherSide(fromSide);
     switch (msg.type) {
@@ -1459,10 +1494,11 @@ export class PeerBridge {
       case 'file-accept':
       case 'file-reject':
       case 'file-done-ack':
+        // Keep seq ownership across filePc rebuilds: old receipts and queued
+        // ctrl work must never acknowledge a replacement transport's files.
+        if (!this._trackFileControl(route, fromSide, msg, fileFailureEpoch)) return;
         // File ctrl must not outrun the bridge's own real filePc lanes. Held
-        // (per direction, bounded) until all 4 lanes are open on both legs;
-        // a bounded timeout then fails the whole route instead of letting a
-        // sender's FILE_ACCEPT window stall into a false success.
+        // (per direction, bounded) until all 4 lanes are open on both legs.
         if (route.file && route.file.ready && !route.file.failed) {
           this._enqueueOutbox(route, other, raw);
         } else {
@@ -1486,6 +1522,39 @@ export class PeerBridge {
     const out = { ...msg, type, sdp };
     if (msg.sup !== undefined && !(typeof msg.sup === 'string' && msg.sup.length <= 16)) delete out.sup;
     return out;
+  }
+
+  _trackFileControl(route, fromSide, msg, epoch) {
+    const transfers = route.fileTransfers ||= {
+      low: new Set(), high: new Set(),
+      seen: { low: 0, high: 0 }, failedThrough: { low: 0, high: 0 }
+    };
+    const reply = msg.type === 'file-accept' || msg.type === 'file-reject' || msg.type === 'file-done-ack';
+    const sender = reply ? this._otherSide(fromSide) : fromSide;
+    const pending = transfers[sender];
+    if (msg.type === 'file-meta') {
+      transfers.seen[sender] = Math.max(transfers.seen[sender], msg.seq);
+      if (epoch !== (route.fileFailureEpoch || 0) || msg.seq <= transfers.failedThrough[sender]) {
+        // A sender may have allocated a seq before the failure but emitted its
+        // metadata later. Fail that old work explicitly, never replay it.
+        transfers.failedThrough[sender] = Math.max(transfers.failedThrough[sender], msg.seq);
+        this._sendCtrlObject(route, sender, { type: 'file-reject', seq: msg.seq });
+        this._sendCtrlObject(route, this._otherSide(sender), { type: 'file-abort', seq: msg.seq });
+        return false;
+      }
+      if (pending.size >= MAX_QUEUE_FRAMES && !pending.has(msg.seq)) {
+        // Without bounded receipt ownership we cannot safely isolate a file.
+        this._terminateBridgeRoute(route, 'file-transfer-limit');
+        return false;
+      }
+      pending.add(msg.seq);
+    } else {
+      if (epoch !== (route.fileFailureEpoch || 0) || !pending.has(msg.seq)) return false;
+      if (msg.type === 'file-abort' || msg.type === 'file-reject' || msg.type === 'file-done-ack') {
+        pending.delete(msg.seq);
+      }
+    }
+    return true;
   }
 
   _clearFileHolds(route) {
@@ -1611,14 +1680,15 @@ export class PeerBridge {
       return;
     }
     const q = fromSide === file.offerSide ? file.qOA[lane] : file.qAO[lane];
+    if (q.items.length >= MAX_FILE_QUEUE_FRAMES || file.qBytes + data.byteLength > MAX_FILE_QUEUE_BYTES) {
+      // No chunk may be silently dropped. Fail this entire file generation,
+      // including its outstanding receipts, while keeping ctrl/media alive.
+      this._failFileGeneration(route, file, 'file-backpressure');
+      return;
+    }
     q.items.push(data);
     q.bytes += data.byteLength;
     file.qBytes += data.byteLength;
-    if (q.items.length > MAX_FILE_QUEUE_FRAMES || file.qBytes > MAX_FILE_QUEUE_BYTES) {
-      // Never drop a chunk and let a transfer report success: close whole route.
-      this._terminateBridgeRoute(route, 'file-backpressure');
-      return;
-    }
     this._flushFileQueueTarget(route, file, this._otherSide(fromSide), lane);
   }
 
@@ -1666,8 +1736,9 @@ export class PeerBridge {
   async _handleFileOffer(route, fromSide, msg) {
     if (this.closed || route.closed) return;
     const answerSide = this._otherSide(fromSide);
-    const hadOld = !!route.file;
-    if (route.file) this._destroyFile(route, route.file);
+    const hadOld = route.fileGen > 0;
+    if (route.file) this._failFileGeneration(route, route.file, 'file-replaced', false);
+    if (route.closed) return;
     this._clearFileHolds(route);
     // Preserve pre-offer trickle candidates: local SLD can emit candidates
     // before the offer frame reaches us; _adoptFilePendingIce attaches them to
@@ -1801,7 +1872,7 @@ export class PeerBridge {
   }
 
   _destroyFile(route, file) {
-    if (!file) return;
+    if (!file) return true;
     file.failed = true;
     file.closed = true;
     this._clearTimerSet(file.timers);
@@ -1819,20 +1890,51 @@ export class PeerBridge {
       }
       map.clear();
     }
-    this._closePcQuietly(file.pcOffer);
-    this._closePcQuietly(file.pcAnswer);
+    let isolated = !file.ready || !!(file.pcOffer && file.pcAnswer);
+    for (const pc of [file.pcOffer, file.pcAnswer]) {
+      if (!pc) continue;
+      try { pc.close(); } catch (_) { isolated = false; }
+      if (pc.connectionState !== 'closed') isolated = false;
+    }
     file.pcOffer = null;
     file.pcAnswer = null;
     if (route.file === file) route.file = null;
+    return isolated;
   }
 
-  _failFileGeneration(route, file, reason) {
-    if (!file || file.failed || file.closed || route.closed) return;
-    this._destroyFile(route, file);
+  _failFileGeneration(route, file, reason, clearPendingIce = true) {
+    if (!file || file.failed || file.closed || route.closed || route.file !== file) return;
+    // Fence callbacks before closing anything. The endpoint apps settle all
+    // unconfirmed receipts/incomplete receives when their real file lanes close.
+    route.fileFailureEpoch = (route.fileFailureEpoch || 0) + 1;
+    const isolated = this._destroyFile(route, file);
     this._clearFileHolds(route);
-    // Endpoints see their real filePc legs close and run their bounded
-    // filePc recovery/reinit; no queued chunk is delivered or acked.
-    return reason;
+    if (clearPendingIce) route.pendingFileIce.low.length = route.pendingFileIce.high.length = 0;
+    if (!isolated) {
+      this._terminateBridgeRoute(route, reason + '-isolation-failed');
+      return;
+    }
+    // A buffered old done/ack must not escape after the failure notifications.
+    // Preserve all chat/voice/control traffic in its original order.
+    for (const side of ['low', 'high']) {
+      const ob = route.outbox[side];
+      ob.items = ob.items.filter((raw) => !decodeCtrlFrame(raw)?.type.startsWith('file-'));
+      ob.bytes = ob.items.reduce((sum, raw) => sum + raw.length, 0);
+    }
+    const transfers = route.fileTransfers;
+    if (transfers) {
+      for (const sender of ['low', 'high']) {
+        transfers.failedThrough[sender] = transfers.seen[sender];
+        for (const seq of transfers[sender]) {
+          this._sendCtrlObject(route, sender, { type: 'file-reject', seq });
+          this._sendCtrlObject(route, this._otherSide(sender), { type: 'file-abort', seq });
+          if (route.closed) return; // ctrl cannot carry failure: whole-route fallback
+        }
+        transfers[sender].clear();
+      }
+    }
+    // File-only recovery/reinit remains the endpoints' existing bounded path.
+    // No failed transfer is queued for resend on the replacement transport.
   }
 
   // ---------------------------------------------------------------------------

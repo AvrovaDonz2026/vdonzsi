@@ -14,15 +14,9 @@
 
 import { chromium } from 'playwright';
 import { WebSocketServer } from 'ws';
-import http from 'node:http';
-import { isAppAsset } from './static-assets.mjs';
-import fs from 'node:fs/promises';
-import path from 'node:path';
+import { startStaticServer } from './static-assets.mjs';
 import { randomBytes } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 
-const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(TESTS_DIR, '..');
 const TOK = randomBytes(3).toString('hex');
 const SAME_NAME = `SameID-${TOK}`;
 const UUID_KEY = 'v_donz_si_identity_uuid_v1';
@@ -32,24 +26,7 @@ const elapsed = () => ((Date.now() - t0) / 1000).toFixed(1);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (stage, msg) => console.log(`[${stage} +${elapsed()}s] ${msg}`);
 
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
 
-function startStaticServer() {
-  const server = http.createServer(async (req, res) => {
-    try {
-      const url = new URL(req.url, 'http://127.0.0.1');
-      const rel = url.pathname === '/' ? '/index.html' : url.pathname;
-      const allowed = isAppAsset(rel);
-      if (!allowed) { res.writeHead(404); return res.end(); }
-      const file = path.normalize(path.join(REPO_ROOT, rel));
-      if (!file.startsWith(REPO_ROOT)) { res.writeHead(403); return res.end(); }
-      const body = await fs.readFile(file);
-      res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream' });
-      res.end(body);
-    } catch { res.writeHead(404); res.end(); }
-  });
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port })));
-}
 
 // Minimal in-process Nostr relay: REQ -> EOSE + broadcast matching EVENT by
 // its `t` topic tag (same wire shape the app's signaling.js uses).

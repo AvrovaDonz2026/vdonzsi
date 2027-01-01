@@ -1,4 +1,4 @@
-// tests/ui.e2e.mjs — UI/accessibility regressions (no signaling, no media):
+// tests/ui.e2e.mjs — UI/accessibility regressions (local-only signaling/media):
 //
 //   1. Stage placeholder title stays readable on the fixed dark stage in BOTH
 //      themes (light theme used to paint theme ink on #110F0C).
@@ -72,49 +72,19 @@
 //      survives reload and goes missing after source deletion;
 //      .chat-date-divider separates days, .chat-unread-divider marks return.
 //
-// Local only: 127.0.0.1 static server, offsite requests blocked, no signaling
-// endpoint is contacted (manual rooms are used where a room is needed).
+// Local only: 127.0.0.1 static server, offsite requests blocked. R08 intercepts
+// Nostr WebSockets locally; other rooms use manual signaling.
 // Run from tests/: node ui.e2e.mjs
 //
 // The file-chooser test needs native <input type=file> activation, which this
 // markup now provides (the hidden input sits OUTSIDE the button).
 
 import { chromium } from 'playwright';
-import http from 'node:http';
-import { isAppAsset } from './static-assets.mjs';
-import fs from 'node:fs/promises';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { startStaticServer } from './static-assets.mjs';
 
-const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(TESTS_DIR, '..');
 const assert = (condition, message) => { if (!condition) throw new Error(message); };
 
-const MIME = {
-  '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript',
-  '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml',
-  '.png': 'image/png', '.ico': 'image/x-icon',
-};
 
-function startStaticServer() {
-  const server = http.createServer(async (req, res) => {
-    try {
-      const url = new URL(req.url, 'http://127.0.0.1');
-      const rel = url.pathname === '/' ? '/index.html' : url.pathname;
-      const allowed = isAppAsset(rel);
-      if (!allowed) { res.writeHead(404); return res.end(); }
-      const file = path.normalize(path.join(REPO_ROOT, rel));
-      if (!file.startsWith(REPO_ROOT)) { res.writeHead(403); return res.end(); }
-      res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream' });
-      res.end(await fs.readFile(file));
-    } catch {
-      res.writeHead(404);
-      res.end();
-    }
-  });
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () =>
-    resolve({ server, port: server.address().port })));
-}
 
 // WCAG 2.x relative luminance / contrast, parsed from computed colors.
 function contrastHelpers() {
@@ -608,6 +578,134 @@ async function testCleanExitHash() {
   }));
   assert(!reloaded.clean, `reload re-entered clean mode (${reloaded.hash})`);
   await context.close();
+}
+
+// R08: dismissing OBS layout keeps the direct engine, but going home or
+// entering a shell room must retire it. Intercept real WebSockets locally;
+// one live relay and one pending retry exercise both teardown obligations.
+async function testR08StandaloneExit() {
+  const endpoints = ['ws://127.0.0.1:22908/r08-live', 'ws://127.0.0.1:22908/r08-retry'];
+  for (const route of ['clean-home-manual', 'clean-direct-manual', 'shell-home-manual']) {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    try {
+      const unexpected = [];
+      let retrySocket;
+      await context.routeWebSocket(/.*/, (socket) => {
+        if (!endpoints.includes(socket.url())) {
+          unexpected.push(socket.url());
+          socket.close();
+          return;
+        }
+        if (socket.url() === endpoints[1]) retrySocket = socket;
+        socket.onMessage((raw) => {
+          const message = JSON.parse(String(raw));
+          if (message[0] === 'REQ') socket.send(JSON.stringify(['EOSE', message[1]]));
+        });
+      });
+      await context.route('**/*', (request) => request.request().url().startsWith(`http://127.0.0.1:${server.port}`)
+        ? request.continue() : request.abort());
+      await context.addInitScript((relays) => {
+        localStorage.setItem('v_donz_si_lang_v1', 'en');
+        localStorage.setItem('v_donz_si_nostr_v1', JSON.stringify(relays));
+        window.__r08Document = crypto.randomUUID();
+        window.__r08Sockets = [];
+        const NativeWS = window.WebSocket;
+        window.WebSocket = class extends NativeWS {
+          constructor(...args) {
+            super(...args);
+            this.closeCalls = 0;
+            window.__r08Sockets.push(this);
+          }
+          close(...args) {
+            this.closeCalls++;
+            return super.close(...args);
+          }
+        };
+      }, endpoints);
+      const page = await context.newPage();
+      await page.clock.install();
+      const registered = route === 'shell-home-manual';
+      const roomA = `ui-r08-${route}-a`;
+      const roomB = `ui-r08-${route}-b`;
+      await page.goto(`http://127.0.0.1:${server.port}/index.html#view=${roomA}&signal=nostr${registered ? '' : '&clean=1'}`);
+      const frameOf = async (room) => {
+        await page.waitForFunction((id) => document.querySelector(`.conversation-row[data-room-id="${id}"]`)?.dataset.live === 'true', room);
+        const element = await page.locator(`iframe[data-room-frame][data-room-id="${room}"]`).elementHandle();
+        return element.contentFrame();
+      };
+      const engine = registered ? await frameOf(roomA) : page;
+      await engine.waitForFunction(() => window.__r08Sockets?.length === 2
+        && window.__r08Sockets.every((socket) => socket.readyState === WebSocket.OPEN)
+        && document.querySelectorAll('#nostrStatusList .badge.ok').length === 2);
+      const engineDocument = await engine.evaluate(() => window.__r08Document);
+      const topDocument = await page.evaluate(() => window.__r08Document);
+
+      if (route === 'clean-home-manual') {
+        // Keyboard activation does not depend on the fading HUD's pointer hits.
+        await page.focus('#exitCleanBtn');
+        await page.press('#exitCleanBtn', 'Enter');
+        await page.waitForFunction(() => !document.body.classList.contains('obs-clean'));
+        assert(await page.evaluate(() => window.__r08Sockets.every((socket) => socket.readyState === WebSocket.OPEN && socket.closeCalls === 0)),
+          'R08 layout-only exit closed the watching session');
+        assert(await page.locator('iframe[data-room-frame]').count() === 0, 'R08 layout-only exit replaced the direct engine');
+      }
+
+      // Freeze before disconnecting so UI navigation cannot race the first
+      // 2–3 second retry. Later advance beyond even the capped 22.5s delay.
+      await page.clock.pauseAt(new Date((await page.evaluate(() => Date.now())) + 1000));
+      assert(retrySocket, `${route}: missing retry relay`);
+      retrySocket.close();
+      await engine.waitForFunction(() => document.querySelectorAll('#nostrStatusList .badge.retry').length === 1);
+      if (route !== 'clean-direct-manual') {
+        await page.click('#brandHomeBtn');
+        await waitPanelState(page, '#landingView', true);
+        if (!registered) {
+          await page.waitForFunction(() => window.__r08Sockets.every((socket) => socket.readyState === WebSocket.CLOSED));
+          assert(await page.evaluate(() => window.__r08Sockets[0].closeCalls > 0), 'R08 home did not close the live top-level WebSocket');
+        } else {
+          assert(await engine.evaluate(() => window.__r08Sockets[0].readyState === WebSocket.OPEN && window.__r08Sockets[0].closeCalls === 0),
+            'R08 home closed a registered background room');
+          assert(await page.locator(`iframe[data-room-id="${roomA}"]`).getAttribute('aria-hidden') === 'true',
+            'R08 registered room was not hidden on home');
+        }
+        await page.fill('#roomInput', roomB);
+        await page.selectOption('#signalSelect', 'manual');
+        await page.click('#startFileBtn');
+      } else {
+        await page.evaluate((id) => { location.hash = `#file=${id}&signal=manual`; }, roomB);
+      }
+      const next = await frameOf(roomB);
+      await next.waitForFunction((id) => document.getElementById('chatUrlInput').value.includes(`#file=${id}`)
+        && !document.getElementById('chatInput').disabled, roomB);
+      assert(await page.locator(`iframe[data-room-id="${roomB}"]`).getAttribute('aria-hidden') === 'false', `${route}: manual B not visible`);
+      assert(await next.evaluate(() => window.__r08Sockets.length === 0), `${route}: manual B unexpectedly opened signaling`);
+      if (!registered) {
+        await page.waitForFunction(() => window.__r08Sockets.every((socket) => socket.readyState === WebSocket.CLOSED));
+        assert(await page.evaluate(() => window.__r08Sockets[0].closeCalls > 0), `${route}: live top-level socket was not closed`);
+        assert(!await page.evaluate(() => document.body.classList.contains('obs-clean')), `${route}: clean layout survived the room switch`);
+      }
+      await page.clock.fastForward(25000);
+      // Let WebSocket callbacks from the advanced timers settle in real time.
+      if (registered) {
+        await engine.waitForFunction(() => window.__r08Sockets.length === 3 && window.__r08Sockets[2].readyState === WebSocket.OPEN);
+        assert(await engine.evaluate(() => window.__r08Sockets[0].readyState === WebSocket.OPEN && window.__r08Sockets[0].closeCalls === 0),
+          'R08 ordinary shell transition interrupted the background live socket');
+        assert(await engine.evaluate(() => window.__r08Document) === engineDocument, 'R08 background engine was replaced');
+        assert(await page.locator(`.conversation-row[data-room-id="${roomA}"]`).getAttribute('data-live') === 'true',
+          'R08 background room lost its registered live state');
+        assert(await page.evaluate(() => window.__r08Sockets.length) === 0, 'R08 ordinary shell started a top-level socket');
+      } else {
+        const sockets = await page.evaluate(() => window.__r08Sockets.map((socket) => ({ closed: socket.readyState === WebSocket.CLOSED, closes: socket.closeCalls })));
+        assert(sockets.length === 2 && sockets.every((socket) => socket.closed),
+          `${route}: old top-level signaling reopened after the retry window: ${JSON.stringify(sockets)}`);
+        assert(await page.locator('iframe[data-room-frame]').count() === 1, `${route}: orphaned room frames remain`);
+      }
+      assert(await page.evaluate(() => window.__r08Document) === topDocument, `${route}: test navigated away from the top-level document`);
+      assert(unexpected.length === 0, `${route}: unexpected WebSockets: ${unexpected.join(', ')}`);
+    } finally {
+      await context.close();
+    }
+  }
 }
 
 async function testTouchGeometry() {
@@ -1230,6 +1328,60 @@ async function testSavedRoomsPersistReopenSwitch() {
   await context.close();
 }
 
+async function testD01RuntimeRoomSurvivesCrossTabDelete() {
+  const key = 'v_donz_si_saved_rooms_v1';
+  const a = 'd01-runtime-a';
+  const b = 'd01-runtime-b';
+  const { context, page } = await openPage({ hash: `#file=${a}&signal=manual`, lang: 'en' });
+  await page.waitForFunction((room) => document.querySelector(`.conversation-row[data-room-id="${room}"]`)?.getAttribute('data-live') === 'true', a);
+  await page.evaluate((room) => { window.location.hash = `#file=${room}&signal=manual`; }, b);
+  await page.waitForFunction((room) => document.querySelector(`.conversation-row[data-room-id="${room}"]`)?.getAttribute('data-live') === 'true', b);
+  const frameIdentity = await page.evaluate((room) => {
+    const frame = document.querySelector(`iframe[data-room-frame][data-room-id="${room}"]`);
+    if (!frame) return '';
+    frame.dataset.d01Identity = Math.random().toString(36);
+    return frame.dataset.d01Identity;
+  }, a);
+  assert(frameIdentity, 'D01 could not capture A iframe identity');
+
+  const other = await context.newPage();
+  await other.goto(`http://127.0.0.1:${server.port}/index.html`, { waitUntil: 'load' });
+  await other.waitForFunction((room) => !!document.querySelector(`.saved-room[data-room-id="${room}"]`), a);
+  await other.locator(`.saved-room[data-room-id="${a}"] .saved-room-remove`).click();
+  await other.waitForFunction((room) => !document.querySelector(`.saved-room[data-room-id="${room}"]`), a);
+  await page.waitForFunction((room) => !!document.querySelector(`.conversation-row[data-room-id="${room}"]`), a);
+  assert(!(await page.evaluate(([k, room]) => (JSON.parse(localStorage.getItem(k) || '[]')).some((r) => r.roomId === room), [key, a])),
+    'D01 deletion was silently re-saved in the active tab');
+  // A preference-only signal edit in the other tab must not reconfigure the
+  // already-running B frame when B is selected again.
+  await other.evaluate(([k, room]) => {
+    const list = JSON.parse(localStorage.getItem(k) || '[]');
+    const next = list.map((entry) => entry.roomId === room ? { ...entry, signal: 'nostr' } : entry);
+    localStorage.setItem(k, JSON.stringify(next));
+  }, [key, b]);
+  await page.waitForFunction((room) => document.querySelector(`.conversation-row[data-room-id="${room}"]`)?.dataset.signal === 'nostr', b);
+  await page.locator(`.conversation-row[data-room-id="${a}"] .conversation-item`).click();
+  await page.locator(`.conversation-row[data-room-id="${b}"] .conversation-item`).click();
+  await page.waitForFunction((room) => decodeURIComponent(window.location.hash).includes(`#file=${room}`), b);
+  assert(decodeURIComponent(await page.evaluate(() => window.location.hash)).includes('signal=manual'),
+    'D01 preference-only signal edit changed the running B route');
+  await page.locator(`.conversation-row[data-room-id="${a}"] .conversation-item`).click();
+  await page.waitForFunction((room) => document.querySelector(`.conversation-row[data-room-id="${room}"] .conversation-item`)?.getAttribute('aria-current') === 'true', a);
+  const afterSwitch = await page.evaluate((room) => ({
+    hash: decodeURIComponent(window.location.hash),
+    identity: document.querySelector(`iframe[data-room-frame][data-room-id="${room}"]`)?.dataset.d01Identity || '',
+  }), a);
+  assert(afterSwitch.hash.includes(`#file=${a}`) && afterSwitch.hash.includes('signal=manual'),
+    `D01 runtime room hash lost after B→A: ${afterSwitch.hash}`);
+  assert(afterSwitch.identity === frameIdentity, 'D01 B→A replaced the running A iframe');
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForFunction((room) => document.querySelector(`.conversation-row[data-room-id="${room}"]`)?.getAttribute('data-live') === 'true', a);
+  assert(decodeURIComponent(await page.evaluate(() => window.location.hash)).includes(`#file=${a}`),
+    'D01 refresh did not restore the active A room');
+  await other.close();
+  await context.close();
+}
+
 async function testRoomDetailsPanel() {
   // Non-manual room: details starts closed on every screen size.
   const { context, page } = await openPage({ hash: '?embed=1#file=ui-details-room', lang: 'en' });
@@ -1266,6 +1418,95 @@ async function testRoomDetailsPanel() {
   const collapsed = await page.evaluate(() => document.getElementById('roomDetailsBtn').getAttribute('aria-expanded'));
   assert(collapsed === 'false', 'details button aria-expanded not false after close');
   await context.close();
+}
+
+async function testPinnedSavedRoomCapacity() {
+  const KEY = 'v_donz_si_saved_rooms_v1';
+  const pinned = (prefix, n) => Array.from({ length: n }, (_, i) => ({
+    roomId: `${prefix}-${i + 1}`,
+    mode: 'file', signal: 'manual', ts: i + 1, pinned: true,
+  }));
+  const seed = async (page, entries) => {
+    await page.evaluate(([key, value]) => localStorage.setItem(key, JSON.stringify(value)), [KEY, entries]);
+    await page.reload({ waitUntil: 'load' });
+    await page.waitForFunction(() => document.querySelectorAll('#savedRoomList .saved-room').length >= 1);
+  };
+  const storedIds = (page) => page.evaluate((key) => JSON.parse(localStorage.getItem(key) || '[]').map((r) => r.roomId), KEY);
+
+  // Seven pinned entries leave one real slot: the new room survives the cap,
+  // while the older unpinned entry is the only one evicted.
+  const seven = await openPage({ lang: 'en' });
+  await seed(seven.page, [...pinned('r06-seven-pin', 7),
+    { roomId: 'r06-seven-old', mode: 'file', signal: 'manual', ts: 99 }]);
+  await seven.page.fill('#roomInput', 'r06-seven-new');
+  await seven.page.click('#saveRoomBtn');
+  await seven.page.waitForFunction((key) => JSON.parse(localStorage.getItem(key) || '[]')
+    .some((r) => r.roomId === 'r06-seven-new'), KEY);
+  const sevenIds = await storedIds(seven.page);
+  assert(sevenIds.length === 8 && sevenIds.includes('r06-seven-new')
+    && !sevenIds.includes('r06-seven-old')
+    && pinned('r06-seven-pin', 7).every((r) => sevenIds.includes(r.roomId)),
+  `seven-pinned cap changed the wrong entries: ${sevenIds.join(',')}`);
+  assert(await seven.page.locator('.toast.ok').count() > 0, 'successful seventh-pinned save had no success toast');
+  await seven.page.click('#startFileBtn');
+  await seven.page.waitForSelector('iframe[data-room-frame][data-room-id="r06-seven-new"]', { timeout: 15000 });
+  await seven.context.close();
+
+  // Eight pinned entries cannot be silently displaced. The failed save is
+  // explicit, but the same key remains joinable as a temporary room from a
+  // direct link and from the landing action.
+  const eight = await openPage({ lang: 'en' });
+  await seed(eight.page, pinned('r06-eight-pin', 8));
+  await eight.page.fill('#roomInput', 'r06-eight-new');
+  await eight.page.click('#saveRoomBtn');
+  await eight.page.waitForSelector('.toast.warn', { timeout: 5000 });
+  const eightAfterSave = await storedIds(eight.page);
+  assert(eightAfterSave.length === 8 && !eightAfterSave.includes('r06-eight-new')
+    && pinned('r06-eight-pin', 8).every((r) => eightAfterSave.includes(r.roomId)),
+  `eight-pinned save displaced an original entry: ${eightAfterSave.join(',')}`);
+  const warning = await eight.page.locator('.toast.warn').last().innerText();
+  assert(warning.length > 0, 'full saved-room capacity gave an empty warning');
+
+  await eight.page.goto(`http://127.0.0.1:${server.port}/index.html#file=r06-eight-new&signal=manual`, { waitUntil: 'load' });
+  await eight.page.waitForSelector('iframe[data-room-frame][data-room-id="r06-eight-new"]', { timeout: 15000 });
+  const direct = await eight.page.evaluate(() => ({
+    hash: decodeURIComponent(window.location.hash),
+    frames: document.querySelectorAll('iframe[data-room-frame]').length,
+  }));
+  assert(direct.hash.includes('r06-eight-new') && direct.frames === 1,
+    `direct unsaved route failed: ${JSON.stringify(direct)}`);
+  await eight.page.click('#brandHomeBtn');
+  await eight.page.waitForFunction(() => !document.getElementById('landingView').classList.contains('hidden'));
+  await eight.page.fill('#roomInput', 'r06-eight-new');
+  await eight.page.click('#startFileBtn');
+  await eight.page.waitForSelector('iframe[data-room-frame][data-room-id="r06-eight-new"]', { timeout: 15000 });
+  assert((await eight.page.locator('#savedRoomList .saved-room[data-room-id="r06-eight-new"]').count()) === 0,
+    'temporary room was presented as a persisted saved row');
+  await eight.context.close();
+
+  // Four live frames are a separate limit: a fifth route is rejected without
+  // hiding the usable shell or dropping any existing frame.
+  const full = await openPage({ lang: 'en' });
+  const four = Array.from({ length: 4 }, (_, i) => ({
+    roomId: `r06-live-${i + 1}`, mode: 'file', signal: 'manual', ts: i + 1,
+  }));
+  await seed(full.page, four);
+  for (const room of four) {
+    await full.page.evaluate((id) => { window.location.hash = `#file=${id}&signal=manual`; }, room.roomId);
+    await full.page.waitForSelector(`iframe[data-room-frame][data-room-id="${room.roomId}"]`, { timeout: 15000 });
+  }
+  await full.page.evaluate(() => { window.location.hash = '#file=r06-live-fifth&signal=manual'; });
+  await full.page.waitForFunction(() => document.querySelectorAll('iframe[data-room-frame]').length === 4, null, { timeout: 15000 });
+  const cappedLive = await full.page.evaluate(() => ({
+    hash: decodeURIComponent(window.location.hash),
+    studio: !document.getElementById('studioView').classList.contains('hidden'),
+    rows: document.querySelectorAll('#conversationList .conversation-row').length,
+    frames: document.querySelectorAll('iframe[data-room-frame]').length,
+  }));
+  assert(cappedLive.studio && cappedLive.frames === 4 && cappedLive.rows >= 4
+    && !cappedLive.hash.includes('r06-live-fifth'),
+  `four-live cap left shell unusable or changed route: ${JSON.stringify(cappedLive)}`);
+  await full.context.close();
 }
 
 async function testSameRoomModeSwitchAndLocale() {
@@ -2179,6 +2420,7 @@ async function main() {
     ['contrast AA', () => testContrastAA(contrast)],
     ['theme action + mode roots', () => testThemeActionAndMode()],
     ['clean exit hash', () => testCleanExitHash()],
+    ['R08 standalone exit + background ownership', () => testR08StandaloneExit()],
     ['touch geometry', () => testTouchGeometry()],
     ['mode grid orphan', () => testModeGridNoOrphan()],
     ['heading structure + title', () => testHeadingStructureAndTitle()],
@@ -2187,6 +2429,8 @@ async function main() {
     ['landing primary action', () => testLandingPrimaryAction()],
     ['conversation navigation', () => testConversationNavigation()],
     ['saved rooms persist/reopen/switch', () => testSavedRoomsPersistReopenSwitch()],
+    ['D01 runtime room survives cross-tab delete', () => testD01RuntimeRoomSurvivesCrossTabDelete()],
+    ['pinned saved-room capacity', () => testPinnedSavedRoomCapacity()],
     ['room details panel', () => testRoomDetailsPanel()],
     ['shell resize regression', () => testShellResizeRegression()],
     ['shell search/preview/composer', () => testShellSearchPreviewComposer()],
@@ -2198,8 +2442,11 @@ async function main() {
     ['scroll position preserved', () => testScrollPositionPreserved()],
     ['file chat invitation', () => testFileChatInvitation()],
   ];
+  const selectedTests = process.env.VDS_UI_FILTER
+    ? tests.filter(([name]) => name.includes(process.env.VDS_UI_FILTER)) : tests;
+  assert(selectedTests.length > 0, `No UI regressions match ${process.env.VDS_UI_FILTER}`);
   let failed = 0;
-  for (const [name, fn] of tests) {
+  for (const [name, fn] of selectedTests) {
     const t = Date.now();
     try {
       await fn();

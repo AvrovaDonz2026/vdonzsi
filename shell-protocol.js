@@ -11,11 +11,17 @@ export const SHELL_MSG = Object.freeze({
   VISIBLE: 'vds-room-visible',
   READ: 'vds-room-read',
   COVERED: 'vds-room-covered',
+  SESSION: 'vds-room-session',
+  APPLY_NODES: 'vds-signal-apply',
+  CAPABILITY: 'vds-room-capability',
+  APPLY_RESULT: 'vds-signal-apply-result',
 });
 
 // Closed shapes: in particular, DRAFT must never carry draft contents.
 const flag = value => typeof value === 'boolean';
 const counter = value => Number.isSafeInteger(value) && value >= 0;
+const token = value => typeof value === 'string' && /^[A-Za-z0-9._:-]{1,96}$/.test(value);
+const applyReason = value => ['applied', 'unsupported', 'stale', 'busy', 'failed', 'switched'].includes(value);
 function preview(text) {
   // truncateText adds a trailing ellipsis only when over 80 code points.
   if (typeof text !== 'string' || text.length > 161) return false;
@@ -33,12 +39,16 @@ const reports = {
   [SHELL_MSG.PREVIEW]: { text: preview, ts: counter },
   [SHELL_MSG.DRAFT]: { draft: flag },
   [SHELL_MSG.LEAVE]: {},
+  [SHELL_MSG.CAPABILITY]: { roomId: id => typeof id === 'string' && id.length > 0, epoch: counter, apply: flag },
+  [SHELL_MSG.APPLY_RESULT]: { epoch: counter, requestId: token, ok: flag, reason: applyReason },
 };
 const commands = {
   [SHELL_MSG.VISIBLE]: { visible: flag },
   [SHELL_MSG.COVERED]: { covered: flag },
   [SHELL_MSG.READ]: {},
   [SHELL_MSG.LEAVE]: {},
+  [SHELL_MSG.SESSION]: { epoch: counter },
+  [SHELL_MSG.APPLY_NODES]: { epoch: counter, requestId: token },
 };
 function matches(data, types) {
   if (!data || typeof data !== 'object' || Array.isArray(data) || !Object.hasOwn(data, 'type')

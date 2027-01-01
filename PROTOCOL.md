@@ -186,7 +186,7 @@ WebTorrent WSS 上发送 JSON：`{action:'announce',info_hash,peer_id,numwant:10
 
 ### 历史拉取
 
-1. 请求方生成 32 字符 `rid`，发 `chat-sync-request {v:1,rid,known,knownAids,wantAids?}`。`known` 为已有或已删除的记录 ID 数组，`knownAids` 为已有附件内容或排除的附件 ID 数组；仅有卡片而缺字节时不要宣称已持有字节。`wantAids` 用于指定重试。
+1. 请求方生成 32 字符 `rid`，发 `chat-sync-request {v:1,rid,known,knownAids,wantAids?}`。`known` 为已有或已删除的记录 ID 数组，`knownAids` 为本地可用、正在接收/写入或已排除的附件 ID 数组。仅有卡片不代表持有字节：刷新后按下载所用的持久字节检查构造游标。字节被淘汰、缺失或传输失败且无本地副本时，首次请求和后续 pull 都携带 `wantAids`，覆盖已有记录 ID，复用原卡补字节；删除标记始终优先，不列入补取目标。`wantAids` 不是其他未知历史的白名单。
 2. 持有者回 `chat-sync-offer {rid,count}`；`0` 表示没有可供内容。请求方选择一个有内容的成员，向它发 `chat-sync-pull`，字段同请求。标准客户端优先选择合格候选中 ID 最小者。只接受所选会话、当前 `rid` 的回放。
 3. 持有者发 `chat-history {rid,batch,done}`。每条记录含 `id,from,name,text,ts,kind`；文件卡片用 `kind:'file', file:{aid,name,size,mime}`。回放可含其他作者的记录，不代表历史作者已通过认证。每批最多 50 条，各记录 JSON 的 UTF-8 字节数合计 ≤12 KiB，每轮最多 200 条。先传卡片，附件再按 `aid` 关联，最后可用 `batch:[],done:true` 结束。
 4. 取消用 `chat-sync-cancel {rid}`，对端停止该轮并回 `chat-sync-cancel-ack {rid}`。换提供者时重算游标、使用新 `rid`，忽略迟到批次。标准客户端最多尝试 3 轮。历史来自在线成员的有限保留，不是服务端备份。

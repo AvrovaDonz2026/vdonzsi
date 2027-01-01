@@ -15,19 +15,14 @@
 
 import { chromium } from 'playwright';
 import { WebSocketServer } from 'ws';
-import http from 'node:http';
-import { isAppAsset } from './static-assets.mjs';
+import { startStaticServer } from './static-assets.mjs';
 import fs from 'node:fs/promises';
-import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 import { openSignalSocket } from '../signaling.js';
 import * as nobleCurves from '../vendor/noble/curves/secp256k1.js';
 import * as nobleHashes from '../vendor/noble/hashes/sha2.js';
 import { randomBytes as nobleRandomBytes } from '../vendor/noble/hashes/utils.js';
 
-const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(TESTS_DIR, '..');
 const TOK = randomBytes(3).toString('hex');
 const t0 = Date.now();
 const elapsed = () => ((Date.now() - t0) / 1000).toFixed(1);
@@ -183,24 +178,7 @@ function vdsInstrument() {
 }
 
 // ---------------- static server (same-origin app.js/styles.css + modules) ----------------
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
 
-function startStaticServer() {
-  const server = http.createServer(async (req, res) => {
-    try {
-      const url = new URL(req.url, 'http://127.0.0.1');
-      const rel = url.pathname === '/' ? '/index.html' : url.pathname;
-      const allowed = isAppAsset(rel);
-      if (!allowed) { res.writeHead(404); return res.end(); }
-      const file = path.normalize(path.join(REPO_ROOT, rel));
-      if (!file.startsWith(REPO_ROOT)) { res.writeHead(403); return res.end(); }
-      const body = await fs.readFile(file);
-      res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream' });
-      res.end(body);
-    } catch { res.writeHead(404); res.end(); }
-  });
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port })));
-}
 
 // ---------------- minimal MQTT 3.1.1 broker over ws (QoS 0 only) ----------------
 // Implements exactly what signaling.js openMqtt needs: CONNECT -> CONNACK,
@@ -314,6 +292,7 @@ function startMqttBroker() {
 function startNostrRelay() {
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   const subs = new Set(); // { ws, subIds: Map(subId -> Set(topics)) }
+  let requests = 0;
   wss.on('connection', (ws) => {
     let entry = null;
     const ensure = () => (entry ||= { ws, subIds: new Map() });
@@ -321,6 +300,7 @@ function startNostrRelay() {
       let msg; try { msg = JSON.parse(data.toString()); } catch { return; }
       if (!Array.isArray(msg)) return;
       if (msg[0] === 'REQ') {
+        requests++;
         const subId = String(msg[1] || '');
         const filter = msg[2] || {};
         const topics = Array.isArray(filter['#t']) ? filter['#t'].map(String) : [];
@@ -345,7 +325,9 @@ function startNostrRelay() {
     ws.on('close', () => { if (entry) subs.delete(entry); });
     subs.add(ensure());
   });
-  return new Promise((resolve) => wss.on('listening', () => resolve({ wss, port: wss.address().port })));
+  return new Promise((resolve) => wss.on('listening', () => resolve({
+    wss, port: wss.address().port, requestCount: () => requests,
+  })));
 }
 
 // ---------------- app helpers ----------------
@@ -392,6 +374,14 @@ async function enterRoom(page, url) {
   await page.goto(engineUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
   // Direct hash URLs auto-enter the room: never click #startPushBtn.
   await page.waitForSelector('#leaveRoomBtn', { state: 'visible', timeout: 30000 });
+}
+async function enterShellRoom(page, url) {
+  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await page.waitForSelector('.room-frame.is-visible', { state: 'attached', timeout: 30000 });
+  await page.waitForFunction(() => {
+    const frame = document.querySelector('.room-frame.is-visible');
+    return frame && frame.getAttribute('aria-hidden') === 'false';
+  }, null, { timeout: 30000 });
 }
 async function sendChat(page, text) {
   await page.fill('#chatInput', text);
@@ -513,6 +503,40 @@ async function main() {
       log('mqtt', `PASS discovery + chat over local ws broker (${JSON.stringify(seenAt)})`);
       await a.browser.close();
       await b.browser.close();
+    }
+
+    // ============ R07: ordinary shell delegates apply to its visible Nostr frame ============
+    {
+      log('r07', 'ordinary shell and direct embed node apply');
+      const room = `r07-${randomBytes(3).toString('hex')}`;
+      const shell = await createParticipant();
+      const direct = await createParticipant();
+      await enterShellRoom(shell.page, `${baseUrl}#push=${encodeURIComponent(room)}&signal=nostr`);
+      await enterRoom(direct.page, `${baseUrl}#view=${encodeURIComponent(room)}&signal=nostr`);
+      const shellFrame = shell.page.frameLocator('.room-frame.is-visible');
+      await waitFor(() => shellFrame.locator('#signalSummary').textContent().then((text) => /[1-9]\d*\s*\/\s*/.test(text || '') ? true : null),
+        { label: 'R07 shell Nostr frame ready', timeout: 30000 });
+      await shell.page.click('#signalConfigBtn');
+      await shell.page.waitForSelector('#signalApplyBtn', { state: 'visible', timeout: 10000 });
+      const beforeReq = relay.requestCount();
+      await shell.page.click('#signalApplyBtn');
+      await waitFor(() => Promise.resolve(relay.requestCount() === beforeReq + 1 ? true : null),
+        { label: 'R07 exactly one Nostr re-subscribe', timeout: 20000, interval: 100 });
+      await waitFor(() => shell.page.locator('#toastWrap .toast').last().textContent()
+        .then((text) => /Nostr|信令|re-address|重新/i.test(text || '') ? true : null),
+      { label: 'R07 explicit apply result', timeout: 10000 });
+      ok(await shell.page.locator('#signalConfigBtn').isVisible(), 'R07 shell node panel unavailable');
+      const shellDelta = relay.requestCount() - beforeReq;
+      await direct.page.click('#signalConfigBtn');
+      await direct.page.waitForSelector('#signalApplyBtn', { state: 'visible', timeout: 10000 });
+      const directBefore = relay.requestCount();
+      await direct.page.click('#signalApplyBtn');
+      await waitFor(() => Promise.resolve(relay.requestCount() === directBefore + 1 ? true : null),
+        { label: 'R07 direct embed re-subscribe', timeout: 20000, interval: 100 });
+      await shell.browser.close();
+      await direct.browser.close();
+      results.r07 = { shellDelegated: true, directEmbed: true, shellResubscribeDelta: shellDelta, directResubscribeDelta: relay.requestCount() - directBefore };
+      log('r07', `PASS shell capability/apply + direct embed (${JSON.stringify(results.r07)})`);
     }
 
     // ============ MQTT keepalive: real PINGREQ under CSP, socket stays usable ============
@@ -975,7 +999,91 @@ async function main() {
         window.__capRestore();
         Object.values(window.__capStreams || {}).forEach((stream) => stream.__stopTest?.());
       });
-      results.viewer = { baseline, requested: 4000000, statusApplied, restored: baseline, captureGuards: { canceled: 2, concurrentAdopted: concurrent.label } };
+
+      // R02: a permission prompt that resolves after A -> B (and after
+      // A -> B -> A) must be stopped rather than adopted by the current room.
+      // The resolver is held in-page so the room transitions happen while the
+      // original getUserMedia promise is still pending.
+      const roomA = `r02-a-${TOK}`;
+      const roomB = `r02-b-${TOK}`;
+      await a.page.evaluate(() => {
+        const md = navigator.mediaDevices;
+        window.__r02NativeGum = md.getUserMedia.bind(md);
+        window.__r02Pending = [];
+        Object.defineProperty(md, 'getUserMedia', {
+          configurable: true,
+          value: () => new Promise((resolve, reject) => window.__r02Pending.push({ resolve, reject })),
+        });
+        window.__r02MakeVideo = (label) => {
+          const canvas = document.createElement('canvas');
+          canvas.width = 160; canvas.height = 90;
+          const stream = canvas.captureStream(10);
+          stream.__label = label;
+          window.__r02Streams ||= {};
+          window.__r02Streams[label] = stream;
+          return stream;
+        };
+        window.__r02ResolveVideo = (label) => {
+          const req = window.__r02Pending.shift();
+          if (!req) return false;
+          req.resolve(window.__r02MakeVideo(label));
+          return true;
+        };
+        window.__r02ResolveNativeAudio = async () => {
+          const req = window.__r02Pending.shift();
+          if (!req) return false;
+          window.__r02VoiceStream = await window.__r02NativeGum({ audio: true });
+          req.resolve(window.__r02VoiceStream);
+          return true;
+        };
+      });
+      await showRoomMedia(a.page);
+      await a.page.click('#btnStartCam');
+      await waitFor(() => a.page.evaluate(() => window.__r02Pending.length === 1), { label: 'R02 A->B camera prompt pending' });
+      await a.page.evaluate((id) => { window.location.hash = `#push=${encodeURIComponent(id)}&signal=manual`; }, roomB);
+      await waitFor(() => a.page.locator('#roomIdentityValue').textContent().then((text) => text === roomB), { label: 'R02 entered room B' });
+      await a.page.evaluate(() => window.__r02ResolveVideo('after-a-to-b'));
+      await waitFor(() => a.page.evaluate(() => window.__r02Streams['after-a-to-b'].getTracks().every((track) => track.readyState === 'ended')), { label: 'R02 A->B stale camera stopped' });
+      ok(await a.page.locator('#tile_local').count() === 0, 'R02 A->B stale camera mounted a local tile');
+
+      await a.page.evaluate((id) => { window.location.hash = `#push=${encodeURIComponent(id)}&signal=manual`; }, roomA);
+      await waitFor(() => a.page.locator('#roomIdentityValue').textContent().then((text) => text === roomA), { label: 'R02 returned to room A' });
+      await showRoomMedia(a.page);
+      await a.page.click('#btnStartCam');
+      await waitFor(() => a.page.evaluate(() => window.__r02Pending.length === 1), { label: 'R02 A->B->A camera prompt pending' });
+      await a.page.evaluate((id) => { window.location.hash = `#push=${encodeURIComponent(id)}&signal=manual`; }, roomB);
+      await waitFor(() => a.page.locator('#roomIdentityValue').textContent().then((text) => text === roomB), { label: 'R02 second transition entered B' });
+      await a.page.evaluate((id) => { window.location.hash = `#push=${encodeURIComponent(id)}&signal=manual`; }, roomA);
+      await waitFor(() => a.page.locator('#roomIdentityValue').textContent().then((text) => text === roomA), { label: 'R02 second transition returned A' });
+      await a.page.evaluate(() => window.__r02ResolveVideo('after-a-to-b-to-a'));
+      await waitFor(() => a.page.evaluate(() => window.__r02Streams['after-a-to-b-to-a'].getTracks().every((track) => track.readyState === 'ended')), { label: 'R02 A->B->A stale camera stopped' });
+      ok(await a.page.locator('#tile_local').count() === 0, 'R02 A->B->A stale camera mounted a local tile');
+
+      // Authorization during leave must not create an audio-only voice PC or
+      // announce voice state after the room has changed.
+      await ensureVoiceActionsOpen(a.page);
+      await a.page.click('#btnVoiceJoin');
+      await waitFor(() => a.page.evaluate(() => window.__r02Pending.length === 1), { label: 'R02 voice authorization pending' });
+      const audioPcsBeforeR02 = await a.page.evaluate(() => (window.__vds?.pcs || []).filter(({ pc }) => {
+        if (!pc || pc.signalingState === 'closed') return false;
+        const trs = pc.getTransceivers();
+        return trs.length > 0 && trs.every((tr) => (((tr.receiver && tr.receiver.track) || (tr.sender && tr.sender.track) || {}).kind === 'audio'));
+      }).length);
+      await a.page.evaluate((id) => { window.location.hash = `#push=${encodeURIComponent(id)}&signal=manual`; }, roomB);
+      await waitFor(() => a.page.locator('#roomIdentityValue').textContent().then((text) => text === roomB), { label: 'R02 voice leave entered B' });
+      await a.page.evaluate(() => window.__r02ResolveNativeAudio());
+      await waitFor(() => a.page.evaluate((want) => (window.__vds?.pcs || []).filter(({ pc }) => {
+        if (!pc || pc.signalingState === 'closed') return false;
+        const trs = pc.getTransceivers();
+        return trs.length > 0 && trs.every((tr) => (((tr.receiver && tr.receiver.track) || (tr.sender && tr.sender.track) || {}).kind === 'audio'));
+      }).length === want, audioPcsBeforeR02), { label: 'R02 stale voice did not join', timeout: 10000 });
+      const r02VoiceStreamEnded = await a.page.evaluate(() => {
+        const streams = [...Object.values(window.__r02Streams || {}), window.__r02VoiceStream].filter(Boolean);
+        return streams.every((stream) => stream.getTracks().every((track) => track.readyState === 'ended'));
+      });
+      ok(r02VoiceStreamEnded, 'R02 stale camera stream was not ended after room transitions');
+      await a.page.evaluate(() => Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { configurable: true, value: window.__r02NativeGum }));
+      results.viewer = { baseline, requested: 4000000, statusApplied, restored: baseline, captureGuards: { canceled: 2, concurrentAdopted: concurrent.label, roomSwitch: true, voiceAuthorizationLeave: true } };
       log('viewer', `PASS ceiling applied (${statusApplied}) and restored to ${baseline}; capture cancel/concurrency guarded`);
       await a.browser.close();
       await b.browser.close();
