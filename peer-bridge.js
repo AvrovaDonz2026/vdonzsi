@@ -20,25 +20,22 @@
 //   control frames use the existing direct ctrl channel (`bridge-*` JSON
 //   frames) and never depend on public signaling.
 
-const PROTO = 'bp1';
-const PROTO_V = 1;
+import {
+  BRIDGE_PROTOCOL as PROTO, CTRL_VERSION as PROTO_V, BRIDGE_MAX_DIRECT as MAX_DIRECT,
+  FILE_CHANNEL_COUNT, MAX_SIGNAL_FRAME_CHARS, decodeCtrlFrame, encodeCtrlFrame,
+  isPeerUuid, validSdp, validIceCandidate,
+} from './ctrl-protocol.js';
+import { FILE_CHUNK_SIZE, FILE_HEADER_SIZE, FILE_HIGH_WATERMARK, FILE_LOW_WATERMARK } from './file-transfer.js';
+
 const MAX_ROUTES = 8;
-const MAX_DIRECT = 64;
-const MAX_SDP_CHARS = 128 * 1024;
-const MAX_CANDIDATE_CHARS = 2048;
-const MAX_SIGNAL_FRAME_CHARS = 256 * 1024;
-const MAX_ATTEMPT_ID = 128;
 const MAX_QUEUE_FRAMES = 64;
 const MAX_CTRL_QUEUE_BYTES = 2 * 1024 * 1024;
-const MAX_FILE_FRAME_BYTES = 64 * 1024 + 8; // same 64 KiB payload + 8 B header as file-transfer.js
+const MAX_FILE_FRAME_BYTES = FILE_CHUNK_SIZE + FILE_HEADER_SIZE;
 const MAX_FILE_QUEUE_FRAMES = 64;           // per direction/lane
 const MAX_FILE_QUEUE_BYTES = 8 * 1024 * 1024; // per file generation (all lanes)
 const MAX_FILE_HOLD_BYTES = 2 * 1024 * 1024;
-const FILE_HIGH_WATERMARK = 1024 * 1024;
-const FILE_LOW_WATERMARK = 256 * 1024;
 const CTRL_HIGH_WATERMARK = 512 * 1024;
 const CTRL_LOW_WATERMARK = 128 * 1024;
-const FILE_CHANNEL_COUNT = 4;
 const ICE_QUEUE_MAX = 64;
 const BRIDGE_WAIT_MS = 4000;
 const FAILOVER_DELAY_MS = 350;
@@ -94,7 +91,7 @@ export class PeerBridge {
     if (Array.isArray(directOpenPeerIdsArray)) {
       const valid = [];
       for (const raw of directOpenPeerIdsArray) {
-        if (!this._validId(raw) || raw === this.localId || valid.includes(raw)) continue;
+        if (!isPeerUuid(raw) || raw === this.localId || valid.includes(raw)) continue;
         valid.push(raw);
         if (valid.length >= MAX_DIRECT) break;
       }
@@ -145,7 +142,7 @@ export class PeerBridge {
     this._evaluateDiscovery();
   }
 
-  // Called by Main for every parsed frame arriving on a DIRECT (non-bridge)
+  // Called by Main for every decodeCtrlFrame-validated frame on a DIRECT
   // ctrl channel. Returns true iff the frame is a bridge-* frame (handled here
   // or safely ignored); false means the app should process it normally.
   handle(fromDirectPeerId, msgObject) {
@@ -153,10 +150,9 @@ export class PeerBridge {
       || msgObject.type.slice(0, 7) !== 'bridge-') return false;
     if (this.closed) return true;
     try {
-      if (!this._validId(fromDirectPeerId)) return true;
+      if (!isPeerUuid(fromDirectPeerId)) return true;
       const isCap = msgObject.type === 'bridge-cap';
       if (!isCap && !this.directOpen.has(fromDirectPeerId)) return true;
-      if (!this._protoVersionOk(msgObject)) return true;
       this._dispatchOuter(fromDirectPeerId, msgObject);
     } catch (_) {}
     return true;
@@ -199,40 +195,6 @@ export class PeerBridge {
   // Validation / small helpers
   // ---------------------------------------------------------------------------
 
-  _validId(v) {
-    // Same identity boundary as app.js: stable 36-char lowercase UUIDs, never
-    // arbitrary advertised strings bound to a business peer.
-    return typeof v === 'string'
-      && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v);
-  }
-
-  _validRouteId(v) {
-    return typeof v === 'string' && v.length >= 8 && v.length <= 64 && /^[A-Za-z0-9_-]+$/.test(v);
-  }
-
-  _validSdp(sdp) {
-    return typeof sdp === 'string' && sdp.length > 0 && sdp.length <= MAX_SDP_CHARS;
-  }
-
-  _validDesc(desc) {
-    return desc && typeof desc === 'object'
-      && (desc.type === 'offer' || desc.type === 'answer')
-      && this._validSdp(desc.sdp);
-  }
-
-  _validAttemptId(v) {
-    return typeof v === 'string' && v.length > 0 && v.length <= MAX_ATTEMPT_ID;
-  }
-
-  _protoVersionOk(msg) {
-    return msg.v === undefined || msg.v === PROTO_V;
-  }
-
-  _protoSupported(msg) {
-    if (!msg || !this._protoVersionOk(msg)) return false;
-    return msg.sup === PROTO || (Array.isArray(msg.sup) && msg.sup.includes(PROTO));
-  }
-
   _randomRouteId() {
     const b = new Uint8Array(10);
     crypto.getRandomValues(b);
@@ -243,23 +205,9 @@ export class PeerBridge {
 
   // Normalizes a wire candidate (candidate string <= 2 KiB, bounded fields).
   _normalizeCandidate(c) {
-    if (!c || typeof c !== 'object') return null;
-    const line = c.candidate;
-    if (typeof line !== 'string' || line.length === 0 || line.length > MAX_CANDIDATE_CHARS) return null;
-    const out = { candidate: line };
-    if (c.sdpMid !== undefined && c.sdpMid !== null) {
-      if (typeof c.sdpMid !== 'string' || c.sdpMid.length > 64) return null;
-      out.sdpMid = c.sdpMid;
-    }
-    if (c.sdpMLineIndex !== undefined && c.sdpMLineIndex !== null) {
-      if (!Number.isInteger(c.sdpMLineIndex) || c.sdpMLineIndex < 0 || c.sdpMLineIndex > 65535) return null;
-      out.sdpMLineIndex = c.sdpMLineIndex;
-    }
-    if (c.usernameFragment !== undefined && c.usernameFragment !== null) {
-      if (typeof c.usernameFragment !== 'string' || c.usernameFragment.length > 256) return null;
-      out.usernameFragment = c.usernameFragment;
-    }
-    return out;
+    if (!validIceCandidate(c)) return null;
+    const { candidate, sdpMid, sdpMLineIndex, usernameFragment } = c;
+    return { candidate, sdpMid, sdpMLineIndex, usernameFragment };
   }
 
   _candidateFromEvent(evCandidate) {
@@ -275,7 +223,7 @@ export class PeerBridge {
   }
 
   _rawSend(peerId, frame) {
-    if (!this._validId(peerId) || !frame) return false;
+    if (!isPeerUuid(peerId) || !frame) return false;
     try { return this.sendFn(peerId, frame) === true; } catch (_) { return false; }
   }
 
@@ -358,7 +306,7 @@ export class PeerBridge {
   }
 
   _capBody() {
-    const neighbors = Array.from(this.directOpen).filter((id) => this._validId(id) && id !== this.localId).sort();
+    const neighbors = Array.from(this.directOpen).filter((id) => isPeerUuid(id) && id !== this.localId).sort();
     const sig = neighbors.join('\n');
     if (sig !== this._capSignature) {
       this._capSignature = sig;
@@ -390,12 +338,10 @@ export class PeerBridge {
 
   _handleCap(from, msg) {
     if (!msg || msg.from !== undefined && msg.from !== from) return;
-    if (!this._protoSupported(msg) || !Array.isArray(msg.neighbors)) return;
-    if (msg.neighbors.length > MAX_DIRECT) return;
     if (!this.directOpen.has(from) && !this.caps.has(from) && this.caps.size >= MAX_DIRECT * 2) return;
     const neighbors = new Set();
     for (const raw of msg.neighbors) {
-      if (raw === this.localId || raw === from || !this._validId(raw)) continue;
+      if (raw === this.localId || raw === from || !isPeerUuid(raw)) continue;
       neighbors.add(raw);
       if (neighbors.size > MAX_DIRECT) return;
     }
@@ -427,11 +373,11 @@ export class PeerBridge {
       const cap = this.caps.get(bridgeId);
       if (!cap) continue;
       for (const neighbour of cap.neighbors) {
-        if (neighbour !== this.localId && this._validId(neighbour)) targets.add(neighbour);
+        if (neighbour !== this.localId && isPeerUuid(neighbour)) targets.add(neighbour);
       }
     }
     for (const route of this.routes.values()) {
-      if (!route.closed && route.kind === 'endpoint' && this._validId(route.remoteId)) {
+      if (!route.closed && route.kind === 'endpoint' && isPeerUuid(route.remoteId)) {
         targets.add(route.remoteId);
       }
     }
@@ -474,7 +420,7 @@ export class PeerBridge {
     const targets = this._computeDiscoveryTargets();
     const now = Date.now();
     for (const target of targets) {
-      if (target === this.localId || !this._validId(target)) continue;
+      if (target === this.localId || !isPeerUuid(target)) continue;
       let obs = this.discovery.get(target);
       if (this._isDirect(target)) {
         if (obs) this._dropDiscovery(target);
@@ -623,7 +569,7 @@ export class PeerBridge {
   }
 
   _handleOuterReject(from, msg) {
-    const route = this._validRouteId(msg.routeId) ? this.routes.get(msg.routeId) : null;
+    const route = this.routes.get(msg.routeId);
     if (!route || route.closed || (msg.from !== undefined && msg.from !== from)) return;
     if (route.kind === 'endpoint' && route.initiator && route.state === 'requested' && route.via === from) {
       this._failEndpointRoute(route, 'reject:' + (msg.reason || ''), {
@@ -635,7 +581,7 @@ export class PeerBridge {
   }
 
   _handleOuterTerminate(from, msg) {
-    const route = this._validRouteId(msg.routeId) ? this.routes.get(msg.routeId) : null;
+    const route = this.routes.get(msg.routeId);
     if (!route || route.closed || (msg.from !== undefined && msg.from !== from)) return;
     if (route.kind === 'endpoint') {
       if (route.via !== from) return;
@@ -649,7 +595,7 @@ export class PeerBridge {
   }
 
   _handleOuterSignal(from, msg) {
-    const route = this._validRouteId(msg.routeId) ? this.routes.get(msg.routeId) : null;
+    const route = this.routes.get(msg.routeId);
     if (!route || route.closed || (msg.from !== undefined && msg.from !== from)) return;
     if (route.kind === 'endpoint') {
       if (route.via !== from || !route.pc) return;
@@ -692,7 +638,7 @@ export class PeerBridge {
   }
 
   _endpointHandleReady(from, msg) {
-    const route = this._validRouteId(msg.routeId) ? this.routes.get(msg.routeId) : null;
+    const route = this.routes.get(msg.routeId);
     if (!route || route.closed || route.kind !== 'endpoint' || !route.initiator) return;
     if (route.via !== from || route.state !== 'requested') return;
     if (msg.from !== undefined && msg.from !== from) return;
@@ -745,7 +691,7 @@ export class PeerBridge {
       await pc.setLocalDescription(offer);
       if (this.closed || route.closed) return;
       const sdp = pc.localDescription && pc.localDescription.sdp;
-      if (!this._validSdp(sdp)) throw new Error('bad local offer');
+      if (!validSdp(sdp)) throw new Error('bad local offer');
       if (!this._sendOuter(route.via, {
         type: 'bridge-route-signal', v: PROTO_V, from: this.localId,
         routeId: route.routeId, sdp: { type: 'offer', sdp }
@@ -760,8 +706,7 @@ export class PeerBridge {
   _endpointHandleInvite(from, msg) {
     const routeId = msg.routeId;
     const reject = (reason) => this._sendReject(from, routeId, reason);
-    if (!this._validRouteId(routeId) || !this._validId(msg.from)
-      || (msg.via !== undefined && msg.via !== from)) { reject('bad-invite'); return; }
+    if (msg.via !== undefined && msg.via !== from) { reject('bad-invite'); return; }
     const inviterId = msg.from;
     const existing = this.routes.get(routeId);
     if (existing && !existing.closed && existing.kind === 'endpoint'
@@ -893,7 +838,6 @@ export class PeerBridge {
       }
       return;
     }
-    if (!this._validDesc(msg.sdp)) return;
     const desc = msg.sdp;
     if (desc.type === 'offer') {
       if (route.initiator || route.signaling || route.pc.signalingState !== 'stable') return;
@@ -910,7 +854,7 @@ export class PeerBridge {
         await route.pc.setLocalDescription(answer);
         if (this.closed || route.closed) return;
         const sdp = route.pc.localDescription && route.pc.localDescription.sdp;
-        if (!this._validSdp(sdp)) throw new Error('bad local answer');
+        if (!validSdp(sdp)) throw new Error('bad local answer');
         if (!this._sendOuter(route.via, {
           type: 'bridge-route-signal', v: PROTO_V, from: this.localId,
           routeId: route.routeId, sdp: { type: 'answer', sdp }
@@ -1029,8 +973,7 @@ export class PeerBridge {
     const reject = (reason) => this._sendReject(from, msg.routeId, reason);
     const routeId = msg.routeId;
     const target = msg.target;
-    if (!this._validRouteId(routeId) || !this._validId(target)
-      || (msg.from !== undefined && msg.from !== from)) { reject('bad-request'); return; }
+    if (msg.from !== undefined && msg.from !== from) { reject('bad-request'); return; }
     // A valid route request itself proves protocol support by the requester.
     this.support.add(from);
     if (target === this.localId || target === from || !(from < target)) { reject('invalid-target'); return; }
@@ -1105,7 +1048,7 @@ export class PeerBridge {
   }
 
   _bridgeHandleAccepted(from, msg) {
-    const route = this._validRouteId(msg.routeId) ? this.routes.get(msg.routeId) : null;
+    const route = this.routes.get(msg.routeId);
     if (!route || route.closed || route.kind !== 'bridge' || route.state !== 'inviting') return;
     if (from !== route.highId || (msg.from !== undefined && msg.from !== from)) return;
     this._cancelTimer(route.acceptTimerEntry);
@@ -1199,7 +1142,7 @@ export class PeerBridge {
       await pc.setLocalDescription(offer);
       if (this.closed || route.closed || route.high.pc !== pc) return;
       const sdp = pc.localDescription && pc.localDescription.sdp;
-      if (!this._validSdp(sdp)) throw new Error('bad bridge offer');
+      if (!validSdp(sdp)) throw new Error('bad bridge offer');
       if (!this._sendOuter(route.highId, {
         type: 'bridge-route-signal', v: PROTO_V, from: this.localId,
         routeId: route.routeId, sdp: { type: 'offer', sdp }
@@ -1225,7 +1168,6 @@ export class PeerBridge {
       }
       return;
     }
-    if (!this._validDesc(msg.sdp)) return;
     const desc = msg.sdp;
     if (side === 'low' && desc.type === 'offer') {
       if (route.low.pc) return; // one primary offer per route
@@ -1240,7 +1182,7 @@ export class PeerBridge {
         await pc.setLocalDescription(answer);
         if (this.closed || route.closed || route.low.pc !== pc) return;
         const sdp = pc.localDescription && pc.localDescription.sdp;
-        if (!this._validSdp(sdp)) throw new Error('bad bridge answer');
+        if (!validSdp(sdp)) throw new Error('bad bridge answer');
         if (!this._sendOuter(route.lowId, {
           type: 'bridge-route-signal', v: PROTO_V, from: this.localId,
           routeId: route.routeId, sdp: { type: 'answer', sdp }
@@ -1402,17 +1344,10 @@ export class PeerBridge {
       this._terminateBridgeRoute(route, 'ctrl-frame-limit');
       return;
     }
-    let msg = null;
-    try { msg = JSON.parse(data); } catch (_) {
-      // Invalid JSON is forwarded verbatim (the upper app ignores it); no
-      // parsing or re-serialization of untrusted non-object payloads here.
-      this._enqueueOutbox(route, fromSide === 'low' ? 'high' : 'low', data);
-      return;
-    }
-    if (!msg || typeof msg !== 'object') {
-      this._enqueueOutbox(route, fromSide === 'low' ? 'high' : 'low', data);
-      return;
-    }
+    // No bridge-* management on a relay leg. Keep valid payloads byte-for-byte;
+    // malformed JSON must not consume the other participant's outbox.
+    const msg = decodeCtrlFrame(data);
+    if (!msg) return;
     // ICE is processed out-of-band: a replacement filePc negotiation can be
     // awaiting signalling while its own trickle candidates still arrive;
     // queuing ICE behind that wait would deadlock SCTP setup.
@@ -1437,9 +1372,6 @@ export class PeerBridge {
 
   _enqueueOutbox(route, side, raw) {
     if (this.closed || route.closed) return false;
-    if (typeof raw !== 'string') {
-      try { raw = JSON.stringify(raw); } catch (_) { return false; }
-    }
     if (raw.length > MAX_SIGNAL_FRAME_CHARS) {
       this._terminateBridgeRoute(route, 'ctrl-frame-limit');
       return false;
@@ -1456,7 +1388,7 @@ export class PeerBridge {
   }
 
   _sendCtrlObject(route, side, obj) {
-    return this._enqueueOutbox(route, side, JSON.stringify(obj));
+    return this._enqueueOutbox(route, side, encodeCtrlFrame(obj));
   }
 
   _flushOutbox(route, side) {
@@ -1499,8 +1431,7 @@ export class PeerBridge {
   async _processBridgeCtrl(route, fromSide, raw, msg) {
     if (this.closed || route.closed) return;
     const other = this._otherSide(fromSide);
-    const type = typeof msg.type === 'string' ? msg.type : '';
-    switch (type) {
+    switch (msg.type) {
       case 'file-pc-offer':
         await this._handleFileOffer(route, fromSide, msg);
         return;
@@ -1509,9 +1440,6 @@ export class PeerBridge {
         return;
       case 'file-pc-reinit':
         this._handleFileReinit(route, fromSide, raw);
-        return;
-      case 'file-pc-ice':
-        this._handleFileIce(route, fromSide, msg);
         return;
       case 'voice-offer':
         // The lexicographically smaller endpoint is the deterministic voice
@@ -1524,9 +1452,6 @@ export class PeerBridge {
         return;
       case 'voice-stop':
         this._handleVoiceStop(route, fromSide, raw);
-        return;
-      case 'voice-ice':
-        // voice uses full pre-gathered SDP; the upper app ignores stray voice-ice
         return;
       case 'file-meta':
       case 'file-done':
@@ -1740,7 +1665,6 @@ export class PeerBridge {
 
   async _handleFileOffer(route, fromSide, msg) {
     if (this.closed || route.closed) return;
-    if (!this._validSdp(msg.sdp)) { this._terminateBridgeRoute(route, 'file-bad-sdp'); return; }
     const answerSide = this._otherSide(fromSide);
     const hadOld = !!route.file;
     if (route.file) this._destroyFile(route, route.file);
@@ -1785,7 +1709,7 @@ export class PeerBridge {
         await pc.setLocalDescription(answer);
         if (!isCurrent()) return;
         const sdp = pc.localDescription && pc.localDescription.sdp;
-        if (!this._validSdp(sdp)) throw new Error('bad file answer');
+        if (!validSdp(sdp)) throw new Error('bad file answer');
         this._sendCtrlObject(route, fromSide, { ...answerMsg, sdp });
       } catch (_) {
         if (isCurrent()) this._terminateBridgeRoute(route, 'file-answer-error');
@@ -1813,7 +1737,7 @@ export class PeerBridge {
         await pc.setLocalDescription(offer);
         if (!isCurrent() || file.pcAnswer !== pc) return;
         const sdp = pc.localDescription && pc.localDescription.sdp;
-        if (!this._validSdp(sdp)) throw new Error('bad file offer');
+        if (!validSdp(sdp)) throw new Error('bad file offer');
         this._sendCtrlObject(route, answerSide, { ...offerMsg, sdp });
       } catch (_) {
         if (isCurrent()) this._terminateBridgeRoute(route, 'file-offer-error');
@@ -1826,7 +1750,6 @@ export class PeerBridge {
 
   async _handleFileAnswer(route, fromSide, msg) {
     if (this.closed || route.closed) return;
-    if (!this._validSdp(msg.sdp)) { this._terminateBridgeRoute(route, 'file-bad-sdp'); return; }
     const file = route.file;
     if (!file || file.failed || file.closed || fromSide !== file.answerSide) return;
     const pc = file.pcAnswer;
@@ -1929,7 +1852,7 @@ export class PeerBridge {
     if (route.voice === voice) route.voice = null;
     if (!this.closed && !route.closed && Array.isArray(notifySides)) {
       for (const side of notifySides) {
-        this._enqueueOutbox(route, side, JSON.stringify({ type: 'voice-stop' }));
+        this._sendCtrlObject(route, side, { type: 'voice-stop' });
       }
     }
   }
@@ -1958,10 +1881,6 @@ export class PeerBridge {
 
   async _handleVoiceOffer(route, fromSide, msg) {
     if (this.closed || route.closed) return;
-    if (!this._validSdp(msg.sdp) || !this._validAttemptId(msg.attemptId)) {
-      this._terminateBridgeRoute(route, 'voice-bad-offer');
-      return;
-    }
     if (route.voice) this._destroyVoice(route, route.voice, null);
     const voice = {
       gen: ++route.voiceGen,
@@ -1989,7 +1908,7 @@ export class PeerBridge {
         await this._waitIceGather(pc, voice.timers, VOICE_ICE_TIMEOUT_MS);
         if (!isCurrent()) return;
         const sdp = pc.localDescription && pc.localDescription.sdp;
-        if (!this._validSdp(sdp)) throw new Error('bad voice answer');
+        if (!validSdp(sdp)) throw new Error('bad voice answer');
         this._sendCtrlObject(route, fromSide, {
           ...voice.origOffer, type: 'voice-answer', attemptId: voice.attemptId, sdp
         });
@@ -2010,7 +1929,7 @@ export class PeerBridge {
         await this._waitIceGather(pc, voice.timers, VOICE_ICE_TIMEOUT_MS);
         if (!isCurrent()) return;
         const sdp = pc.localDescription && pc.localDescription.sdp;
-        if (!this._validSdp(sdp)) throw new Error('bad voice offer');
+        if (!validSdp(sdp)) throw new Error('bad voice offer');
         this._sendCtrlObject(route, this._otherSide(fromSide), {
           ...voice.origOffer, type: 'voice-offer', attemptId: voice.attemptId, sdp
         });
@@ -2023,7 +1942,6 @@ export class PeerBridge {
 
   async _handleVoiceAnswer(route, fromSide, msg) {
     if (this.closed || route.closed) return;
-    if (!this._validSdp(msg.sdp)) { this._terminateBridgeRoute(route, 'voice-bad-answer'); return; }
     const voice = route.voice;
     if (!voice || voice.closed || fromSide !== 'high') return;
     // Stale voice answer from an older attempt never touches the new PCs.

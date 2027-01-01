@@ -33,6 +33,7 @@ jobs:
           cache: npm
           cache-dependency-path: tests/package-lock.json
       - run: npm ci
+      - run: npm run test:protocol
       - run: npx playwright install --with-deps --no-shell chromium
       - run: npm test
         env:

@@ -4,6 +4,8 @@
 
 这是一个 100% 静态的 WebRTC 应用，没有账号、没有后端，也没有服务端媒体中继。音视频、语音、聊天和文件优先在成员之间直连。多人房间中，无法直连的成员对可以通过共同在线成员桥接，公共节点仍只负责寻址。
 
+**开发者接入**：[开放 API 与通信协议 v1](./PROTOCOL.md) · [实现架构](./ARCHITECTURE.md)。可以只生成房间链接，也可以实现自己的 WebRTC 客户端。无需服务端 API Key。
+
 ## 目录
 
 - [这个工具做什么（和不做什么）](#这个工具做什么和不做什么)
@@ -380,12 +382,15 @@ index.html
 styles.css
 i18n.js
 app.js
+room-links.js
+shell-protocol.js
+ctrl-protocol.js
 manual-code.js
 file-transfer.js
 peer-bridge.js
 ```
 
-其中 `app.js` 会静态导入 `manual-code.js`、`file-transfer.js` 和 `peer-bridge.js`，缺少任一文件所有模式都无法启动。
+这些模块是启动依赖，必须一起部署；建议同时发布 `PROTOCOL.md` 供接入者查阅。
 
 **加密信令和手动码二维码还需要：**
 
@@ -438,6 +443,8 @@ npm ci
 npx playwright install --no-shell chromium
 npx playwright install firefox
 ```
+
+无需安装浏览器即可运行 `npm run test:protocol`（在 `tests/` 目录，用 Node.js 22.7+），检查链接兼容性、同源窗口命令、控制帧和文件分片格式。
 
 可按需要运行以下检查。
 

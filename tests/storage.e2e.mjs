@@ -22,6 +22,7 @@
 import { chromium, firefox } from 'playwright';
 import { WebSocketServer } from 'ws';
 import http from 'node:http';
+import { isAppAsset } from './static-assets.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -47,8 +48,7 @@ function startStaticServer() {
         res.writeHead(200, { 'content-type': 'text/html' });
         return res.end('<!DOCTYPE html><title>seed</title>');
       }
-      const allowed = rel === '/index.html' || rel === '/i18n.js' || rel === '/signaling.js'
-        || rel === '/manual-code.js' || rel === '/file-transfer.js' || rel === '/peer-bridge.js' || rel === '/app.js' || rel === '/styles.css' || rel.startsWith('/vendor/');
+      const allowed = isAppAsset(rel);
       if (!allowed) { res.writeHead(404); return res.end(); }
       const file = path.normalize(path.join(REPO_ROOT, rel));
       if (!file.startsWith(REPO_ROOT)) { res.writeHead(403); return res.end(); }

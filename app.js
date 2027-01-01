@@ -1,6 +1,13 @@
 // Manual-code codec (pure helpers: VD1 envelope, CRC32, base64, room fingerprint).
 import { encodeManualCode, decodeManualCode, roomFingerprint, normalizeRoomToken } from './manual-code.js';
 import { PeerBridge } from './peer-bridge.js';
+import { buildShareUrls, formatRoomHash, parseRoomHash, ROOM_MODES, SIGNAL_METHODS } from './room-links.js';
+import { SHELL_MSG, isRoomCommand, isRoomReport } from './shell-protocol.js';
+import {
+  decodeCtrlFrame, encodeCtrlFrame, validSdp, validPeerId, isPeerUuid, PEER_UUID_RE, TRACKER_PEER_RE,
+  FILE_ACCEPT_SUP, FILE_CHANNEL_COUNT, MAX_SIGNAL_FRAME_CHARS, MAX_CANDIDATE_CHARS,
+  CHAT_TEXT_MAX_CODEPOINTS, CHAT_NAME_MAX_CODEPOINTS, CHAT_RETENTION_MAX_RECORDS, CHAT_SYNC_BATCH_MAX_RECORDS,
+} from './ctrl-protocol.js';
 // FilePc wire framing, receive geometry, name/MIME sanitation and lane
 // backpressure (pure helpers; on-wire format unchanged).
 import {
@@ -53,13 +60,11 @@ import {
       const TRACKER_RETRY_MAX_MS = 15000; // Backoff cap, plus 0~50% jitter
       const TRACKER_STABLE_MS = 8000; // OPEN held this long resets the backoff ladder
       const DISCOVERY_TIMEOUT_MS = 20000; // Room lookup notice, distinct from ICE watchdog
-      const FILE_CHANNEL_COUNT = 4; // 4 parallel binary DataChannels on dedicated filePc
       const MAX_CONCURRENT_FILES = 2; // Up to 2 files transmitting simultaneously
       // FilePc wire framing, receive geometry and per-file limits live in
       // ./file-transfer.js (same 8-byte header, 64 KiB chunks).
       const FILE_RECEIVE_MAX_COUNT = 64; // Max simultaneous/retained incoming receive records per room.
       const FILE_RECEIVE_MAX_TOTAL = 512 * 1024 * 1024; // Aggregate per-room ceiling across all retained receive records (sum of item.size); metadata that would exceed it is rejected before allocation.
-      const FILE_ACCEPT_SUP = 'fa1'; // filePc negotiation bit: this build can file-accept/-reject/-done-ack on ctrl.
       const FILE_PC_REINIT_GRACE_MS = 800; // peer says its lanes are gone: let local close events propagate before one replacement offer.
       const FILE_PC_DEFERRED_OFFER_MS = 30000; // A replacement offer deferred behind local close detection stays adoptable only this long.
       const FILE_ACCEPT_TIMEOUT_MS = 5000; // Bounded wait for a capable receiver to accept file-meta before any binary is sent.
@@ -75,13 +80,11 @@ import {
       // human-facing chat ID. The raw browser fingerprint signals never leave
       // the page — only this opaque UUID is announced.
       const PEER_UUID_STORAGE_KEY = 'v_donz_si_identity_uuid_v1';
-      const PEER_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
       // Tracker wire identity stays the legacy 20-byte format that public
       // WebTorrent trackers expect; the app UUID remains authoritative.
       const TRACKER_PEER_PREFIX = '-VD0100-';
       const TRACKER_PEER_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
       const TRACKER_PEER_TOKEN_LEN = 12;
-      const TRACKER_PEER_RE = /^-VD0100-[A-HJ-NP-Za-km-z2-9]{12}$/;
       // Saved rooms: room ID + mode + signaling method + last-entry time, this
       // browser only. The room key IS the credential, so nothing else is kept
       // and nothing is synced; one room is active at a time in this tab.
@@ -98,17 +101,6 @@ import {
       // clean mode stays a direct standalone page.
       const MAX_LIVE_ROOMS = 4;
       const SHELL_EMBED_PARAM = 'embed';
-      const SHELL_ROOM_MODES = ['file', 'push', 'view'];
-      const SHELL_MSG = {
-        READY: 'vds-room-ready',     // frame -> parent: engine booted in a room
-        UNREAD: 'vds-room-unread',   // frame -> parent: { count } unread records
-        PREVIEW: 'vds-room-preview', // frame -> parent: { text, ts } latest message summary
-        DRAFT: 'vds-room-draft',     // frame -> parent: { draft } boolean only, never draft text
-        LEAVE: 'vds-room-leave',     // frame -> parent: room session ended itself
-        VISIBLE: 'vds-room-visible', // parent -> frame: { visible }
-        READ: 'vds-room-read',       // parent -> frame: clear accumulated unread
-        COVERED: 'vds-room-covered', // parent -> frame: { covered } mobile sidebar overlays the frame
-      };
       // ?embed=1 runs the engine as a shell-owned room frame: no shell of its
       // own (recursion is structurally impossible), parent-owned lists and
       // storage sync suppressed, sidebar hidden. Works top-level too, which
@@ -121,8 +113,6 @@ import {
       // Framed-only chrome hiding lives in CSS; a top-level ?embed=1 page
       // keeps its normal, fully visible engine UI.
       if (embedFramed) document.body.classList.add('embed-framed');
-      const CHAT_TEXT_MAX_CODEPOINTS = 2000;
-      const CHAT_NAME_MAX_CODEPOINTS = 24;
       const CHAT_CAPABILITY = 'chat-v1';
       const VOICE_CAPABILITY = 'voice-v1';
       // Durable local history (IndexedDB, NOT cookies): a cookie is capped at
@@ -135,13 +125,11 @@ import {
       const CHAT_IDB_MSGS = 'msgs';   // per-room encrypted record batch: {k: roomFp, e: iv||ct}
       const CHAT_IDB_FILES = 'files'; // per-attachment encrypted bytes: {aid: roomFp+'|'+aid, e: chunked AES-GCM}
       const CHAT_RETENTION_MS = 48 * 60 * 60 * 1000; // Own chat/files stay 48h after leaving; expired entries are pruned on startup and room access.
-      const CHAT_RETENTION_MAX_RECORDS = 200; // Per-room retained records (memory cap + store cap; oldest dropped first).
       const CHAT_RETENTION_MAX_FILE_BYTES = 512 * 1024 * 1024; // Aggregate retained attachment bytes per origin (oldest evicted first).
       const CHAT_FILE_ENCRYPT_CHUNK = 1024 * 1024; // Attachment bytes are AES-GCM sealed in 1 MiB chunks.
       const CHAT_EXCLUSIONS_MAX = 1000; // Local deletion tombstones; capped, pruned with the same 48h horizon.
       const CHAT_SYNC_MAX_RECORDS = 200; // History replay covers every retained non-expired record, byte-batched.
       const CHAT_SYNC_BATCH_MAX_BYTES = 12 * 1024; // Per ctrl batch: one DC message must stay far below the ~256 KiB channel limit.
-      const CHAT_SYNC_BATCH_MAX_RECORDS = 50; // Records per batch; total replay is the full retained set, split across batches.
       const CHAT_SYNC_OFFER_WINDOW_MS = 3000; // Collect offers this long, then pick exactly one donor (smallest peerId). A donor whose offer is delayed behind the shared persist lock (IDB read + room decrypt + post-write prune) still joins the pick inside this window, so the deterministic smallest-peerId choice actually holds.
       const CHAT_SYNC_MAX_ATTEMPTS = 3; // Donor left mid-replay: bounded retries with the next offer, then give up quietly.
       const CHAT_SYNC_ATTACHMENT_MAX = 512 * 1024 * 1024; // Per-attachment replay cap (mirrors FILE_RECEIVE_MAX_SIZE).
@@ -164,21 +152,17 @@ import {
       const DEVICE_INFO_SYNC_RETRY_MS = 1500;
       const DEVICE_INFO_SYNC_MAX_ATTEMPTS = 8;
       const USER_AGENT_MAX_LENGTH = 200;
-      const SIGNAL_METHODS = ['tracker', 'mqtt', 'nostr', 'manual'];
       const AUTO_METHOD = 'auto'; // MQTT + Nostr first; Tracker is a fallback.
       const AUTO_FALLBACK_MS = 2000;
       const MAX_BASE_PCS = 16; // Includes all pre-bind offer reservations, even during ICE gathering.
       const MAX_HELLOS = 128;
       const MAX_SEEN_OFFERS = 400;
-      const MAX_SDP_CHARS = 128 * 1024;
-      const MAX_SIGNAL_FRAME_CHARS = 256 * 1024;
       const AUTO_ENCRYPTED_METHODS = ['mqtt', 'nostr']; // one logical envelope, two transports
 
       // --- Trickle ICE constants (early-SDP over the encrypted envelopes) ---
       const TRICKLE_SUP = 'ti';            // sup bit: early-SDP supported in BOTH directions
       const TRICKLE_FLUSH_MS = 100;        // coalescing window for candidate batches
       const TRICKLE_MAX_CANDS = 64;        // cumulative prefix cap (sender stop, receiver reject)
-      const TRICKLE_MAX_CAND_CHARS = 2048; // per-candidate SDP attribute length guard
       // ~1 KiB envelope headroom under the 36 KiB decoded plaintext seal
       // bound: each local toJSON record is budgeted ONCE at append (2x its
       // JSON UTF-8 bytes + separator covers JSON-in-JSON escaping), and
@@ -525,17 +509,6 @@ import {
         return out;
       }
 
-      function isPeerUuid(id) {
-        return typeof id === 'string' && PEER_UUID_RE.test(id);
-      }
-      // Encrypted envelopes/manual codes carry the stable UUID; legacy 20-char
-      // tracker IDs remain readable for compatibility. Tracker messages are
-      // validated strictly against TRACKER_PEER_RE at the tracker boundary.
-      function validPeerId(id) {
-        if (typeof id !== 'string') return false;
-        if (id.length === 20) return TRACKER_PEER_RE.test(id);
-        return id.length === 36 && PEER_UUID_RE.test(id);
-      }
       // Short human-visible discriminator: first 8 UUID chars; legacy ids keep
       // their last-5 tag.
       function shortPeerId(id) {
@@ -544,9 +517,6 @@ import {
       }
       function validOfferId(id) {
         return typeof id === 'string' && id.length === 20 && /^[A-HJ-NP-Za-km-z2-9]{20}$/.test(id);
-      }
-      function validSdp(sdp) {
-        return typeof sdp === 'string' && sdp.length > 0 && sdp.length <= MAX_SDP_CHARS;
       }
       function hasBaseSlot() {
         return state.peers.size + state.pendingSignalOffers.size + state.pendingOffers.size + Number(!!state.manualPending) < MAX_BASE_PCS;
@@ -1043,8 +1013,6 @@ import {
       // carry a transaction ID, so concurrent writes from UI, ICE, and track
       // replacement must each fetch a fresh snapshot after the prior write.
       const senderParameterWrites = new WeakMap();
-      const VIEWER_QUALITY_RESOLUTIONS = new Set(['3840x2160', '2560x1440', '1920x1080', '1280x720', '854x480']);
-      const VIEWER_QUALITY_BITRATES = new Set([1000, 2000, 4000, 10000, 20000, 35000, 50000]);
       const VIEWER_QUALITY_CAPABILITY = 'viewer-quality-v1';
 
       function enqueueSenderParameterWrite(sender, kind, session) {
@@ -1158,14 +1126,12 @@ import {
         if (!isCurrentPeerSession(session) || session.remoteQualityRequestId !== requestId ||
           !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
         try {
-          session.dcCtrl.send(JSON.stringify({ type: 'viewer-quality-result', requestId, status }));
+          session.dcCtrl.send(encodeCtrlFrame({ type: 'viewer-quality-result', requestId, status }));
         } catch (_) {}
       }
 
       async function handleViewerQualityRequest(session, msg) {
-        if ((state.mode !== 'push' && state.mode !== 'file') || !Number.isSafeInteger(msg.requestId) || msg.requestId < 1) return;
-        if (msg.resolution !== 'auto' && !VIEWER_QUALITY_RESOLUTIONS.has(msg.resolution)) return;
-        if (msg.bitrateKbps !== null && !VIEWER_QUALITY_BITRATES.has(msg.bitrateKbps)) return;
+        if (state.mode !== 'push' && state.mode !== 'file') return;
         if (session.remoteQualityRequestId !== null && msg.requestId <= session.remoteQualityRequestId) return;
         session.remoteQualityRequestId = msg.requestId;
         session.remoteVideoQuality = {
@@ -1251,7 +1217,7 @@ import {
         preference.status = 'sending';
         clearTimeout(session.viewQualityTimer);
         try {
-          session.dcCtrl.send(JSON.stringify({
+          session.dcCtrl.send(encodeCtrlFrame({
             type: 'viewer-quality-request',
             requestId,
             resolution: preference.resolution || 'auto',
@@ -1271,10 +1237,9 @@ import {
       }
 
       function handleViewerQualityResult(session, msg) {
-        if (state.mode !== 'view' || !Number.isSafeInteger(msg.requestId)) return;
+        if (state.mode !== 'view') return;
         const preference = getViewQualityPreference(session.remotePeerId);
-        const statuses = ['applied', 'pending', 'unsupported', 'rejected', 'partial'];
-        if (msg.requestId !== preference.requestId || !statuses.includes(msg.status)) return;
+        if (msg.requestId !== preference.requestId) return;
         clearTimeout(session.viewQualityTimer);
         preference.status = msg.status;
         if (state.selectedViewPeerId === session.remotePeerId) renderViewQualityControls();
@@ -1569,7 +1534,7 @@ import {
             hasDirect: directPeerOpen,
             send: (peerId, frame) => {
               if (state.peerBridge !== bridge || state.roomEpoch !== epoch || !directPeerOpen(peerId)) return false;
-              try { state.peers.get(peerId).dcCtrl.send(JSON.stringify(frame)); return true; }
+              try { state.peers.get(peerId).dcCtrl.send(encodeCtrlFrame(frame, { direct: true })); return true; }
               catch (_) { return false; }
             },
             onPeer: (remoteId, pc, ctrl, info) => {
@@ -1656,7 +1621,7 @@ import {
       // Signal explicit stops; a transient RTP mute alone must not unpin a tile.
       function sendMediaState(session) {
         if (session.dcCtrl?.readyState !== 'open') return;
-        try { session.dcCtrl.send(JSON.stringify({ type: 'media-state', active: !!state.localStream })); } catch (_) {}
+        try { session.dcCtrl.send(encodeCtrlFrame({ type: 'media-state', active: !!state.localStream })); } catch (_) {}
       }
 
       function syncRemoteTile(session) {
@@ -1670,7 +1635,10 @@ import {
             session.tileMuted = tile.dataset.userMuted;
             removeVideoTile(id);
           }
-        } else if (!video.muted && !tile) {
+        } else if (!tile && (session.remoteMediaActive === true || !video.muted)) {
+          // After simultaneous offers, rollback can leave a receiving track
+          // muted without another unmute event. Only legacy peers without
+          // media-state need unmute as evidence that publishing started.
           upsertVideoTile(id, stream, getRemoteTileLabel(session), false);
         }
       }
@@ -2166,7 +2134,7 @@ import {
             session.renegotiationPending = true;
             return;
           }
-          session.dcCtrl.send(JSON.stringify({
+          session.dcCtrl.send(encodeCtrlFrame({
             type: 'renegotiate-offer',
             sdp: finalOutboundSdp(pc.localDescription.sdp)
           }));
@@ -2219,7 +2187,7 @@ import {
             session.renegotiationPending = true;
             return;
           }
-          session.dcCtrl.send(JSON.stringify({
+          session.dcCtrl.send(encodeCtrlFrame({
             type: 'renegotiate-answer',
             sdp: finalOutboundSdp(pc.localDescription.sdp)
           }));
@@ -2437,23 +2405,20 @@ import {
           // (no second setupCtrlChannel run) must still get a heartbeat —
           // any ctrl traffic on the live binding re-arms it if missing.
           if (!session.pingTimer) armCtrlHeartbeat(session);
-          if (typeof ev.data !== 'string' || ev.data.length > MAX_SIGNAL_FRAME_CHARS) return;
-          let msg;
-          try { msg = JSON.parse(ev.data); } catch (_) { return; }
-          if (!msg || typeof msg.type !== 'string') return;
+          const msg = decodeCtrlFrame(ev.data, { direct: !session.bridge });
+          if (!msg) return;
           if (!session.bridge && state.peerBridge?.handle(session.remotePeerId, msg)) return;
-          if (msg.sdp !== undefined && !validSdp(msg.sdp)) return;
           if (msg.type === 'dc-ping') {
             // Heartbeat reply ONLY (nothing else): the requester's liveness
             // is proven by THIS exact response shape.
-            try { dc.send(JSON.stringify({ type: 'dc-pong' })); } catch (_) {}
+            try { dc.send(encodeCtrlFrame({ type: 'dc-pong' })); } catch (_) {}
             return;
           }
           if (msg.type === 'dc-pong') {
             session.lastPong = Date.now();
             return;
           }
-          if (msg.type === 'media-state' && typeof msg.active === 'boolean') {
+          if (msg.type === 'media-state') {
             session.remoteMediaActive = msg.active;
             syncRemoteTile(session);
             return;
@@ -2553,15 +2518,13 @@ import {
             handleChatHistoryBatch(session, msg);
           } else if (msg.type === 'voice-state') {
             session.voiceCapable = true;
-            session.remoteVoiceState = msg.state === 'live' || msg.state === 'muted' ? msg.state : 'off';
+            session.remoteVoiceState = msg.state;
             updateVoiceUI();
             maybeInitVoice(session);
           } else if (msg.type === 'voice-offer') {
             handleVoiceOffer(session, msg);
           } else if (msg.type === 'voice-answer') {
             handleVoiceAnswer(session, msg);
-          } else if (msg.type === 'voice-ice') {
-            // voice uses full pre-gathered SDP; stray voice-ice is ignored
           } else if (msg.type === 'voice-stop') {
             teardownVoicePeer(session);
             session.remoteVoiceState = 'off';
@@ -2598,7 +2561,7 @@ import {
               // usable key; anything else leaves the sender to its timeout.
               if (session.fileAckCapable && Number.isInteger(seq) && seq >= 1 && seq <= 0xffffffff &&
                 session.dcCtrl && session.dcCtrl.readyState === 'open') {
-                try { session.dcCtrl.send(JSON.stringify({ type: 'file-reject', seq })); } catch (_) {}
+                try { session.dcCtrl.send(encodeCtrlFrame({ type: 'file-reject', seq })); } catch (_) {}
               }
               return;
             }
@@ -2609,7 +2572,7 @@ import {
               // on this seq, never a silent drop that stalls it to timeout.
               const rejectChat = () => {
                 if (session.fileAckCapable && session.dcCtrl && session.dcCtrl.readyState === 'open') {
-                  try { session.dcCtrl.send(JSON.stringify({ type: 'file-reject', seq })); } catch (_) {}
+                  try { session.dcCtrl.send(encodeCtrlFrame({ type: 'file-reject', seq })); } catch (_) {}
                 }
               };
               if (session.chatCapable !== true) { rejectChat(); return; }
@@ -2657,7 +2620,7 @@ import {
             // the sender before any binary can arrive; a capable sender
             // holds its chunks until now.
             if (session.fileAckCapable && session.dcCtrl && session.dcCtrl.readyState === 'open') {
-              try { session.dcCtrl.send(JSON.stringify({ type: 'file-accept', seq })); } catch (_) {}
+              try { session.dcCtrl.send(encodeCtrlFrame({ type: 'file-accept', seq })); } catch (_) {}
             }
           } else if (msg.type === 'file-accept' || msg.type === 'file-reject' || msg.type === 'file-done-ack') {
             // Replies update the persistent receipt first, then resolve only
@@ -2759,7 +2722,7 @@ import {
             return;
           }
           if (!last) { session.lastPong = Date.now(); } // first tick: baseline before any pong
-          try { session.dcCtrl.send(JSON.stringify({ type: 'dc-ping' })); } catch (_) {}
+          try { session.dcCtrl.send(encodeCtrlFrame({ type: 'dc-ping' })); } catch (_) {}
         }, CTRL_PING_INTERVAL_MS);
       }
 
@@ -2811,14 +2774,14 @@ import {
           const device = localDeviceInfo();
           device.ua = sanitizeUserAgent(navigator.userAgent || '') || undefined;
           device.capabilities = [...(state.mode === 'push' || state.mode === 'file' ? [VIEWER_QUALITY_CAPABILITY] : []), CHAT_CAPABILITY, VOICE_CAPABILITY];
-          session.dcCtrl.send(JSON.stringify({ type: 'device-info', device }));
+          session.dcCtrl.send(encodeCtrlFrame({ type: 'device-info', device }));
           session.deviceSent = true;
           return true;
         } catch (_) { session.deviceSent = false; return false; }
       }
       function sendDeviceInfoSyncRequest(session) {
         if (!session || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
-        try { session.dcCtrl.send(JSON.stringify({ type: 'device-info-request' })); } catch (_) {}
+        try { session.dcCtrl.send(encodeCtrlFrame({ type: 'device-info-request' })); } catch (_) {}
       }
       function sendDeviceInfoSyncRequestReply(session) {
         // A request can arrive before this side's own open-edge announce (or
@@ -2854,7 +2817,7 @@ import {
           }
         }
         renderReceiverMonitors();
-        try { session.dcCtrl.send(JSON.stringify({ type: 'device-info-ack' })); } catch (_) {}
+        try { session.dcCtrl.send(encodeCtrlFrame({ type: 'device-info-ack' })); } catch (_) {}
         maybeFinishDeviceInfoSync(session);
       }
       function handleDeviceInfoAck(session) {
@@ -2972,11 +2935,11 @@ import {
       function sendDisplayName(session) {
         if (!session || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
         const rev = session.localDisplayNameRev || 0;
-        try { session.dcCtrl.send(JSON.stringify({ type: 'display-name', name: state.displayName || '', rev })); } catch (_) {}
+        try { session.dcCtrl.send(encodeCtrlFrame({ type: 'display-name', name: state.displayName || '', rev })); } catch (_) {}
       }
       function sendDisplayNameSyncRequest(session) {
         if (!session || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
-        try { session.dcCtrl.send(JSON.stringify({ type: 'display-name-request' })); } catch (_) {}
+        try { session.dcCtrl.send(encodeCtrlFrame({ type: 'display-name-request' })); } catch (_) {}
       }
       function sendDisplayNameSyncRequestReply(session) {
         sendDisplayName(session);
@@ -3008,7 +2971,7 @@ import {
         renderConversationIdentity();
         if (state.mode === 'push' || state.mode === 'file') renderReceiverMonitors();
         try {
-          session.dcCtrl.send(JSON.stringify({ type: 'display-name-ack', rev: rev !== null ? rev : (session.remoteDisplayNameRev || 0) }));
+          session.dcCtrl.send(encodeCtrlFrame({ type: 'display-name-ack', rev: rev !== null ? rev : (session.remoteDisplayNameRev || 0) }));
         } catch (_) {}
         maybeFinishDisplayNameSync(session);
       }
@@ -3035,7 +2998,7 @@ import {
       // true when at least one channel accepted the message and a short
       // flush window is warranted before closing the channels.
       function broadcastPeerLeave() {
-        const payload = JSON.stringify({ type: 'peer-leave' });
+        const payload = encodeCtrlFrame({ type: 'peer-leave' });
         const sent = new Set();
         state.peers.forEach((session) => {
           if (!session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
@@ -3206,7 +3169,7 @@ import {
           || fpc.connectionState === 'disconnected') return false;
         if (!fpc.localDescription || fpc.localDescription.type !== 'offer') return false;
         try {
-          session.dcCtrl.send(JSON.stringify({
+          session.dcCtrl.send(encodeCtrlFrame({
             type: 'file-pc-offer', sdp: fpc.localDescription.sdp, sup: FILE_ACCEPT_SUP,
           }));
           st.reofferSent = true;
@@ -3223,7 +3186,7 @@ import {
         st.requested = true;
         st.fpc = session.filePc;
         try {
-          session.dcCtrl.send(JSON.stringify({ type: 'file-pc-reinit' }));
+          session.dcCtrl.send(encodeCtrlFrame({ type: 'file-pc-reinit' }));
           return true;
         } catch (_) {
           st.requested = false;
@@ -3327,7 +3290,7 @@ import {
         fpc.addEventListener('icecandidate', (ev) => {
           if (!isCurrentPeerSession(session) || session.filePc !== fpc) return;
           if (ev.candidate && session.dcCtrl && session.dcCtrl.readyState === 'open') {
-            session.dcCtrl.send(JSON.stringify({
+            session.dcCtrl.send(encodeCtrlFrame({
               type: 'file-pc-ice',
               candidate: ev.candidate
             }));
@@ -3357,7 +3320,7 @@ import {
             await fpc.setLocalDescription(offer);
             if (!isCurrentPeerSession(session) || session.filePc !== fpc) return;
             if (session.dcCtrl && session.dcCtrl.readyState === 'open') {
-              session.dcCtrl.send(JSON.stringify({
+              session.dcCtrl.send(encodeCtrlFrame({
                 type: 'file-pc-offer',
                 sdp: fpc.localDescription.sdp,
                 sup: FILE_ACCEPT_SUP
@@ -3378,10 +3341,6 @@ import {
       }
 
       function queueFileIceCandidate(session, candidate) {
-        if (!candidate || typeof candidate.candidate !== 'string' || candidate.candidate.length > TRICKLE_MAX_CAND_CHARS ||
-            (candidate.sdpMid != null && (typeof candidate.sdpMid !== 'string' || candidate.sdpMid.length > 64)) ||
-            (candidate.sdpMLineIndex != null && (!Number.isInteger(candidate.sdpMLineIndex) || candidate.sdpMLineIndex < 0 || candidate.sdpMLineIndex > 65535)) ||
-            (candidate.usernameFragment != null && (typeof candidate.usernameFragment !== 'string' || candidate.usernameFragment.length > 256))) return;
         const fpc = session.filePc;
         if (!fpc?.remoteDescription && session.fileIceQueue?.length >= TRICKLE_MAX_CANDS) return;
         const { candidate: line, sdpMid, sdpMLineIndex, usernameFragment } = candidate;
@@ -3433,7 +3392,7 @@ import {
           await fpc.setLocalDescription(answer);
           if (!isCurrentPeerSession(session) || session.filePc !== fpc) return;
           if (session.dcCtrl && session.dcCtrl.readyState === 'open') {
-            session.dcCtrl.send(JSON.stringify({
+            session.dcCtrl.send(encodeCtrlFrame({
               type: 'file-pc-answer',
               sdp: fpc.localDescription.sdp,
               ...(session.fileAckCapable ? { sup: FILE_ACCEPT_SUP } : {})
@@ -3648,7 +3607,7 @@ import {
         if (!tObj || tObj.ackSent) return;
         tObj.ackSent = true;
         if (!session || !session.fileAckCapable || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
-        try { session.dcCtrl.send(JSON.stringify({ type: 'file-done-ack', seq: tObj.seq })); } catch (_) {}
+        try { session.dcCtrl.send(encodeCtrlFrame({ type: 'file-done-ack', seq: tObj.seq })); } catch (_) {}
       }
 
       // Free a completed historical receive ONLY after its durable bytes row
@@ -3946,7 +3905,7 @@ import {
         }
 
         tObj.startedAt = performance.now();
-        const metaMsg = JSON.stringify({
+        const metaMsg = encodeCtrlFrame({
           type: 'file-meta',
           seq: tObj.seq,
           id: tObj.id,
@@ -3956,7 +3915,7 @@ import {
           totalChunks: tObj.totalChunks,
           ...(tObj.chat ? { chat: true, aid: tObj.chatAid || '', caption: tObj.chatCaption, senderName: tObj.chatSenderName || '', ts: tObj.chatTs || Date.now(), ...(tObj.chatReplyTo ? { replyTo: tObj.chatReplyTo } : {}) } : {})
         });
-        const abortMsg = JSON.stringify({ type: 'file-abort', seq: tObj.seq, id: tObj.id });
+        const abortMsg = encodeCtrlFrame({ type: 'file-abort', seq: tObj.seq, id: tObj.id });
 
         // Per-recipient state rides on the ready records (no per-chunk state):
         // `failed` latches the first time a lane stops or throws for that
@@ -4130,7 +4089,7 @@ import {
           tObj.confirming = true;
           scheduleTransferProgress(tObj);
         }
-        const doneMsg = JSON.stringify({ type: 'file-done', seq: tObj.seq, id: tObj.id });
+        const doneMsg = encodeCtrlFrame({ type: 'file-done', seq: tObj.seq, id: tObj.id });
         ready.forEach((r) => {
           if (r.failed) return;
           // Advance the receipt to its completion stage before dispatching
@@ -4260,7 +4219,7 @@ import {
       function sendChatHello(session, resumed = false) {
         if (!session || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
         try {
-          session.dcCtrl.send(JSON.stringify({
+          session.dcCtrl.send(encodeCtrlFrame({
             type: 'chat-hello', voice: true,
             ...(!state.chatLoadStatusId && session.everOpenedCtrl ? { readSync: 1 } : {}),
             ...(resumed ? { resumed: true } : {}),
@@ -4271,7 +4230,7 @@ import {
       function sendVoiceState(session) {
         if (!session || !session.dcCtrl || session.dcCtrl.readyState !== 'open' || session.voiceCapable !== true) return;
         try {
-          session.dcCtrl.send(JSON.stringify({
+          session.dcCtrl.send(encodeCtrlFrame({
             type: 'voice-state',
             state: state.voiceJoined ? (state.voiceMuted ? 'muted' : 'live') : 'off',
           }));
@@ -5351,12 +5310,7 @@ import {
       function handleChatMessage(session, msg) {
         try {
           if (!session || !msg || !isCurrentPeerSession(session)) return;
-          if (msg.v !== 1 || msg.kind !== 'text') return;
-          if (typeof msg.id !== 'string' || !msg.id || msg.id.length > 80) return;
           if (msg.from !== session.remotePeerId || msg.from === state.peerId) return;
-          if (typeof msg.text !== 'string' || Array.from(msg.text).length > CHAT_TEXT_MAX_CODEPOINTS) return;
-          if (typeof msg.name !== 'string' || Array.from(msg.name).length > CHAT_NAME_MAX_CODEPOINTS) return;
-          if (!Number.isSafeInteger(msg.ts) || msg.ts <= 0) return;
           const rec = {
             id: msg.id, from: msg.from, fromShort: chatPeerShort(msg.from),
             name: sanitizeChatName(msg.name), text: sanitizeChatText(msg.text),
@@ -5368,7 +5322,7 @@ import {
           // own messages were rejected above). Pure control traffic: no
           // record, badge, divider or unread state is created by this frame.
           if (session.dcCtrl && session.dcCtrl.readyState === 'open') {
-            try { session.dcCtrl.send(JSON.stringify({ type: 'chat-delivery-ack', v: 1, id: msg.id })); } catch (_) {}
+            try { session.dcCtrl.send(encodeCtrlFrame({ type: 'chat-delivery-ack', v: 1, id: msg.id })); } catch (_) {}
           }
         } catch (_) {}
       }
@@ -5391,7 +5345,7 @@ import {
           if (rec.pendingReaders?.includes(session.remotePeerId)) ids.push(rec.id);
         }
         if (ids.length) {
-          try { session.dcCtrl.send(JSON.stringify({ type: 'chat-read-request', v: 1, ids })); }
+          try { session.dcCtrl.send(encodeCtrlFrame({ type: 'chat-read-request', v: 1, ids })); }
           catch (_) { return; }
         }
         session.readSyncRequested = true;
@@ -5399,12 +5353,11 @@ import {
       function sendChatReadAck(rec) {
         const session = state.peers.get(rec.from);
         if (!chatEnhancementFrameCurrent(session) || session.dcCtrl?.readyState !== 'open') return;
-        try { session.dcCtrl.send(JSON.stringify({ type: 'chat-read-ack', v: 1, id: rec.id })); } catch (_) {}
+        try { session.dcCtrl.send(encodeCtrlFrame({ type: 'chat-read-ack', v: 1, id: rec.id })); } catch (_) {}
       }
       function handleChatReadRequest(session, msg) {
-        if (!chatEnhancementFrameCurrent(session) || msg.v !== 1 || !Array.isArray(msg.ids) ||
-            !msg.ids.length || msg.ids.length > CHAT_RETENTION_MAX_RECORDS) return;
-        const ids = new Set(msg.ids.filter((id) => typeof id === 'string' && id.length <= 80));
+        if (!chatEnhancementFrameCurrent(session)) return;
+        const ids = new Set(msg.ids);
         for (const rec of state.chatRecords) {
           if (rec.readReceipt === 'read' && rec.from === session.remotePeerId && ids.has(rec.id)) sendChatReadAck(rec);
         }
@@ -5487,7 +5440,6 @@ import {
       // re-broadcasts them, so history cannot loop around the room.
       function handleChatSyncRequest(session, msg) {
         try {
-          if (!session || !msg || msg.v !== 1 || typeof msg.rid !== 'string' || msg.rid.length !== 32) return;
           if (!isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
           // The requester's cursor: known record ids + local exclusions (each
           // bounded) so a donor only offers what the requester is missing.
@@ -5515,7 +5467,7 @@ import {
           }
           const ctx = state.chatRoomCtx;
           if (!ctx) { // nothing retained (fresh profile): an explicit empty offer
-            try { session.dcCtrl.send(JSON.stringify({ type: 'chat-sync-offer', rid: msg.rid, count: 0 })); } catch (_) {}
+            try { session.dcCtrl.send(encodeCtrlFrame({ type: 'chat-sync-offer', rid: msg.rid, count: 0 })); } catch (_) {}
             return;
           }
           // Lock ONCE for the read; the offer send happens after the lock
@@ -5549,7 +5501,7 @@ import {
                 return !known.has(r.id);
               }).length
               : 0;
-            try { session.dcCtrl.send(JSON.stringify({ type: 'chat-sync-offer', rid: msg.rid, count })); } catch (_) {}
+            try { session.dcCtrl.send(encodeCtrlFrame({ type: 'chat-sync-offer', rid: msg.rid, count })); } catch (_) {}
           }).catch(() => {});
         } catch (_) {}
       }
@@ -5567,7 +5519,6 @@ import {
       }
       function handleChatSyncPull(session, msg) {
         try {
-          if (!session || !msg || msg.v !== 1 || typeof msg.rid !== 'string' || msg.rid.length !== 32) return;
           if (!isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
           const ctx = state.chatRoomCtx;
           if (!ctx) return;
@@ -5685,13 +5636,13 @@ import {
             // watchdog — an explicit empty done frame settles it instantly.
             if (!batches.length && !fileRecs.length) {
               if (state.chatSyncOut.get(sessionKey) !== replay) return;
-              try { session.dcCtrl.send(JSON.stringify({ type: 'chat-history', rid: msg.rid, batch: [], done: true })); } catch (_) {}
+              try { session.dcCtrl.send(encodeCtrlFrame({ type: 'chat-history', rid: msg.rid, batch: [], done: true })); } catch (_) {}
               return;
             }
             for (let i = 0; i < batches.length; i++) {
               if (!isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open'
                 || state.chatSyncOut.get(sessionKey) !== replay) return;
-              session.dcCtrl.send(JSON.stringify({ type: 'chat-history', rid: msg.rid, batch: batches[i], done: i === batches.length - 1 && fileRecs.length === 0 }));
+              session.dcCtrl.send(encodeCtrlFrame({ type: 'chat-history', rid: msg.rid, batch: batches[i], done: i === batches.length - 1 && fileRecs.length === 0 }));
             }
             for (const fr of fileRecs) {
               if (state.chatSyncOut.get(sessionKey) !== replay) return;
@@ -5700,7 +5651,7 @@ import {
             }
             if (fileRecs.length && isCurrentPeerSession(session) && session.dcCtrl && session.dcCtrl.readyState === 'open'
               && state.chatSyncOut.get(sessionKey) === replay) {
-              try { session.dcCtrl.send(JSON.stringify({ type: 'chat-history', rid: msg.rid, batch: [], done: true })); } catch (_) {}
+              try { session.dcCtrl.send(encodeCtrlFrame({ type: 'chat-history', rid: msg.rid, batch: [], done: true })); } catch (_) {}
             }
           }).finally(() => { if (state.chatSyncOut.get(sessionKey) === replay) state.chatSyncOut.delete(sessionKey); }).catch(() => {});
         } catch (_) {}
@@ -5712,7 +5663,7 @@ import {
           // Only the donor's CURRENT live session may replay: a stale or
           // rebound ctrl channel must not push history into this member.
           if (!isCurrentPeerSession(session) || !session.dcCtrl || session.dcCtrl.readyState !== 'open') return;
-          if (!Array.isArray(msg.batch) || msg.batch.length > CHAT_SYNC_BATCH_MAX_RECORDS || syncIn.doneReceived) return;
+          if (syncIn.doneReceived) return;
           const batchBytes = new TextEncoder().encode(JSON.stringify(msg.batch)).length;
           if (batchBytes > CHAT_SYNC_BATCH_MAX_BYTES + CHAT_SYNC_BATCH_MAX_RECORDS + 2 ||
               syncIn.recordCount + msg.batch.length > CHAT_SYNC_MAX_RECORDS ||
@@ -5724,7 +5675,7 @@ import {
           // records per batch, and the live set stays capped by the same
           // retention ceiling appendChatRecord already enforces.
           let batchPersisted = false;
-          for (const raw of msg.batch.slice(0, CHAT_SYNC_BATCH_MAX_RECORDS)) {
+          for (const raw of msg.batch) {
             const rec = sanitizeStoredChatRecord(raw, false);
             if (!rec || syncIn.seen.has(rec.id)) continue;
             // Failover retry: accept cards for the wanted aids and any
@@ -5850,7 +5801,7 @@ import {
             resolve(false);
           }, CHAT_SYNC_CANCEL_ACK_MS);
           try {
-            se.dcCtrl.send(JSON.stringify({ type: 'chat-sync-cancel', rid }));
+            se.dcCtrl.send(encodeCtrlFrame({ type: 'chat-sync-cancel', rid }));
           } catch (_) {
             clearTimeout(entry.timer);
             if (state.chatSyncCancelAcks.get(rid) === entry) state.chatSyncCancelAcks.delete(rid);
@@ -5868,7 +5819,7 @@ import {
           if (!replay.session.dcCtrl || replay.session.dcCtrl !== session.dcCtrl) return;
           if (state.chatSyncOut.get(session.remotePeerId) !== replay) return;
           state.chatSyncOut.delete(session.remotePeerId);
-          try { session.dcCtrl.send(JSON.stringify({ type: 'chat-sync-cancel-ack', rid: msg.rid })); } catch (_) {}
+          try { session.dcCtrl.send(encodeCtrlFrame({ type: 'chat-sync-cancel-ack', rid: msg.rid })); } catch (_) {}
         } catch (_) {}
       }
       function abortChatSyncCancelWaits() {
@@ -6180,7 +6131,7 @@ import {
         };
         state.chatSyncIn.timer = setTimeout(() => pickChatSyncDonor(), CHAT_SYNC_OFFER_WINDOW_MS);
         for (const se of openCtrlSessions()) {
-          try { se.dcCtrl.send(JSON.stringify({ type: 'chat-sync-request', v: 1, rid, known, knownAids, wantAids: wantAids ? Array.from(wantAids) : undefined })); } catch (_) {}
+          try { se.dcCtrl.send(encodeCtrlFrame({ type: 'chat-sync-request', v: 1, rid, known, knownAids, wantAids: wantAids ? Array.from(wantAids) : undefined })); } catch (_) {}
         }
       }
       function pickChatSyncDonor() {
@@ -6252,7 +6203,7 @@ import {
         // accepted record, every arriving chunk and every donor-side settle
         // (done/failed/abort) re-arms it. Large transfers keep re-arming by
         // streaming, so genuinely progressing replays are never cut off.
-        try { se.dcCtrl.send(JSON.stringify({ type: 'chat-sync-pull', v: 1, rid: syncIn.rid, known: syncIn.known, knownAids: syncIn.knownAids, wantAids: syncIn.wantAids ? Array.from(syncIn.wantAids) : undefined })); } catch (_) {}
+        try { se.dcCtrl.send(encodeCtrlFrame({ type: 'chat-sync-pull', v: 1, rid: syncIn.rid, known: syncIn.known, knownAids: syncIn.knownAids, wantAids: syncIn.wantAids ? Array.from(syncIn.wantAids) : undefined })); } catch (_) {}
         armChatSyncSilence(syncIn);
       }
       // Progress-aware replay watchdog. Fires only when the CURRENT donor
@@ -6357,7 +6308,7 @@ import {
         const myEpoch = state.roomEpoch;
         if (tObj.failed || !tObj.histBlob || state.transfers.get(tObj.id) !== tObj) return;
         const deadline = Date.now() + 5 * 60 * 1000;
-        const metaMsg = JSON.stringify({
+        const metaMsg = encodeCtrlFrame({
           type: 'file-meta', seq: tObj.seq, id: tObj.id,
           name: tObj.name, size: tObj.size, mime: tObj.mime, totalChunks: tObj.totalChunks,
           chat: true, hist: true, aid: tObj.histAid,
@@ -6423,7 +6374,7 @@ import {
             return;
           }
           if (!lanes.length) {
-            try { if (session.dcCtrl.readyState === 'open') session.dcCtrl.send(JSON.stringify({ type: 'file-abort', seq: tObj.seq, id: tObj.id })); } catch (_) {}
+            try { if (session.dcCtrl.readyState === 'open') session.dcCtrl.send(encodeCtrlFrame({ type: 'file-abort', seq: tObj.seq, id: tObj.id })); } catch (_) {}
             deleteFileReceipt(session, tObj.seq, receipt);
             state.transfers.delete(tObj.id);
             return;
@@ -6475,7 +6426,7 @@ import {
         }
         if (tObj.failed || interrupted || Date.now() >= deadline || myEpoch !== state.roomEpoch || !isCurrentPeerSession(session)
           || !session.dcCtrl || session.dcCtrl.readyState !== 'open') {
-          try { if (session.dcCtrl && session.dcCtrl.readyState === 'open') session.dcCtrl.send(JSON.stringify({ type: 'file-abort', seq: tObj.seq, id: tObj.id })); } catch (_) {}
+          try { if (session.dcCtrl && session.dcCtrl.readyState === 'open') session.dcCtrl.send(encodeCtrlFrame({ type: 'file-abort', seq: tObj.seq, id: tObj.id })); } catch (_) {}
           tObj.failed = true;
           deleteFileReceipt(session, tObj.seq, receipt);
           state.transfers.delete(tObj.id);
@@ -6496,7 +6447,7 @@ import {
         // for a large retained attachment. The replay deadline still bounds it.
         const donePromise = receipt.confirmed ? Promise.resolve(true)
           : installFileWaiter(session, receipt, Math.max(1, deadline - Date.now()));
-        try { session.dcCtrl.send(JSON.stringify({ type: 'file-done', seq: tObj.seq, id: tObj.id })); } catch (_) { cancelFileReceipt(session, receipt); }
+        try { session.dcCtrl.send(encodeCtrlFrame({ type: 'file-done', seq: tObj.seq, id: tObj.id })); } catch (_) { cancelFileReceipt(session, receipt); }
         const doneOk = await donePromise;
         deleteFileReceipt(session, tObj.seq, receipt);
         state.transfers.delete(tObj.id);
@@ -6505,7 +6456,7 @@ import {
           tObj.done = true;
           renderTransfers();
         } else {
-          try { if (session.dcCtrl && session.dcCtrl.readyState === 'open') session.dcCtrl.send(JSON.stringify({ type: 'file-abort', seq: tObj.seq, id: tObj.id })); } catch (_) {}
+          try { if (session.dcCtrl && session.dcCtrl.readyState === 'open') session.dcCtrl.send(encodeCtrlFrame({ type: 'file-abort', seq: tObj.seq, id: tObj.id })); } catch (_) {}
           tObj.failed = true;
           renderTransfers();
         }
@@ -6570,7 +6521,7 @@ import {
         if (dialog.open && dialog.dataset.recordId === rec.id) renderReceiptDetails(rec);
       }
       function handleChatReceipt(session, msg) {
-        if (!chatEnhancementFrameCurrent(session) || msg.v !== 1 || typeof msg.id !== 'string' || msg.id.length > 80) return;
+        if (!chatEnhancementFrameCurrent(session)) return;
         const rec = chatRecordById(msg.id);
         const id = session.remotePeerId;
         if (!rec?.pendingReaders?.includes(id) || !chatReceiptEligible(rec)) return;
@@ -6690,7 +6641,7 @@ import {
         if (!applyChatReaction(rec, emoji, selfId, op)) return false;
         refreshChatReactionsNode(rec);
         persistChatRecordForSend();
-        const payload = JSON.stringify({
+        const payload = encodeCtrlFrame({
           type: 'chat-reaction', v: 1, from: selfId, id: rec.id, emoji, op,
         });
         for (const se of openCtrlSessions()) {
@@ -6701,11 +6652,8 @@ import {
       function handleChatReaction(session, msg) {
         try {
           if (!chatEnhancementFrameCurrent(session)) return;
-          if (!msg || msg.v !== 1) return;
           if (msg.from !== session.remotePeerId || msg.from === state.peerId) return;
-          if (typeof msg.id !== 'string' || !msg.id || msg.id.length > 80) return;
-          if (typeof msg.emoji !== 'string' || !CHAT_REACTION_EMOJI_SET.has(msg.emoji)) return;
-          if (msg.op !== 'add' && msg.op !== 'remove') return;
+          if (!CHAT_REACTION_EMOJI_SET.has(msg.emoji)) return;
           const rec = state.chatRecords.find((r) => r && r.id === msg.id);
           if (!rec) return;
           if (!applyChatReaction(rec, msg.emoji, msg.from, msg.op)) return;
@@ -6886,7 +6834,7 @@ import {
         if (state.roomUi.chatPinnedId === rec.id) applyChatPinnedUI();
         persistChatRecordForSend();
         stopChatTypingOutgoing();
-        const payload = JSON.stringify({
+        const payload = encodeCtrlFrame({
           type: 'chat-edit', v: 1, from: state.peerId, id: rec.id, text, ts,
         });
         for (const se of openCtrlSessions()) {
@@ -6905,11 +6853,7 @@ import {
       function handleChatEdit(session, msg) {
         try {
           if (!chatEnhancementFrameCurrent(session)) return;
-          if (!msg || msg.v !== 1) return;
           if (msg.from !== session.remotePeerId || msg.from === state.peerId) return;
-          if (typeof msg.id !== 'string' || !msg.id || msg.id.length > 80) return;
-          if (typeof msg.text !== 'string' || Array.from(msg.text).length > CHAT_TEXT_MAX_CODEPOINTS) return;
-          if (!Number.isSafeInteger(msg.ts) || msg.ts <= 0) return;
           const text = sanitizeChatText(msg.text);
           if (!text) return;
           const rec = state.chatRecords.find((r) => r && r.id === msg.id);
@@ -7102,7 +7046,7 @@ import {
         el.classList.remove('hidden');
       }
       function broadcastChatTyping(on) {
-        const payload = JSON.stringify({
+        const payload = encodeCtrlFrame({
           type: 'chat-typing', v: 1, from: state.peerId, on: !!on,
         });
         for (const se of openCtrlSessions()) {
@@ -7146,9 +7090,7 @@ import {
       function handleChatTyping(session, msg) {
         try {
           if (!chatEnhancementFrameCurrent(session)) return;
-          if (!msg || msg.v !== 1) return;
           if (msg.from !== session.remotePeerId || msg.from === state.peerId) return;
-          if (typeof msg.on !== 'boolean') return;
           const peerId = session.remotePeerId;
           const map = state.roomUi.typingPeers;
           if (!(map instanceof Map)) return;
@@ -7318,7 +7260,7 @@ import {
       }
       function fanOutChatRecord(rec) {
         const sentTo = [];
-        const payload = JSON.stringify({
+        const payload = encodeCtrlFrame({
           type: 'chat-message', v: 1, id: rec.id, from: state.peerId,
           name: rec.name || '', text: rec.text || '', ts: rec.ts, kind: rec.kind,
           file: rec.file ? { name: rec.file.name, size: rec.file.size, mime: rec.file.mime } : null,
@@ -8735,7 +8677,7 @@ import {
             await waitVoiceIceComplete(vpc);
             if (!isCurrentPeerSession(session) || session.voicePc !== vpc || !bothVoiceOptedIn(session)) return;
             if (session.dcCtrl && session.dcCtrl.readyState === 'open') {
-              session.dcCtrl.send(JSON.stringify({ type: 'voice-offer', attemptId: session.voiceAttemptId, sdp: vpc.localDescription.sdp }));
+              session.dcCtrl.send(encodeCtrlFrame({ type: 'voice-offer', attemptId: session.voiceAttemptId, sdp: vpc.localDescription.sdp }));
             }
           } catch (_) {}
         }
@@ -8784,7 +8726,7 @@ import {
           await waitVoiceIceComplete(vpc);
           if (!isCurrentPeerSession(session) || session.voicePc !== vpc || !bothVoiceOptedIn(session)) return;
           if (session.dcCtrl && session.dcCtrl.readyState === 'open') {
-            session.dcCtrl.send(JSON.stringify({ type: 'voice-answer', attemptId, sdp: vpc.localDescription.sdp }));
+            session.dcCtrl.send(encodeCtrlFrame({ type: 'voice-answer', attemptId, sdp: vpc.localDescription.sdp }));
           }
         } catch (_) {}
       }
@@ -8896,7 +8838,7 @@ import {
         state.peers.forEach((se) => {
           teardownVoicePeer(se);
           if (announce && wasJoined && se.dcCtrl && se.dcCtrl.readyState === 'open') {
-            try { se.dcCtrl.send(JSON.stringify({ type: 'voice-stop' })); } catch (_) {}
+            try { se.dcCtrl.send(encodeCtrlFrame({ type: 'voice-stop' })); } catch (_) {}
           }
           // Preserve remoteVoiceState across our own leave (rejoin reuses it).
         });
@@ -10512,7 +10454,7 @@ import {
             if (st.cands.length >= TRICKLE_MAX_CANDS) return;
             const cand = ev.candidate.toJSON();
             if (typeof cand.candidate !== 'string' || !cand.candidate ||
-                cand.candidate.length > TRICKLE_MAX_CAND_CHARS) return;
+                cand.candidate.length > MAX_CANDIDATE_CHARS) return;
             // Budget each record once: ~2x its JSON UTF-8 bytes + separator
             // (JSON-in-JSON escaping headroom). Never rewrite earlier records:
             // the accepted list stays a stable monotonic prefix.
@@ -10614,7 +10556,7 @@ import {
         for (let i = st.remoteCandidates.length; i < candidates.length; i++) {
           const c = candidates[i];
           if (!c || typeof c.candidate !== 'string' || !c.candidate ||
-              c.candidate.length > TRICKLE_MAX_CAND_CHARS) return;
+              c.candidate.length > MAX_CANDIDATE_CHARS) return;
           if (c.sdpMid != null && (typeof c.sdpMid !== 'string' || c.sdpMid.length > 8)) return;
           if (c.sdpMLineIndex != null && (!Number.isInteger(c.sdpMLineIndex) ||
               c.sdpMLineIndex < 0 || c.sdpMLineIndex > 63)) return;
@@ -11590,25 +11532,6 @@ import {
         if (m === 'view') renderViewQualityControls();
       }
 
-      function buildShareUrls(roomId) {
-        // Invite links must never carry the internal ?embed=1 flag: a shared
-        // link opens a normal page, not a shell frame.
-        const shareUrl = new URL(window.location.href);
-        shareUrl.searchParams.delete(SHELL_EMBED_PARAM);
-        shareUrl.hash = '';
-        const base = shareUrl.href;
-        const signalSuffix = state.signalMethod && state.signalMethod !== 'tracker'
-          ? `&signal=${encodeURIComponent(state.signalMethod)}`
-          : '';
-        return {
-          obs: `${base}#view=${encodeURIComponent(roomId)}&clean=1${signalSuffix}`,
-          view: `${base}#view=${encodeURIComponent(roomId)}${signalSuffix}`,
-          push: `${base}#push=${encodeURIComponent(roomId)}${signalSuffix}`,
-          // The conversation entry: the file route is the chat-first room
-          // (chat, attachments, optional media), never a separate protocol.
-          chat: `${base}#file=${encodeURIComponent(roomId)}${signalSuffix}`
-        };
-      }
 
       // ---------- conversation-first presentation (no protocol state) ----------
       // Everything here is derived from state.roomId/mode/peers and the
@@ -11642,8 +11565,8 @@ import {
         if (!entry || typeof entry !== 'object') return null;
         const roomId = normalizeRoomToken(entry.roomId);
         if (!roomId) return null;
-        const mode = entry.mode === 'push' || entry.mode === 'view' || entry.mode === 'file' ? entry.mode : 'file';
-        const signal = entry.signal === AUTO_METHOD || SIGNAL_METHODS.includes(entry.signal) ? entry.signal : 'tracker';
+        const mode = ROOM_MODES.includes(entry.mode) ? entry.mode : 'file';
+        const signal = SIGNAL_METHODS.includes(entry.signal) ? entry.signal : 'tracker';
         const ts = Number.isFinite(entry.ts) && entry.ts > 0 ? entry.ts : 0;
         // Optional `pinned` (local sidebar only, never synced): entries saved
         // before pinning existed sanitize to unpinned, so old stored lists
@@ -11881,7 +11804,7 @@ import {
         if (!roomId) { showToast(t('room.need'), 'err'); return; }
         if (savedRoomEntry(roomId)) { showToast(t('saved.duplicate'), 'warn'); return; }
         const selected = els.signalSelect.value;
-        const signal = selected === AUTO_METHOD || SIGNAL_METHODS.includes(selected) ? selected : 'tracker';
+        const signal = SIGNAL_METHODS.includes(selected) ? selected : 'tracker';
         const entry = { roomId, mode: 'file', signal, ts: Date.now() };
         let added = false;
         const stored = mutateSavedRooms((list) => {
@@ -11930,13 +11853,10 @@ import {
         if (!stored) { showToast(t('saved.storage.failed'), 'err'); return; }
         showToast(t(pinned ? 'conversation.pin.added' : 'conversation.pin.removed'), 'ok');
       }
-      function savedRoomHash(entry) {
-        return `${entry.mode}=${encodeURIComponent(entry.roomId)}&signal=${encodeURIComponent(entry.signal)}`;
-      }
       function openSavedRoom(roomId) {
         const entry = savedRoomEntry(roomId);
         if (!entry) return;
-        window.location.hash = savedRoomHash(entry);
+        window.location.hash = formatRoomHash(entry);
       }
       // Each tab runs ONE active room. Opening a saved room in a new tab is
       // therefore how several rooms stay live at once: every tab is an
@@ -11945,7 +11865,7 @@ import {
         const entry = savedRoomEntry(roomId);
         if (!entry) return;
         const base = window.location.href.split('#')[0];
-        const win = window.open(base + '#' + savedRoomHash(entry), '_blank');
+        const win = window.open(base + formatRoomHash(entry), '_blank');
         if (win) { try { win.opener = null; } catch (_) {} }
         else showToast(t('saved.popupBlocked'), 'err');
       }
@@ -11984,9 +11904,9 @@ import {
       function shellActive() { return !embedMode && !!els.roomFrameHost; }
       // Normal rooms (file/push/view) are shell-managed; OBS clean stays a
       // direct standalone page with its own session.
-      function shellRoute(mode, clean) { return shellActive() && SHELL_ROOM_MODES.includes(mode) && !clean; }
+      function shellRoute(mode, clean) { return shellActive() && ROOM_MODES.includes(mode) && !clean; }
       function shellSavedRooms() {
-        return state.roomUi.recentRooms.filter((r) => SHELL_ROOM_MODES.includes(r.mode));
+        return state.roomUi.recentRooms.filter((r) => ROOM_MODES.includes(r.mode));
       }
       // Join (if offline) and make visible. Returns false when capped.
       function shellEnsureRoom(roomId) {
@@ -12012,15 +11932,12 @@ import {
       }
       function shellActionMessage(ev) {
         const data = ev.data;
-        if (!data || typeof data !== 'object' || typeof data.type !== 'string') return null;
-        // Frames may only report their own state upward; parent-only types
-        // (VISIBLE) are rejected.
-        if (![SHELL_MSG.READY, SHELL_MSG.UNREAD, SHELL_MSG.PREVIEW, SHELL_MSG.DRAFT, SHELL_MSG.LEAVE].includes(data.type)) return null;
         // Only messages from a registered room frame are trusted, and only
         // from this origin. Room identity comes from OUR registry, never from
         // the payload, so a frame can only speak for its own room.
         const room = Array.from(state.shell.rooms.values()).find((r) => r.iframe && r.iframe.contentWindow === ev.source);
-        if (!room || ev.origin !== window.location.origin) return null;
+        if (!room || ev.origin !== window.location.origin || !isRoomReport(data)) return null;
+        if (data.type === SHELL_MSG.READY && data.roomId !== room.roomId) return null;
         return { room, data };
       }
       function shellOnMessage(ev) {
@@ -12053,8 +11970,7 @@ import {
           return;
         }
         if (data.type === SHELL_MSG.UNREAD) {
-          const n = Number.isSafeInteger(data.count) && data.count > 0 ? data.count : 0;
-          room.unread = room.roomId === state.shell.visibleRoom ? 0 : n;
+          room.unread = room.roomId === state.shell.visibleRoom ? 0 : data.count;
           renderConversationList();
           return;
         }
@@ -12069,7 +11985,6 @@ import {
         if (data.type === SHELL_MSG.DRAFT) {
           // Boolean only: a non-boolean payload is malformed and ignored.
           // Drafts never touch unread, and the preview is preserved as-is.
-          if (typeof data.draft !== 'boolean') return;
           if (room.draft === data.draft) return;
           room.draft = data.draft;
           renderConversationList();
@@ -12127,7 +12042,7 @@ import {
       }
       function shellWriteOuterHash() {
         const entry = savedRoomEntry(state.shell.visibleRoom);
-        const target = entry ? '#' + savedRoomHash(entry) : window.location.pathname + window.location.search;
+        const target = entry ? formatRoomHash(entry) : window.location.pathname + window.location.search;
         // replaceState (not location.hash): switching rooms is not a
         // navigation, and must not re-enter enterMode/leaveCurrentRoom.
         try { history.replaceState(null, '', target); } catch (_) {}
@@ -12171,7 +12086,7 @@ import {
         iframe.dataset.roomId = id;
         iframe.title = shortRoomLabel(id);
         iframe.setAttribute('allow', 'camera; microphone; display-capture; autoplay; fullscreen');
-        iframe.src = `${base}?${SHELL_EMBED_PARAM}=1#${savedRoomHash(saved)}`;
+        iframe.src = `${base}?${SHELL_EMBED_PARAM}=1${formatRoomHash(saved)}`;
         const room = { roomId: id, mode: saved.mode, signal: saved.signal, iframe, live: false, unread: 0, preview: null, draft: false, leaving: false, leaveFinish: null };
         iframe.addEventListener('load', () => {
           // Theme/language live in localStorage per origin; frames read them
@@ -12284,12 +12199,12 @@ import {
         const entry = savedRoomEntry(id);
         if (!entry) {
           mutateSavedRooms((list) => [
-            { roomId: id, mode, signal: SIGNAL_METHODS.includes(signal) || signal === AUTO_METHOD ? signal : 'tracker', ts: Date.now() },
+            { roomId: id, mode, signal: SIGNAL_METHODS.includes(signal) ? signal : 'tracker', ts: Date.now() },
             ...list.filter((r) => r.roomId !== id),
           ]);
         } else {
-          const nextMode = SHELL_ROOM_MODES.includes(mode) ? mode : entry.mode;
-          const nextSignal = SIGNAL_METHODS.includes(signal) || signal === AUTO_METHOD ? signal : entry.signal;
+          const nextMode = ROOM_MODES.includes(mode) ? mode : entry.mode;
+          const nextSignal = SIGNAL_METHODS.includes(signal) ? signal : entry.signal;
           if (nextMode !== entry.mode || nextSignal !== entry.signal) {
             const keepTs = entry.ts;
             mutateSavedRooms((list) => list.map((r) => r.roomId === id
@@ -12328,9 +12243,8 @@ import {
         if (!embedFramed) return;
         if (ev.source !== window.parent || ev.origin !== window.location.origin) return;
         const data = ev.data;
-        if (!data || typeof data !== 'object' || typeof data.type !== 'string') return;
+        if (!isRoomCommand(data)) return;
         if (data.type === SHELL_MSG.VISIBLE) {
-          if (typeof data.visible !== 'boolean') return;
           const visible = data.visible;
           // Visibility only changes what this room SHOWS/PLAYS. The room stays
           // connected either way: no leave, no signaling restart.
@@ -12365,7 +12279,6 @@ import {
         if (data.type === SHELL_MSG.COVERED) {
           // Parent's mobile sidebar overlays this frame: the room is active
           // but not readable until the parent clears the cover.
-          if (typeof data.covered !== 'boolean') return;
           chatReadShellCovered = data.covered;
           scheduleChatReadRefresh();
           return;
@@ -13377,23 +13290,6 @@ import {
         return true;
       }
 
-      function parseHash() {
-        const raw = (window.location.hash || '').replace(/^#/, '');
-        if (!raw) return { mode: 'home', roomId: '', clean: false, signal: '' };
-        const params = new URLSearchParams(raw);
-        const signal = params.get('signal');
-        const normalized = signal === AUTO_METHOD || SIGNAL_METHODS.includes(signal) ? signal : '';
-        if (params.has('push')) {
-          return { mode: 'push', roomId: normalizeRoomToken(params.get('push')) || generateMnemonicToken(10), clean: false, signal: normalized };
-        }
-        if (params.has('view')) {
-          return { mode: 'view', roomId: normalizeRoomToken(params.get('view')), clean: params.get('clean') === '1', signal: normalized };
-        }
-        if (params.has('file')) {
-          return { mode: 'file', roomId: normalizeRoomToken(params.get('file')) || generateMnemonicToken(10), clean: false, signal: normalized };
-        }
-        return { mode: 'home', roomId: '', clean: false, signal: normalized };
-      }
 
       async function enterMode(mode, roomId, clean = false, signal = '') {
         // Multi-room shell: a normal room route only joins/switches a frame.
@@ -13419,7 +13315,7 @@ import {
         // Absent signal in a room URL always means Tracker (no sticky leak from
         // a previous alternate room); home keeps the picker preference for the
         // next explicit start click, but navigation without the field is legacy.
-        if (signal === AUTO_METHOD || SIGNAL_METHODS.includes(signal)) {
+        if (SIGNAL_METHODS.includes(signal)) {
           state.signalMethod = signal;
           els.signalSelect.value = signal;
         } else if (mode !== 'home') {
@@ -13457,7 +13353,7 @@ import {
 
         // A shell frame reports readiness once its room engine is running.
         embedAnnounceReady();
-        const urls = buildShareUrls(state.roomId);
+        const urls = buildShareUrls(window.location.href, { roomId: state.roomId, signal: state.signalMethod });
         els.obsUrlInput.value = urls.obs;
         els.viewUrlInput.value = urls.view;
         els.meetingUrlInput.value = urls.push;
@@ -13630,7 +13526,7 @@ import {
 
       els.startPushBtn.addEventListener('click', () => {
         const room = normalizeRoomToken(els.roomInput.value) || generateMnemonicToken(10);
-        window.location.hash = `push=${encodeURIComponent(room)}&signal=${encodeURIComponent(els.signalSelect.value)}`;
+        window.location.hash = formatRoomHash({ mode: 'push', roomId: room, signal: els.signalSelect.value });
       });
 
       els.startViewBtn.addEventListener('click', () => {
@@ -13639,12 +13535,12 @@ import {
           showToast(t('room.need'), 'err');
           return;
         }
-        window.location.hash = `view=${encodeURIComponent(room)}&signal=${encodeURIComponent(els.signalSelect.value)}`;
+        window.location.hash = formatRoomHash({ mode: 'view', roomId: room, signal: els.signalSelect.value });
       });
 
       els.startFileBtn.addEventListener('click', () => {
         const room = normalizeRoomToken(els.roomInput.value) || generateMnemonicToken(10);
-        window.location.hash = `file=${encodeURIComponent(room)}&signal=${encodeURIComponent(els.signalSelect.value)}`;
+        window.location.hash = formatRoomHash({ mode: 'file', roomId: room, signal: els.signalSelect.value });
       });
 
       els.signalSelect.addEventListener('change', () => {
@@ -13652,7 +13548,7 @@ import {
         // the suffix, so building before assignment emitted stale links.
         state.signalMethod = els.signalSelect.value;
         const room = normalizeRoomToken(els.roomInput.value) || state.roomId;
-        const urls = buildShareUrls(room);
+        const urls = buildShareUrls(window.location.href, { roomId: room, signal: state.signalMethod });
         els.obsUrlInput.value = urls.obs;
         els.viewUrlInput.value = urls.view;
         els.meetingUrlInput.value = urls.push;
@@ -14343,7 +14239,7 @@ import {
         // Selection reuses the existing hash → enterMode lifecycle, so the
         // current room leaves cleanly and the chosen route re-enters.
         const signal = item.getAttribute('data-signal') || state.signalMethod || 'tracker';
-        window.location.hash = `${mode}=${encodeURIComponent(roomId)}&signal=${encodeURIComponent(signal)}`;
+        window.location.hash = formatRoomHash({ mode, roomId, signal });
       });
       els.chatJumpLatestBtn.addEventListener('click', scrollChatToLatest);
       // Selection bar controls replace the composer while selecting.
@@ -15045,7 +14941,7 @@ import {
 
       // Hash change listener
       window.addEventListener('hashchange', () => {
-        const parsed = parseHash();
+        const parsed = parseRoomHash(window.location.hash);
         enterMode(parsed.mode, parsed.roomId, parsed.clean, parsed.signal);
       });
 
@@ -15141,6 +15037,6 @@ import {
       ensureChatTypingIndicator();
       pruneExpiredRoomsAtStartup();
 
-      const initial = parseHash();
+      const initial = parseRoomHash(window.location.hash);
       enterMode(initial.mode, initial.roomId, initial.clean, initial.signal);
     })();

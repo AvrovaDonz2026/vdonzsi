@@ -4,6 +4,8 @@
 >
 > **维护约定**：本文以实现为准，不是产品愿望清单。代码与文档冲突时先改代码或先改这里的对应条目；数值、时限、帧名、存储键均可在括号标注的源文件位置复核。本文只描述用户界面之外的内部行为；怎么用、怎么排障写在 [README](./README.md)。
 
+第三方接入、消息字段、版本与错误语义见[开放 API 与通信协议 v1](./PROTOCOL.md)。本文描述其背后的运行时状态和资源管理。
+
 ## 目录
 
 - [1. 设计原则与取舍](#1-设计原则与取舍)
@@ -112,7 +114,10 @@ flowchart LR
 | --- | --- | --- | --- |
 | `index.html` | 页面骨架、所有 DOM id、meta CSP | 直接打开 | 顶栏、首页、房间三视图共用一份 DOM；`<script type="module" src="app.js">` 在 `<head>`，`i18n.js` 是同步普通脚本，必须先于模块执行。 |
 | `i18n.js` | 同步语言资源，暴露 `window.VDonzI18n` 的 `t` / `getLanguage` / `setLanguage` | 同步 `<script>` | `app.js` 启动即读取；缺少它页面无法启动。 |
-| `app.js` | 状态、DOM、WebRTC、信令引擎、聊天/语音/文件编排 | `<script type="module">` | 静态导入 `./manual-code.js`、`./file-transfer.js` 与 `./peer-bridge.js`，缺任一文件所有模式都无法启动。 |
+| `app.js` | 状态、DOM、WebRTC、信令引擎、聊天/语音/文件编排 | `<script type="module">` | 加载下列静态依赖，持有会话和权限判断。 |
+| `room-links.js` | 房间 hash、邀请链接与信令枚举 | 静态导入 | 纯解析不生成房间密钥。 |
+| `shell-protocol.js` | 同源房间窗口的命令和报告 | 静态导入 | 校验方向和字段；页面验证来源和已登记的房间。 |
+| `ctrl-protocol.js` | 有序控制通道的帧类型、版本与编解码 | 应用和桥接模块共用 | 只有直连允许桥接管理帧，业务侧继续检查会话和时序。 |
 | `manual-code.js` | 纯函数：CRC32、Base64、房间指纹、`VD1` 编解码、房间令牌归一化 | 被 `app.js` 静态导入 | 无 DOM、无 RTC、无状态；格式兼容旧版。 |
 | `file-transfer.js` | 纯函数：8 字节分片头、分片几何校验、文件名/MIME 清洗、通道背压等待 | 被 `app.js` 静态导入 | 无 DOM、无 RTC 生命周期；线上格式不变（4 条有序通道、64 KiB 负载、同一头布局）。 |
 | `peer-bridge.js` | 共同成员发现、桥接协商、两腿 RTC 转发与清理 | 被 `app.js` 静态导入 | 仅一跳，直连优先。桥接者分别终止每跳加密，可访问转发内容。 |
@@ -126,25 +131,25 @@ flowchart LR
 
 ### 2.2 运行时边界
 
-- **必需资源**包括 `index.html`、`styles.css`、`i18n.js`、`app.js` 及其静态导入的 `manual-code.js`、`file-transfer.js`、`peer-bridge.js`。缺少任一模块都会影响所有模式启动，手动码与纯 Tracker 也一样。
+- **必需资源**见 [README 部署清单](./README.md#自己部署)。缺少任一静态导入都会影响所有模式启动，手动码与纯 Tracker 也一样。
 - **按需资源**：`signaling.js` 与 `vendor/` 提供加密信令和手动二维码；显式 Tracker 不依赖它们，但完整部署应保留，否则 MQTT / Nostr、节点默认值和二维码不可用。
-- **模块布局**包含页面、样式、同步语言资源、应用编排模块 `app.js`、纯辅助模块 `manual-code.js` / `file-transfer.js`、有状态的成员桥接模块 `peer-bridge.js`、按需加载的 `signaling.js` 与 `vendor/`。没有构建步骤或后端状态。普通房间由 shell 托管，每个同源 iframe 运行独立引擎，切换可见房间不拆除后台连接。已保存清单只保存房间密钥及路由元数据，详见第 3.1、9.5 和 10 节。
+- **运行时**没有构建步骤或后端状态。普通房间由 shell 托管，每个同源 iframe 运行独立引擎，切换可见房间不拆除后台连接。已保存清单只保存房间密钥及路由元数据，详见第 3.1、9.5 和 10 节。
 
 ## 3. 身份与寻址
 
 ### 3.1 Hash 路由
 
-`parseHash()` 只读 `window.location.hash`；无 hash 回首页。参数用 `URLSearchParams` 解析，房间令牌先经 `normalizeRoomToken`。
+`parseRoomHash(window.location.hash)` 用 `URLSearchParams` 解析参数，房间令牌先经 `normalizeRoomToken`。无 hash 回首页。解析器不生成密钥；进入空房间路由时由房间引擎生成 10 词助记词。
 
 | Hash 形态 | 模式 | 缺省行为 | 备注 |
 | --- | --- | --- | --- |
 | 空 | home | 首页 | — |
-| `#push=<密钥>` | 会议/推流 | `push` 为空时立即生成 10 词助记词 | 不看 `clean`。 |
+| `#push=<密钥>` | 会议/推流 | 空值在进入时生成密钥 | 不看 `clean`。 |
 | `#view=<密钥>` | 观看/OBS | **空值保持空房间**，由 `enterMode` 再生成助记词 | `clean=1` 进入 OBS 纯净模式（直接单房间页面，不进入 shell）；其它值不算纯净。 |
-| `#file=<密钥>` | 文件快传 | `file` 为空时立即生成 10 词助记词 | 不看 `clean`；普通路由由 shell 托管。 |
+| `#file=<密钥>` | 文件快传 | 空值在进入时生成密钥 | 不看 `clean`；普通路由由 shell 托管。 |
 | 其它/未知参数 | home | 回首页 | 只认 `push`/`view`/`file`。 |
 
-`signal` 参数只接受 `auto`、`tracker`、`mqtt`、`nostr`、`manual`；其它值归一化为空。**房间 hash 缺 `signal` 时按旧版多 Tracker 路径走**（首页下拉的自动选择不被 URL 覆盖），并把下拉重置为 `tracker`。首页三个进入按钮都会写回 `&signal=<下拉值>`；「进入观看端」要求先有密钥，空值提示 `room.need`；会议与文件按钮允许自动生成。首页主按钮「开始聊天」复用原来的文件按钮和 `#file=` 路由（不新增路由、不改连接方式）；会议/观看为次级入口。
+`signal` 参数只接受 `auto`、`tracker`、`mqtt`、`nostr`、`manual`；其它值归一化为空。首次进房缺 `signal` 时走旧版 Tracker 路径；shell 重新打开已有房间时可沿用保存的方式。首页三个进入按钮都会写回 `&signal=<下拉值>`；「进入观看端」要求先有密钥，空值提示 `room.need`；会议与文件按钮允许自动生成。首页主按钮「开始聊天」复用原来的文件按钮和 `#file=` 路由（不新增路由、不改连接方式）；会议/观看为次级入口。
 
 分享链接由 `buildShareUrls()` 生成四条：`chat` 为 `#file=<密钥>`（聊天/文件邀请，常驻显示），`push` 为 `#push=<密钥>`（参会链接，只在 push/会议模式显示，`meetingLinkWrap`），`obs` 为 `#view=<密钥>&clean=1`，`view` 为 `#view=<密钥>`；当前信令方式不是 `tracker` 时四者都追加 `&signal=<方式>`。分享链接始终去掉内部的 `?embed=1` 参数，收到链接的人打开的是普通页面而不是 shell 帧。
 
@@ -167,7 +172,7 @@ flowchart LR
 | Tracker `info_hash` | `SHA-1("v-donz-si-v1:" + normalizedRoomId)`，按 WebTorrent 约定用 20 字节 | `computeInfoHash` | `app.js` |
 | MQTT/Nostr topic | `SHA-256("v-donz-si/room/" + id)` 作为 IKM，HKDF-SHA-256（空 salt，info `v-donz-si/signal-topic/v1`）取 128 bit，转 hex | `v-donz-si/<32 hex>` | `signaling.js` |
 | MQTT/Nostr 信封密钥 | 同一 IKM，HKDF info `v-donz-si/signal-key/v1` 取 128 bit，导入为 AES-GCM 密钥 | 仅内存 | `signaling.js` |
-| 手动码房间指纹 | `SHA-1("v-donz-si-v1:" + id)` 的前 4 字节，hex | 码内 `fp` 字段 | `manual-code.js` |
+| 手动码房间指纹 | `SHA-1("v-donz-si-v1:" + id)` 的前 4 字节，hex | 码内 `room` 字段 | `manual-code.js` |
 | 聊天持久化密钥 | `HKDF` 的 IKM 为 UTF-8 `"v-donz-si/chat-seed/v2:" + id`，salt 为 `"v-donz-si/chat-salt/v2"`，info 为 `"v-donz-si/chat-idb-entry/v3"`，导出 AES-GCM 256 | `state.chatRoomCtx.key` | `app.js` |
 | 附件持久化密钥 | 同一 IKM 与 salt，info 为 `"v-donz-si/chat-idb-attachment/v4"`，导出 AES-GCM 256 | `state.chatRoomCtx.attachmentKey` | `app.js` |
 | 聊天房间指纹 | `SHA-256("v-donz-si/chat-fp/v3:" + id)` 前 12 字节，hex（24 字符） | IndexedDB 键 `msgs.<fp>` 与由 `<fp>`、附件 id 组成的 `files` 键 | `app.js` |
@@ -202,7 +207,7 @@ sequenceDiagram
     participant T as Tracker
     participant E as MQTT/Nostr
     U->>P: 打开房间链接
-    P->>P: parseHash + enterMode
+    P->>P: parseRoomHash + enterShellRoute / enterMode
     alt signal=auto
         P->>E: 订阅加密 topic 并发送 hello
         Note over P,E: 2000 ms 发现窗口
@@ -314,7 +319,7 @@ sequenceDiagram
 
 ### 5.2 ctrl 帧协议
 
-`ctrl` 只发 UTF-8 JSON 文本；单帧长度上限 256K 字符，包含 `sdp` 字段的帧还要过 `validSdp`（SDP 上限 128K 字符）。未知 `type` 被忽略。消息类型与处理位置：
+`ctrl` 只发 JSON 文本；单帧上限 262144 个 UTF-16 码元，SDP 字符串上限 131072 个。`bridge-route-signal` 使用嵌套 SDP 描述或 ICE 候选。未知类型、非法版本、错误方向的管理帧不进入业务处理。完整字段和版本要求见 [v1 协议](./PROTOCOL.md)，主要消息如下：
 
 | 类别 | 帧 | 方向/含义 |
 | --- | --- | --- |
@@ -323,10 +328,13 @@ sequenceDiagram
 | 文件 PC | `file-pc-offer` / `file-pc-answer` / `file-pc-ice` / `file-pc-reinit` | `offer`/`answer` 带 SDP；answer 可带 `sup:'fa1'`。`file-pc-reinit` 无载荷，应答方请确定性发起方重建文件连接。 |
 | 文件 | `file-meta` / `file-accept` / `file-reject` / `file-done` / `file-done-ack` / `file-abort` | 元信息含 `seq,size,totalChunks,name,mime`，聊天附件另带 `chat:true`、可选 `hist:true`、`aid`、`caption`、`senderName`、`ts`。所有回复按 `seq` 对应。 |
 | 会话 | `peer-leave` | 主动离开；收到即清理该会话，不等 ICE 宽限期。 |
+| 采集 | `media-state` | `active` 为布尔值，明确停止后移除对应画面；不把短暂 RTP 静音当成停播。 |
+| 聊天扩展 | `chat-edit`、`chat-reaction`、`chat-typing`、`chat-sync-cancel`、`chat-sync-cancel-ack` | 编辑、反应、输入提示与取消历史同步。 |
+| 桥接 | `bridge-cap`、`bridge-route-*` | 仅在直连上协商一跳路径。 |
 | 身份 | `display-name`、`display-name-request`、`display-name-ack` | 名称同步与缺失重试（1.5 秒 × 最多 8 次）。 |
 | 设备信息 | `device-info`、`device-info-request`、`device-info-ack` | 发受控的 OS/浏览器/应用枚举、能力位与经控制字符清理、最长 200 字符的 UA；不发 IP 或设备 ID。 |
 | 聊天 | `chat-hello`、`chat-message`、`chat-delivery-ack`、`chat-read-ack`、`chat-read-request`、`chat-sync-request`、`chat-sync-offer`、`chat-sync-pull`、`chat-history` | `chat-hello` 声明聊天和回执补发能力，可带语音能力与语音状态；两种 `{type,v:1,id}` 回执只用于实时文字，是纯控制帧（不产生记录、徽标或未读分界）；其余见第 8 节。 |
-| 语音 | `voice-state`、`voice-offer`、`voice-answer`、`voice-ice`、`voice-stop` | `voice-state` 为 `off`、`live` 或 `muted`；`voice-ice` 当前被忽略（语音用完整 SDP）；`voice-stop` 立即拆除该对语音。 |
+| 语音 | `voice-state`、`voice-offer`、`voice-answer`、`voice-stop` | `voice-state` 为 `off`、`live` 或 `muted`；`voice-ice` 当前被忽略（语音用完整 SDP）；`voice-stop` 立即拆除该对语音。 |
 | 观看端画质 | `viewer-quality-request` / `viewer-quality-result` | 请求带 `requestId` 与白名单值；结果带 `applied`、`pending`、`unsupported`、`rejected` 或 `partial`。 |
 
 会议/文件界面的「接收方」监控与视频瓦片 `title` 会显示从 `getStats()` 的 candidate-pair 得到的本地/远端 `IP:port` 和经清洗的 UA（列表内截断到 40 字符，`title` 显示全文）；这些 IP 不是 `device-info` 帧的字段，`device-info` 只带 OS/浏览器/应用枚举、能力位与 UA。
@@ -498,7 +506,7 @@ sequenceDiagram
 | `file` | 附件元信息；持久附件标识在 `file.aid`。 |
 | `mine` / `read` | 只用于本机渲染。 |
 
-实时 `chat-message` 的接收校验很窄：`v === 1`、`kind === 'text'`、`id` 为 1–80 字符、`from` 必须等于该连接的 `remotePeerId`、`text` ≤2000 码点、`name` ≤24 码点、`ts` 为正安全整数；不满足就丢弃。发送方只向 ctrl 已打开的会话扇出，不等待应用层回执；`sentTo === 0` 时界面提示无对端。附件卡片的正文另走 `file-meta`，`chat-message` 只带名称/大小/MIME 等展示信息。
+实时 `chat-message` 的接收校验很窄：`v === 1`、`kind === 'text'`、`id` 为 1–80 字符、`from` 必须等于该连接的 `remotePeerId`、`text` ≤2000 码点、`name` ≤24 码点、`ts` 为正安全整数；不满足就丢弃。发送方只向 ctrl 已打开的会话扇出，不等待应用层回执；`sentTo === 0` 时界面提示无对端。`chat-message` 只发文字；实时附件卡片由 `file-meta` 描述，字节走独立文件通道。
 
 自己的实时文字显示三种状态：`sent`（✓ 已发送）表示至少一个在线对端发送成功，`delivered`（✓✓ 已送达）表示至少一人确认收到，`read`（✓✓ 已读 n/N）表示 N 位原收件人中已有 n 位回了 `chat-read-ack`。接收端仅在文字进入当前可见会话的视口或用户明确标为已读时向原发送者回报。离线发送、附件和无回执的旧记录没有标记；历史回放不触发回执。
 
@@ -693,7 +701,7 @@ Cookie 只用于旧版聊天记录的一次性迁移：进房时读取本房间�
 
 ## 10. 静态部署边界
 
-- 完整部署包括 `index.html`、`styles.css`、`i18n.js`、`app.js`、`manual-code.js`、`file-transfer.js`、`peer-bridge.js`。加密信令与手动二维码还需要同源的 `signaling.js` 和 `vendor/`。静态导入的模块缺失会使所有模式无法启动，无需打包。GitHub Pages 使用根目录的 `CNAME` 配置域名。
+- [完整部署清单](./README.md#自己部署)包含所有静态导入和按需加载的资源。无需打包。GitHub Pages 使用根目录的 `CNAME` 配置域名。
 - 必须由支持安全上下文的来源提供（HTTPS，本地回环开发除外），否则摄像头/屏幕采集等设备 API 不可用。各托管平台步骤与 `CNAME` 细节见 [README](./README.md)。
 - 运行时不依赖自建服务，第三方请求只有信令/STUN 节点。页面通过 CSP `<meta>` 收紧来源。公共节点不可用时可换节点或改用手动码，成员桥接需要至少已连通共同成员，不能取代初始寻址。
 - 静态托管只需按原相对路径提供文件；没有 SPA 回退、服务端路由或环境变量。`#hash` 路由完全在客户端解析，因此任意静态服务器都能工作。
