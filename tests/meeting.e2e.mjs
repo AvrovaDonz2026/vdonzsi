@@ -74,8 +74,34 @@ const evidence = {
 };
 async function writeEvidence() {
   if (!EVIDENCE_PATH) return;
-  try { await fs.writeFile(EVIDENCE_PATH, JSON.stringify(evidence, null, 2)); }
-  catch (e) { console.log('[evidence] write failed: ' + sanitize(e.message)); }
+  try {
+    // A killed runner must leave the preceding complete checkpoint readable.
+    const tmp = `${EVIDENCE_PATH}.tmp`;
+    await fs.writeFile(tmp, JSON.stringify(evidence, null, 2));
+    await fs.rename(tmp, EVIDENCE_PATH);
+  } catch (e) { console.log('[evidence] write failed: ' + sanitize(e.message)); }
+}
+
+async function startPhase(name) {
+  evidence.phase = name;
+  await writeEvidence();
+}
+
+// A renderer can stop answering evaluate() even while the Node runner is live.
+// A late positive result must never turn a missed deadline into a pass.
+async function beforeDeadline(promise, end, label) {
+  let timer;
+  const timeout = () => new Error(`${label} deadline exceeded`);
+  try {
+    const result = await Promise.race([
+      promise,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(timeout()), Math.max(0, end - Date.now())); }),
+    ]);
+    if (Date.now() > end) throw timeout();
+    return result;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // ---------------- local servers ----------------
@@ -753,27 +779,34 @@ async function waitFramesAdvance(timeoutMs, markers, label, need = 8) {
 // Atomic badge read via DOM (already mounted; no locator implicit wait).
 // Returns null on probe failure (missing element / evaluate error) so the
 // caller never confuses a failed read with a genuine zero lane count.
-async function badgeCount(p) {
+async function badgeCount(p, end) {
   try {
-    const t = await p.page.evaluate(() => {
+    const t = await beforeDeadline(p.page.evaluate(() => {
       const el = document.querySelector('#fileChannelStatus');
       return el ? el.textContent : null;
-    });
+    }), end, 'file channel badge');
     if (typeof t !== 'string') return null;
     const m = t.match(/\d+/);
     return m ? parseInt(m[0], 10) : 0;
   } catch { return null; }
 }
-async function rowReady(p, name) {
-  try {
-    return await p.page.evaluate((fname) => {
-      const items = Array.from(document.querySelectorAll('.transfer-item'));
-      return items.some((el) => {
-        const n = el.querySelector('.transfer-name');
-        return n && n.textContent.includes(fname) && !!el.querySelector('[data-dl]');
-      });
-    }, name);
-  } catch { return false; }
+async function waitForBadges(peers, expected) {
+  const end = Date.now() + BUDGET.lanes;
+  let counts;
+  do {
+    counts = await Promise.all(peers.map((p) => badgeCount(p, end)));
+    if (counts.every((n) => n === expected)) break;
+    const left = end - Date.now();
+    if (left <= 0) break;
+    await sleep(Math.min(1000, left));
+  } while (Date.now() < end);
+  return counts;
+}
+
+function waitForDownloadRow(p, name) {
+  const file = p.page.locator('.transfer-name', { hasText: name });
+  return p.page.locator('.transfer-item', { has: file }).locator('[data-dl]').first()
+    .waitFor({ state: 'attached', timeout: BUDGET.files });
 }
 // Plain traffic probe from the final stats pass: every participant must
 // show data-channel activity on file-* lanes (sent as sender, received as
@@ -877,13 +910,13 @@ async function armFileReader(p) {
 async function releaseFileReader(p) {
   await p.page.evaluate(() => { if (window.__vdsReleaseFileReader) window.__vdsReleaseFileReader(); });
 }
-async function sendWindow(p) {
+async function sendWindow(p, end = Date.now() + BUDGET.files) {
   try {
-    return await p.page.evaluate(() => {
+    return await beforeDeadline(p.page.evaluate(() => {
       const w = window.__vds ? window.__vds.fileSend : null;
       if (!w) return null;
       return { count: w.packets, first: w.first, last: w.last, bytes: w.bytes };
-    });
+    }), end, 'file send window');
   } catch { return null; }
 }
 async function iceCounts(p) {
@@ -913,12 +946,8 @@ async function iceCounts(p) {
 // track state, remote tiles (no tile keys), per-PC kind/states/candidates.
 // Types and states only — never SDP, addresses, or peer IDs. Never throws.
 async function stage1Snapshot(p) {
-  const withTimeout = (promise, ms) => Promise.race([
-    promise,
-    new Promise((res) => setTimeout(() => res(null), ms))
-  ]);
   try {
-    return await withTimeout(p.page.evaluate(async () => {
+    return await beforeDeadline(p.page.evaluate(async () => {
       const localTile = document.querySelector('#tile_local video');
       let local = { present: !!localTile, tracks: [] };
       try {
@@ -960,19 +989,15 @@ async function stage1Snapshot(p) {
         pcs.push(entry);
       }
       return { local, remote, pcs, visibility: document.visibilityState };
-    }), 5000);
+    }), Date.now() + 5000, 'peer snapshot');
   } catch { return null; }
 }
 // Bounded, sanitized snapshot for stage3 lane and delivery failures:
 // ctrl heartbeat counters, file-PC states/descriptions/candidates and file-* channel
 // stats. Types/states/counts only — never SDP, addresses, or peer IDs. Never throws.
 async function stage3Snapshot(p) {
-  const withTimeout = (promise, ms) => Promise.race([
-    promise,
-    new Promise((res) => setTimeout(() => res(null), ms))
-  ]);
   try {
-    const snap = await withTimeout(p.page.evaluate(async () => {
+    const snap = await beforeDeadline(p.page.evaluate(async () => {
       const badgeEl = document.querySelector('#fileChannelStatus');
       const badgeText = badgeEl ? String(badgeEl.textContent || '').slice(0, 80) : null;
       const pcs = [];
@@ -1055,7 +1080,7 @@ async function stage3Snapshot(p) {
         return { state: dc.readyState, pings, pongs, aborts, closedAgoMs: closedAt && Date.now() - closedAt };
       });
       return { badgeText, pcs, ctrl, fileIceReceived: (window.__vds && window.__vds.fileIceReceived) || 0, recvCandHashes: recvCandHashes.slice(0, 32) };
-    }), 5000);
+    }), Date.now() + 5000, 'peer snapshot');
     if (!snap) return null;
     return {
       badgeText: snap.badgeText == null ? null : sanitize(snap.badgeText),
@@ -1214,7 +1239,7 @@ function identitySnapshotOk(reads) {
   // Shared Tracker stage: camera->screen->camera switching, closed-lane failure,
   // recovery and zero-byte file, plus the held-answer same-PC regression.
   async function runTrackerStage({ parts, bufA, baseUrl, relayUrl, dlDir, createParticipant, trackerOnly }) {
-    phase = 'tracker-switch';
+    await startPhase('tracker-switch');
     // Abrupt-departure leg above closed P3's original page+browser (its
     // assertion already passed/stored evidence; stats above tolerated the
     // closed page). Tracker-switch reuses parts[2] as sender, so replace it
@@ -1380,7 +1405,7 @@ function identitySnapshotOk(reads) {
     log('trackerSwitch PASS', JSON.stringify(switchEvidence.steps));
     // Appended regression (local only): closing the first real file lane
     // mid-transfer must fail terminally on both ends, not fake success.
-    phase = 'tracker-closed-lane';
+    await startPhase('tracker-closed-lane');
     {
       const closedEvidence = { badgesBefore: null, laneRetained: false, laneWasOpen: false, laneClosed: false, nativePacketsBeforeClose: 0, senderSpeed: '', receiverSpeed: '', senderFailed: false, receiverFailed: false, senderSuccessClaimed: false, receiverSuccessClaimed: false, receiverHasDownload: false, recovery: null };
       evidence.phases.trackerClosedLane = closedEvidence;
@@ -1404,15 +1429,7 @@ function identitySnapshotOk(reads) {
           await sender.page.evaluate(() => { const rec = window.__vdsClosedLane; if (rec && rec.orig) { try { RTCDataChannel.prototype.send = rec.orig; } catch {} } window.__vdsClosedLane = null; });
         } catch {}
       };
-      let badgePair = [];
-      {
-        const endB = Date.now() + BUDGET.lanes;
-        while (Date.now() < endB) {
-          badgePair = await Promise.all([receiver, sender].map((pp) => badgeCount(pp)));
-          if (badgePair.every((n) => n === 4)) break;
-          await sleep(1000);
-        }
-      }
+      const badgePair = await waitForBadges([receiver, sender], 4);
       closedEvidence.badgesBefore = badgePair;
       if (!badgePair.every((n) => n === 4)) throw new Error('trackerClosedLane precondition badges not exact 4 both: ' + JSON.stringify(badgePair));
       const sizeC = 1024 * 1024 + 40123;
@@ -1497,15 +1514,7 @@ function identitySnapshotOk(reads) {
       const bufD = makeBuf(sizeD, 123);
       const nameD = `vdsAgain-${TOK}.bin`;
       await sender.page.setInputFiles('#fileInput', { name: nameD, mimeType: 'application/octet-stream', buffer: bufD });
-      let readyD = false;
-      {
-        const endR = Date.now() + BUDGET.files;
-        while (Date.now() < endR) {
-          if (await rowReady(receiver, nameD)) { readyD = true; break; }
-          await sleep(800);
-        }
-      }
-      if (!readyD) throw new Error('trackerClosedLane recovery file download row never ready');
+      await waitForDownloadRow(receiver, nameD);
       const dlPromise = receiver.page.waitForEvent('download', { timeout: 15000 });
       await openRoomDetails(receiver.page);
       await receiver.page.locator('.transfer-item', { hasText: nameD }).locator('[data-dl]').first().click();
@@ -1517,15 +1526,7 @@ function identitySnapshotOk(reads) {
       if (!closedEvidence.recovery.match) throw new Error('trackerClosedLane recovery file hash/size mismatch');
       const nameZ = `vdsZero-${TOK}.bin`;
       await sender.page.setInputFiles('#fileInput', { name: nameZ, mimeType: 'application/octet-stream', buffer: Buffer.alloc(0) });
-      let readyZ = false;
-      {
-        const endZ = Date.now() + BUDGET.files;
-        while (Date.now() < endZ) {
-          if (await rowReady(receiver, nameZ)) { readyZ = true; break; }
-          await sleep(800);
-        }
-      }
-      if (!readyZ) throw new Error('trackerClosedLane zero-byte file download row never ready');
+      await waitForDownloadRow(receiver, nameZ);
       const dlZPromise = receiver.page.waitForEvent('download', { timeout: 15000 });
       await openRoomDetails(receiver.page);
       await receiver.page.locator('.transfer-item', { hasText: nameZ }).locator('[data-dl]').first().click();
@@ -1541,7 +1542,6 @@ function identitySnapshotOk(reads) {
 
 const makeBuf = (size, seed) => { const b = Buffer.alloc(size); for (let i = 0; i < size; i++) b[i] = (i * 31 + seed + ((i >> 12) & 31)) & 255; return b; };
 // ---------------- main ----------------
-let phase = 'init';
 let doneLabel = 'PASS 4-way mixed media + concurrent files';
 let success = false;
 let staticServer = null, wssHandle = null, scratchDir = null;
@@ -1561,7 +1561,7 @@ try {
   }
   const baseUrl = LIVE ? ORIGIN_APP : `${fixtureBase}/`;
 
-  phase = 'launch';
+  await startPhase('launch');
   if (ONLY_FANOUT && LIVE) throw new Error('--fanout is local-only; unset VDS_BASE_URL');
   if (ONLY_CHAT) {
     log('launch', 'starting 3 separate Chrome processes (chat only; no capture targets)');
@@ -1590,26 +1590,26 @@ try {
   if (ONLY_CHAT || ONLY_FANOUT) {
     evidence.participants = parts.length;
     if (ONLY_CHAT) {
-      phase = 'chat';
+      await startPhase('chat');
       doneLabel = 'PASS chat scenario';
       const { runChatScenario } = await import('./chat.e2e.mjs');
       evidence.phases.chat = (await runChatScenario({ parts, baseUrl })) || { ok: true };
       log('chat', 'PASS chat scenario');
     } else {
-      phase = 'file-fanout';
+      await startPhase('file-fanout');
       doneLabel = 'PASS file fanout scenario';
       const { runFileFanout } = await import('./file-fanout.e2e.mjs');
       evidence.phases.fileFanout = (await runFileFanout({ parts, baseUrl, relayUrl, scratchDir })) || { ok: true };
       log('file-fanout', 'PASS file fanout scenario');
     }
   } else if (TRACKER_ONLY) {
-    phase = 'tracker-only';
+    await startPhase('tracker-only');
     doneLabel = 'PASS tracker-only two-peer gate';
     // Same buffer builder as the full flow; long enough for the closed-lane slice.
     const bufA = makeBuf(4096 + 1024 * 1024 + 40123 + 1024, 17);
     await runTrackerStage({ parts: parts.slice(0, 2), bufA, baseUrl, relayUrl, dlDir, createParticipant, trackerOnly: true });
   } else {
-  phase = 'entry';
+  await startPhase('entry');
   const p1 = parts[0];
   // Multi-room shell: the creator drives the embedded engine route directly
   // (?embed=1, top-level = plain fully-visible engine page) so #enterRoomBtn
@@ -1725,7 +1725,7 @@ try {
   log('entry', 'all 4 in room UI, 720p30 selected');
 
   // Stage 1: all four cameras in parallel.
-  phase = 'stage1-cameras';
+  await startPhase('stage1-cameras');
   const clicks = await Promise.allSettled(parts.map((p) => p.page.click('#btnStartCam', { timeout: 20000 })));
   const bad = clicks.map((r, i) => (r.status === 'rejected' ? parts[i].label : null)).filter(Boolean);
   if (bad.length) throw new Error('stage1 camera click failed: ' + bad.join(','));
@@ -1797,7 +1797,7 @@ try {
   // open; per-peer IP via fixture stats rewrite; UA via per-context userAgent.
   // Runs before the screen switch clears sender monitor rows. Values only —
   // evidence records counts/booleans, never raw names/IPs/UAs/ufrags.
-  phase = 'stage1-identity';
+  await startPhase('stage1-identity');
   for (let i = 0; i < 4; i++) {
     await openRoomDetails(parts[i].page);
     await parts[i].page.fill('#displayNameInput', PARTICIPANT_NAMES[i]);
@@ -1847,7 +1847,7 @@ try {
   }
 
   // Stage 2: P3/P4 switch to native tab screens; P1/P2 keep cameras.
-  phase = 'stage2-screens';
+  await startPhase('stage2-screens');
   const scr = await Promise.allSettled([
     parts[2].page.click('#btnStartScreen', { timeout: 20000 }),
     parts[3].page.click('#btnStartScreen', { timeout: 20000 })
@@ -1933,7 +1933,7 @@ try {
   log('stage2', 'PASS distinct magenta/yellow screens decoded by P1+P2; capture=' + JSON.stringify(evidence.phases.stage2.captureApi));
 
   // Stage 3: two concurrent multi-chunk files from different participants, mixed media still playing.
-  phase = 'stage3-files';
+  await startPhase('stage3-files');
   const sizeA = 2 * 1024 * 1024 + 512 * 1024 + 12345;
   const sizeB = 3 * 1024 * 1024 + 54321;
   const nameA = `vdsA-${TOK}.bin`;
@@ -1946,19 +1946,14 @@ try {
     B: { name: nameB, size: sizeB, sha256: sha256(bufB), sender: 'P2' }
   };
 
-  let badgeCounts = [];
+  const badgeCounts = await waitForBadges(parts, 12);
   {
-    const end = Date.now() + BUDGET.lanes;
-    let all12At = null;
-    while (Date.now() < end) {
-      badgeCounts = await Promise.all(parts.map((p) => badgeCount(p)));
-      if (badgeCounts.every((n) => n === 12)) { all12At = Date.now(); break; }
-      await sleep(1000);
-    }
     const exact12 = badgeCounts.every((n) => n === 12);
+    const all12At = exact12 ? Date.now() : null;
     log('stage3', 'file lane badge counts=' + JSON.stringify(badgeCounts) + ' exact12=' + exact12 + ' firstAll12AtMs=' + (all12At ? all12At - runEpoch : 'never'));
     evidence.phases.stage3Lanes = { observedCounts: badgeCounts, exact12, firstAll12AtMs: all12At ? all12At - runEpoch : null, budgetMs: BUDGET.lanes };
     if (!exact12) {
+      await writeEvidence();
       let stage3Snapshots = null;
       try {
         const snaps = await Promise.all(parts.map((pp) => (pp ? stage3Snapshot(pp) : Promise.resolve(null))));
@@ -1974,19 +1969,20 @@ try {
     }
   }
 
-  const preFrames = await Promise.all(parts.map((p) => snapshot(p, false)));
-  if (!exactActive(preFrames)) throw new Error('stage3 precondition: mixed media not exactly 3 active remote tiles on every participant');
-  await Promise.all([armFileReader(parts[0]), armFileReader(parts[1])]);
+  const preFrames = await sampleMediaUntil(Date.now() + BUDGET.frames, false, 'stage3 pre-transfer');
+  if (!preFrames || !exactActive(preFrames)) throw new Error('stage3 precondition: mixed media not exactly 3 active remote tiles on every participant');
+  await beforeDeadline(Promise.all([armFileReader(parts[0]), armFileReader(parts[1])]),
+    Date.now() + BUDGET.files, 'stage3 arm readers');
   const dispatchDeadline = Date.now() + BUDGET.files;
   // No forced automatic save for ordinary files: count Playwright download
   // events BEFORE the sender submits and require zero until each recipient's
   // completed row button is clicked below.
   const autoDl = parts.map(() => 0);
   parts.forEach((p, i) => p.page.on('download', () => { autoDl[i]++; }));
-  const enq = await Promise.allSettled([
+  const enq = await beforeDeadline(Promise.allSettled([
     parts[0].page.setInputFiles('#fileInput', pathA),
     parts[1].page.setInputFiles('#fileInput', pathB)
-  ]);
+  ]), dispatchDeadline, 'stage3 file selection');
   if (enq.some((r) => r.status === 'rejected')) throw new Error('stage3 setInputFiles rejected');
   const sendEpochApprox = Date.now();
   log('stage3', 'P1+P2 enqueued files via #fileInput; readers gated until both first packets land');
@@ -1995,15 +1991,16 @@ try {
     () => !!(window.__vds && window.__vds.fileSend && window.__vds.fileSend.first),
     null, { polling: 250, timeout: remainingMs() }
   )));
-  const firstA = await sendWindow(parts[0]);
-  const firstB = await sendWindow(parts[1]);
+  const [firstA, firstB] = await Promise.all(parts.slice(0, 2).map((p) => sendWindow(p, dispatchDeadline)));
+  if (!firstA || !firstB) throw new Error('stage3 dispatch: first send window unavailable');
   const releaseAt = Date.now();
-  await Promise.all([releaseFileReader(parts[0]), releaseFileReader(parts[1])]);
+  await beforeDeadline(Promise.all([releaseFileReader(parts[0]), releaseFileReader(parts[1])]),
+    dispatchDeadline, 'stage3 release readers');
   evidence.phases.stage3Dispatch = {
-    firstSendMs: { A: firstA ? firstA.first - runEpoch : null, B: firstB ? firstB.first - runEpoch : null },
+    firstSendMs: { A: firstA.first - runEpoch, B: firstB.first - runEpoch },
     releaseMs: releaseAt - runEpoch
   };
-  log('stage3', 'both first packets accepted (A@' + (firstA ? firstA.first - runEpoch : '?') + 'ms B@' + (firstB ? firstB.first - runEpoch : '?') + 'ms); readers released @' + (releaseAt - runEpoch) + 'ms');
+  log('stage3', `both first packets accepted (A@${firstA.first - runEpoch}ms B@${firstB.first - runEpoch}ms); readers released @${releaseAt - runEpoch}ms`);
 
   const deliveries = [];
   for (const key of ['A', 'B']) {
@@ -2034,22 +2031,29 @@ try {
     const missingDeliveries = deliveries.filter((d) => !d.readyAt);
     const missing = missingDeliveries.map((d) => d.key + '->P' + (d.recipientIdx + 1));
     if (missing.length) {
-      const diag = { atMs: elapsed(), missing, badges: await Promise.all(parts.map(badgeCount)),
-        stage3Snapshot: await Promise.all(parts.map(stage3Snapshot)), deliveries: [] };
-      for (const d of missingDeliveries) {
+      const diag = { atMs: elapsed(), missing };
+      evidence.phases.stage3Missing = diag;
+      await writeEvidence();
+      // All post-failure probes share one five-second snapshot window.
+      const end = Date.now() + 5000;
+      const badges = Promise.all(parts.map((p) => badgeCount(p, end)));
+      const snapshots = Promise.all(parts.map(stage3Snapshot));
+      const windows = new Map();
+      diag.deliveries = await Promise.all(missingDeliveries.map(async (d) => {
         const senderIdx = d.key === 'A' ? 0 : 1;
         let row = null; let rowError = null;
         try {
-          row = await parts[d.recipientIdx].page.evaluate((fname) => {
+          if (!windows.has(senderIdx)) windows.set(senderIdx, sendWindow(parts[senderIdx], end));
+          row = await beforeDeadline(parts[d.recipientIdx].page.evaluate((fname) => {
             const items = Array.from(document.querySelectorAll('.transfer-item'));
             const el = items.find((x) => { const t = x.querySelector('.transfer-name'); return t && t.textContent.includes(fname); });
             if (!el) return null;
             return { speedText: (el.querySelector('[data-speed]') || {}).textContent || '', bytesText: (el.querySelector('[data-bytes]') || {}).textContent || '', hasDownload: !!el.querySelector('[data-dl]') };
-          }, d.name);
+          }, d.name), end, 'recipient row');
         } catch (e) { rowError = sanitize(e && e.message); }
         if (row) { row.speedText = sanitize(row.speedText); row.bytesText = sanitize(row.bytesText); }
-        const win = await sendWindow(parts[senderIdx]);
-        diag.deliveries.push({
+        const win = await windows.get(senderIdx);
+        return {
           key: d.key, recipient: 'P' + (d.recipientIdx + 1), sender: 'P' + (senderIdx + 1),
           rowPresent: row ? true : (rowError ? null : false),
           rowError,
@@ -2057,22 +2061,22 @@ try {
           rowBytes: row ? row.bytesText : null,
           rowHasDownload: row ? row.hasDownload : null,
           senderWindow: win ? { packets: win.count, durationMs: win.last - win.first, binaryBytes: win.bytes } : null
-        });
-      }
-      evidence.phases.stage3Missing = diag;
+        };
+      }));
+      diag.badges = await badges;
+      diag.stage3Snapshot = await snapshots;
       const err = new Error('stage3 deliveries timeout missing: ' + missing.join(','));
       err.stage3Missing = diag;
       throw err;
     }
   }
-  const postFrames = await Promise.all(parts.map((p) => snapshot(p, true)));
-  if (!exactActive(postFrames)) throw new Error('stage3 post-transfer: not exactly 3 active remote tiles on every participant');
+  const postFrames = await sampleMediaUntil(Date.now() + BUDGET.frames, true, 'stage3 post-transfer');
+  if (!postFrames || !exactActive(postFrames)) throw new Error('stage3 post-transfer: not exactly 3 active remote tiles on every participant');
   if (!markersOk(postFrames)) throw new Error('stage3 post-transfer: screen markers lost during file transfer');
   const framesAcross = keyDeltas(preFrames, postFrames, 1);
   if (!framesAcross) throw new Error('stage3 frame matching failed (missing/replaced tile key or non-advancing presented frames)');
 
-  const winA = await sendWindow(parts[0]);
-  const winB = await sendWindow(parts[1]);
+  const [winA, winB] = await Promise.all(parts.slice(0, 2).map((p) => sendWindow(p)));
   const rel = (w) => w ? { packets: w.count, firstMs: w.first - runEpoch, lastMs: w.last - runEpoch, durationMs: w.last - w.first, binaryBytes: w.bytes } : null;
   const overlapMs = (winA && winB) ? Math.max(0, Math.min(winA.last, winB.last) - Math.max(winA.first, winB.first)) : 0;
 
@@ -2182,7 +2186,7 @@ try {
   // Malformed file-meta/chunk regression (receiver-side hardening): synthetic
   // MessageEvents on the instrumented open ctrl channel must be rejected
   // before allocation/slicing; valid metadata uses receiver-local IDs.
-  phase = 'file-hardening';
+  await startPhase('file-hardening');
   {
     const recv = parts[1];
     const res = await recv.page.evaluate(async () => {
@@ -2264,7 +2268,7 @@ try {
   //      message; survivors must still drop P3's tile via the sustained-
   //      disconnect grace / connectionstate backstop (25s budget).
   // exactActive is fixed-4 by design and must NOT be called after departure.
-  phase = 'departure';
+  await startPhase('departure');
   {
     const gone = parts[3];
     const leaveClickAt = Date.now();
@@ -2311,7 +2315,7 @@ try {
   // Room-leave lifecycle: P2 leaves; its received blob URLs must be revoked,
   // transfer rows cleared (added via file-hardening ok.bin on P2). P2 is not
   // used by trackerSwitch later; downstream stats tolerate closed pages.
-  phase = 'leave-cleanup';
+  await startPhase('leave-cleanup');
   {
     const leaver = parts[1];
     const before = await leaver.page.evaluate(() => {
@@ -2396,8 +2400,8 @@ try {
     if (!ok) throw new Error('csp: ' + JSON.stringify(evidence.phases.csp));
     log('csp', 'PASS CSP meta present, zero font links, same-origin external JS/CSS, no inline script/hash, no meta frame-ancestors');
   }
-  phase = 'stats';
-  const iceAll = await Promise.all(parts.map((p) => iceCounts(p)));
+  await startPhase('stats');
+  const iceAll = await beforeDeadline(Promise.all(parts.map(iceCounts)), Date.now() + 5000, 'ICE stats');
   const iceTotals = {};
   for (const x of iceAll) for (const [k, v] of Object.entries(x.counts || {})) iceTotals[k] = (iceTotals[k] || 0) + v;
   evidence.icePairTypeCounts = iceTotals;
@@ -2407,7 +2411,7 @@ try {
     await runTrackerStage({ parts, bufA, baseUrl, relayUrl, dlDir, createParticipant, trackerOnly: false });
   }
   if (!LIVE && !MEETING_ONLY) {
-    phase = 'chat';
+    await startPhase('chat');
     const { runChatScenario } = await import('./chat.e2e.mjs');
     evidence.phases.chat = (await runChatScenario({ parts: parts.slice(0, 3), baseUrl })) || { ok: true };
     log('chat', 'PASS chat scenario (default local, reused pages)');
@@ -2421,7 +2425,7 @@ try {
     const staleP1 = parts[0];
     await createParticipant(1, null);
     try { await staleP1.browser.close(); } catch {}
-    phase = 'file-fanout';
+    await startPhase('file-fanout');
     const { runFileFanout } = await import('./file-fanout.e2e.mjs');
     evidence.phases.fileFanout = (await runFileFanout({ parts, baseUrl, relayUrl, scratchDir })) || { ok: true };
     doneLabel = 'PASS 4-way mixed media + concurrent files + chat + file fanout';
@@ -2433,6 +2437,7 @@ try {
   evidence.verdict = 'PASS';
   log('done', doneLabel + ' (' + evidence.mode + ')');
 } catch (e) {
+  const phase = evidence.phase || 'init';
   evidence.verdict = 'FAIL';
   const sideByPhase = {
     'stage1-cameras': 'cameras/signaling-or-track',
@@ -2448,6 +2453,7 @@ try {
   if (e && e.consoleSamples) evidence.failure.consoleSamples = e.consoleSamples;
   console.log('[FAIL phase=' + phase + '] ' + sanitize(e.message || String(e)));
   if (phase === 'stage1-cameras') {
+    await writeEvidence();
     try {
       const snaps = await Promise.race([
         Promise.all(parts.map((pp) => (pp ? stage1Snapshot(pp) : Promise.resolve(null)))),

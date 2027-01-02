@@ -38,18 +38,18 @@ jobs:
       - run: npm test
         env:
           VDS_EVIDENCE_PATH: ${{ runner.temp }}/vds-evidence.json
-      - run: npm run test:late-join
-      - run: npm run test:tombstone
-      - run: npm run test:ordering
-      - run: npm run test:manual
       - name: Upload evidence
-        if: ${{ !cancelled() }}
+        if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
           name: vds-evidence-${{ github.run_id }}
           path: ${{ runner.temp }}/vds-evidence.json
           if-no-files-found: ignore
           retention-days: 7
+      - run: npm run test:late-join
+      - run: npm run test:tombstone
+      - run: npm run test:ordering
+      - run: npm run test:manual
 
   browser-regressions:
     name: Browser regressions
