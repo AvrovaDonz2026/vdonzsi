@@ -630,7 +630,8 @@ async function snapshot(p, markers) {
       };
       if (tile.id === 'tile_local') local = rec; else remote.push(rec);
     }
-    return { remote, local, visibility: document.visibilityState, hasFocus: document.hasFocus() };
+    const capture = want && window.__vds?.captures?.findLast((c) => c.api === 'native-getDisplayMedia' && c.ok);
+    return { remote, local, visibility: document.visibilityState, hasFocus: document.hasFocus(), capture };
   }, !!markers);
 }
 const snapSummary = (snaps) => snaps.map((s, i) => `P${i + 1}:remote=${s.remote.length} dims=${s.remote.map((r) => r.w + 'x' + r.h).join(',')} presented=[${s.remote.map((r) => r.frames).join(',')}]`).join(' | ');
@@ -658,12 +659,49 @@ function keyDeltas(base, cur, need) {
   });
 }
 
+// page.evaluate has no Playwright timeout. One stalled renderer must not
+// hold all four observers past the phase deadline. Keep completed samples
+// even if the later getStats diagnostics also stall; never export tile IDs.
+async function sampleMediaUntil(end, markers, label) {
+  const start = Date.now();
+  const timings = parts.map(() => null);
+  const samples = new Array(parts.length);
+  const pending = parts.map(async (p, i) => {
+    samples[i] = await snapshot(p, markers);
+    timings[i] = Date.now() - start;
+  });
+  let timer;
+  try {
+    await Promise.race([
+      Promise.all(pending),
+      new Promise((resolve) => { timer = setTimeout(resolve, Math.max(0, end - start)); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (timings.includes(null) || Date.now() > end) {
+    evidence.phases.mediaDeadline = {
+      label, remainingMs: end - start, elapsedMs: Date.now() - start,
+      observers: parts.map((p, i) => ({
+        participant: p.label, responseMs: timings[i],
+        remote: samples[i]?.remote.map(({ w, h, ready, paused, frames, dropped, magenta, yellow }) =>
+          ({ w, h, ready, paused, frames, dropped, magenta, yellow })) ?? null,
+      })),
+    };
+    log(label, `snapshot deadline exceeded; P1-P4 responseMs=${JSON.stringify(timings)} (null=pending)`);
+    return null;
+  }
+  return samples;
+}
+
 async function waitTiles(timeoutMs) {
   const end = Date.now() + timeoutMs; let last = null;
   while (Date.now() < end) {
-    last = await Promise.all(parts.map((p) => snapshot(p, false)));
+    const snaps = await sampleMediaUntil(end, false, 'stage1 tiles');
+    if (!snaps) break;
+    last = snaps;
     if (exactActive(last)) return last;
-    await sleep(600);
+    await sleep(Math.min(600, Math.max(0, end - Date.now())));
   }
   throw new Error('remote tiles/dims timeout; last: ' + snapSummary(last || []));
 }
@@ -674,7 +712,9 @@ async function waitFramesAdvance(timeoutMs, markers, label, need = 8) {
   const end = Date.now() + timeoutMs;
   let base = null; let cur = null; let best = null;
   while (Date.now() < end) {
-    cur = await Promise.all(parts.map((p) => snapshot(p, markers)));
+    const snaps = await sampleMediaUntil(end, markers, label + ' frames');
+    if (!snaps) break;
+    cur = snaps;
     if (exactActive(cur)) {
       if (!base) base = cur;
       else {
@@ -704,7 +744,7 @@ async function waitFramesAdvance(timeoutMs, markers, label, need = 8) {
         }
       }
     }
-    await sleep(1200);
+    await sleep(Math.min(1200, Math.max(0, end - Date.now())));
   }
   const details = (cur || []).map((sn, i) => `P${i + 1}[vis=${sn.visibility || '?'} focus=${!!sn.hasFocus} ready=[${(sn.remote || []).map((r) => r.ready).join(',')}] paused=[${(sn.remote || []).map((r) => r.paused ? 1 : 0).join(',')}] dims=${(sn.remote || []).map((r) => r.w + 'x' + r.h).join(',')} presented=[${(sn.remote || []).map((r) => r.frames).join(',')}]`).join(' ');
   throw new Error(label + ' frame-advance timeout worst=' + (best ? best.worst : 'NA') + ' bestBase=' + JSON.stringify(best ? best.base : null) + ' bestCur=' + JSON.stringify(best ? best.cur : null) + '; ' + details);
@@ -1844,22 +1884,21 @@ try {
   const has = (s, k) => s.remote.some((r) => r[k] > 0.35);
   const markersOk = (snaps) => has(snaps[0], 'magenta') && has(snaps[0], 'yellow') &&
     has(snaps[1], 'magenta') && has(snaps[1], 'yellow') && has(snaps[3], 'magenta') && has(snaps[2], 'yellow');
-  let markerSnaps = null;
+  let markerSnaps = null, last = null;
   {
     const end = Date.now() + BUDGET.markers;
     while (Date.now() < end) {
-      markerSnaps = await Promise.all(parts.map((p) => snapshot(p, true)));
-      if (markersOk(markerSnaps)) break;
-      markerSnaps = null;
-      await sleep(900);
+      const snaps = await sampleMediaUntil(end, true, 'stage2 markers');
+      if (!snaps) break;
+      if (markersOk(snaps)) { markerSnaps = snaps; break; }
+      last = snaps;
+      await sleep(Math.min(900, Math.max(0, end - Date.now())));
     }
   }
   if (!markerSnaps) {
-    const last = await Promise.all(parts.map((p) => snapshot(p, true))).catch(() => null);
-    const capLast = await Promise.all([capturesOf(parts[2]).catch(() => []), capturesOf(parts[3]).catch(() => [])]).catch(() => [[], []]);
-    const capSummary = capLast.map((a) => {
-      const ok = (a || []).filter((c) => c.api === 'native-getDisplayMedia' && c.ok);
-      return ok.length ? { ok: true, w: ok[ok.length - 1].w, h: ok[ok.length - 1].h, displaySurface: ok[ok.length - 1].displaySurface || '' } : { ok: false };
+    const capSummary = [2, 3].map((i) => {
+      const cap = last?.[i].capture;
+      return cap ? { ok: true, w: cap.w, h: cap.h, displaySurface: cap.displaySurface || '' } : { ok: false };
     });
     const err = new Error('stage2 screen markers timeout; last per observer: ' +
       (last ? last.map((s, i) => 'P' + (i + 1) + '[vis=' + (s.visibility || '?') + ' focus=' + !!s.hasFocus + '] M[' + s.remote.map((r) => r.magenta).join(',') + '] Y[' + s.remote.map((r) => r.yellow).join(',') + '] pres=[' + s.remote.map((r) => r.frames).join(',') + '] dims=' + s.remote.map((r) => r.w + 'x' + r.h).join(',')).join(' | ') : 'unavailable') +
