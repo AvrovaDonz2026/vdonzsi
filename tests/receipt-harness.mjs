@@ -1,5 +1,6 @@
 // Hold real ACKs at the receiver's ctrl send boundary, without changing the app.
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { until } from './chat-harness.mjs';
 
 export const langKey = (lang) => lang.startsWith('en') ? 'en' : 'zh-CN';
@@ -9,6 +10,28 @@ export function labelFor(lang, state, readers, total) {
   if (state === 'read') return `✓✓ ${en ? 'Read' : '已读'} ${readers}/${total}`;
   if (state === 'delivered') return en ? '✓✓ Delivered' : '✓✓ 已送达';
   return en ? '✓ Sent' : '✓ 已发送';
+}
+
+// Drop only the named pair's direct ICE. The third participant must carry
+// real ctrl traffic; neither the signaling relay nor bridge legs are blocked.
+export async function blockReceiptPair(left, right, existingIds) {
+  const [leftId, rightId] = existingIds ?? [randomUUID(), randomUUID()];
+  for (const [peer, self, other] of [[left, leftId, rightId], [right, rightId, leftId]]) {
+    await peer.context.addInitScript(([id, remote]) => {
+      if (!location.hash) return;
+      if (id) localStorage.setItem('v_donz_si_identity_uuid_v1', id);
+      const proto = RTCPeerConnection.prototype;
+      const set = proto.setRemoteDescription, add = proto.addIceCandidate;
+      const blocked = (pc) => !pc._bridgeVia && pc._remotePeerId === remote;
+      proto.setRemoteDescription = function (desc) {
+        if (!blocked(this)) return set.call(this, desc);
+        return set.call(this, { type: desc.type, sdp: desc.sdp.replace(/^a=(?:candidate:.*|end-of-candidates)\r?\n/gm, '') });
+      };
+      proto.addIceCandidate = function (...args) {
+        return blocked(this) ? Promise.resolve() : add.apply(this, args);
+      };
+    }, [existingIds ? null : self, other]);
+  }
 }
 
 export const installWireTap = (context, options) => context.addInitScript(({ hold, roomToken }) => {

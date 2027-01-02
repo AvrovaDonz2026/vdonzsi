@@ -3,7 +3,7 @@
 // A/B reload the same room (stable UUID + IndexedDB) and A restores Read 1/1.
 import { randomBytes } from 'node:crypto';
 import { createChatHarness, enter, send, waitText, until, sleep } from './chat-harness.mjs';
-import { closeRoomDetails, waitMemberNames, bubbleByText, waitReceipt, assertExactReceipt, openReceiptDetails, closeReceiptDetails, assertDetails, getLang, labelFor } from './receipt-harness.mjs';
+import { blockReceiptPair, closeRoomDetails, waitMemberNames, bubbleByText, waitReceipt, assertExactReceipt, openReceiptDetails, closeReceiptDetails, assertDetails, getLang, labelFor } from './receipt-harness.mjs';
 const TOK = randomBytes(3).toString('hex'), harness = createChatHarness(), room = `receipt-reconnect-${TOK}`;
 const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
 const installTap = (context, holdFirstReadAck) => context.addInitScript(({ holdFirst, roomToken }) => {
@@ -12,14 +12,16 @@ const installTap = (context, holdFirstReadAck) => context.addInitScript(({ holdF
   let st = {}; try { st = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch {}
   st.sent ||= []; st.recv ||= []; st.held ||= [];
   const save = () => { try { localStorage.setItem(KEY, JSON.stringify(st)); } catch {} };
-  const isChat = (m) => typeof m?.type === 'string' && m.type.startsWith('chat-'), tapped = new WeakSet();
-  const tapCtrl = (dc) => {
-    if (!dc || tapped.has(dc)) return;
-    tapped.add(dc);
+  st.relaySent ||= []; st.relayRecv ||= [];
+  const isChat = (m) => typeof m?.type === 'string' && m.type.startsWith('chat-');
+  const owners = new WeakMap();
+  const tapCtrl = (dc, pc) => {
+    if (!dc || owners.has(dc)) return;
+    owners.set(dc, pc);
     dc.addEventListener('message', (ev) => {
       if (typeof ev.data !== 'string') return;
       let m; try { m = JSON.parse(ev.data); } catch { return; }
-      if (isChat(m)) { st.recv.push({ raw: ev.data, m }); save(); }
+      if (isChat(m)) { (pc._remotePeerId ? st.recv : st.relayRecv).push({ raw: ev.data, m }); save(); }
     });
   };
   window.__rr = st;
@@ -28,6 +30,12 @@ const installTap = (context, holdFirstReadAck) => context.addInitScript(({ holdF
     if (this.label !== 'ctrl' || typeof data !== 'string') return send.call(this, data);
     let m; try { m = JSON.parse(data); } catch {}
     if (!isChat(m)) return send.call(this, data);
+    // Middle legs forward other peers' traffic. Audit those bytes too, but
+    // never hold their ACKs or replay an already replayed request at C.
+    if (!owners.get(this)._remotePeerId) {
+      st.relaySent.push({ raw: data, m }); save();
+      return send.call(this, data);
+    }
     if (holdFirst && !st.holdUsed && m.type === 'chat-read-ack') { st.holdUsed = true; st.held.push({ raw: data, m }); save(); return; }
     st.sent.push({ raw: data, m }); save();
     // Replay the real recovery request to exercise a peer retrying the same
@@ -36,12 +44,12 @@ const installTap = (context, holdFirstReadAck) => context.addInitScript(({ holdF
     return send.call(this, data);
   };
   const proto = RTCPeerConnection.prototype, create = proto.createDataChannel, add = proto.addEventListener;
-  proto.createDataChannel = function (label, opts) { const dc = create.call(this, label, opts); if (label === 'ctrl') tapCtrl(dc); return dc; };
+  proto.createDataChannel = function (label, opts) { const dc = create.call(this, label, opts); if (label === 'ctrl') tapCtrl(dc, this); return dc; };
   const pcs = new Set();
   proto.addEventListener = function (type, fn, opts) {
     if (type === 'datachannel' && !pcs.has(this)) {
       pcs.add(this);
-      add.call(this, type, (ev) => ev.channel?.label === 'ctrl' && tapCtrl(ev.channel));
+      add.call(this, type, (ev) => ev.channel?.label === 'ctrl' && tapCtrl(ev.channel, this));
     }
     return add.call(this, type, fn, opts);
   };
@@ -123,6 +131,8 @@ try {
   await sleep(700); await Promise.all([storageBarrier(a.page), storageBarrier(b.page)]);
   await Promise.all([a.page.goto('about:blank'), b.page.goto('about:blank')]);
   await waitPeers(c.page, 0, 'C sees both original peers offline');
+  const bridge = process.argv.includes('--bridge');
+  if (bridge) await blockReceiptPair(a, b, [uuidA, uuidB]);
   await enter(a.page, url('push'), nameA); await closeRoomDetails(a.page);
   await waitPeers(a.page, 1, 'A reconnects with only C');
   const langA2 = await getLang(a.page);
@@ -147,11 +157,20 @@ try {
   assert(f.B.held.length === 1 && f.B.held[0].m.id === markerId, 'first read ACK was not held exactly once');
   assert(f.B.sent.filter(({ m }) => m.type === 'chat-read-ack' && m.id === markerId).length === 1 && f.A.recv.some(({ m }) => m.type === 'chat-read-ack' && m.id === markerId), 'expected exactly one reconnect read ACK despite repeated request');
   assert(!f.C.sent.some(({ m }) => (m.type === 'chat-read-ack' || m.type === 'chat-delivery-ack') && m.id === markerId), 'C sent ACK for replay');
+  if (bridge) {
+    const ack = f.B.sent.find(({ m }) => m.type === 'chat-read-ack' && m.id === markerId);
+    for (const phase of ['relayRecv', 'relaySent']) {
+      const frames = f.C[phase];
+      assert(frames.filter(({ raw }) => raw === aReqs[0].raw).length === 2 &&
+        frames.filter(({ raw }) => raw === ack.raw).length === 1, `C.${phase}: expected two unchanged requests and one ACK`);
+    }
+    console.log('PASS C relayed two requests and one ACK unchanged; no endpoint replay at C');
+  }
 
   const forbidden = new Set(['readReceipt', 'pendingReaders', 'readerId', 'readers', 'recipientCount', 'readBy', 'readAt', 'delivery', 'receipt']);
   const scan = (v, where) => { if (Array.isArray(v)) return v.forEach((x) => scan(x, where)); if (v && typeof v === 'object') for (const [k, val] of Object.entries(v)) { assert(!forbidden.has(k), `${where}: leaked local receipt field ${k}`); scan(val, where); } };
   const names = [nameA, nameB, nameC], shorts = [shortA, shortB, shortC];
-  for (const [who, state] of Object.entries(f)) for (const phase of ['sent', 'recv']) for (const { raw, m } of state[phase]) {
+  for (const [who, state] of Object.entries(f)) for (const phase of ['sent', 'recv', 'relaySent', 'relayRecv']) for (const { raw, m } of state[phase]) {
     scan(m, `${who}.${phase}`);
     if (m.type === 'chat-read-request' || m.type === 'chat-read-ack') assert(!names.some((n) => raw.includes(n)) && !shorts.some((s) => raw.toLowerCase().includes(s.toLowerCase())), `${who}.${phase}: ${m.type} leaked identity: ${raw}`);
   }

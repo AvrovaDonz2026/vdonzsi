@@ -28,7 +28,7 @@ const log = (stage, msg) => console.log(`[${stage} +${elapsed()}s] ${msg}`);
 const harness = createChatHarness(log);
 
 import {
-  installWireTap, wireFrames, waitHeldAcks, gateState, releaseGate, replayReadAck,
+  blockReceiptPair, installWireTap, wireFrames, waitHeldAcks, gateState, releaseGate, replayReadAck,
   closeRoomDetails, waitMemberNames, bubbleByText, waitReceipt, assertExactReceipt,
   openReceiptDetails, closeReceiptDetails, assertDetails, getLang, langKey, labelFor,
 } from './receipt-harness.mjs';
@@ -126,6 +126,8 @@ try {
   await installWireTap(a.context, { hold: true, roomToken: room });
   await installWireTap(b.context, { hold: true, roomToken: room });
   await installWireTap(c.context, { hold: true, roomToken: room });
+  const bridge = process.argv.includes('--bridge');
+  if (bridge) await blockReceiptPair(b, c);
   log('launch', 'three Chromium peers up');
 
   await enter(a.page, url('push'), nameA);
@@ -240,6 +242,19 @@ try {
 
   // Reverse direction: B sends; A and C are held delivery+read so delivered
   // alone is again separate from read for the Firefox/Chromium path parity.
+  // The technical peer count includes provisional PCs. C can receive history
+  // later without ever owing a live ACK if B sends before B–C ctrl opens.
+  await Promise.all([
+    waitMemberNames(b.page, [nameA, nameC], 'B has live ctrl to A and C'),
+    waitMemberNames(c.page, [nameB], 'C has live ctrl to B'),
+  ]);
+  if (bridge) {
+    for (const [page, id] of [[b.page, uuidC], [c.page, uuidB]]) {
+      const row = page.locator(`#roomMemberList [data-peer-id="${id}"][data-bridge-via="${uuidA}"]`);
+      assert(await row.count() === 1, 'reverse live message must use A as bridge');
+    }
+    log('bridge', 'B and C both connected via A before reverse send');
+  }
   const markerBack = `receipt-back-${TOK}`;
   await send(b.page, markerBack);
   const backBubble = await waitReceipt(b.page, markerBack, 'sent',
