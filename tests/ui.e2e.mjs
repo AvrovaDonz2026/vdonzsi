@@ -24,8 +24,7 @@
 //  10. Clean exit drops only clean=1 (route args survive) and a reload stays
 //      out of clean mode.
 //  11. Touch geometry at 375x812 and tablet: .btn/.select >= 36px, 36x36
-//      chat delete, the 230px signal select never clips, and the 768x1024
-//      mode grid has no 2+1 orphan.
+//      chat delete, signal select fits and room entry stays above the fold.
 //  12. Heading structure: one h1 per view and no skipped levels; the static
 //      <title> is not empty and is localized by i18n.
 //  13. .pill .dot keeps its 6px size when the label is long.
@@ -39,8 +38,7 @@
 //      beside the visible chat on desktop, and holds invite links/members.
 //  16. Media stage + controls toggle via #roomMediaBtn in file/view modes;
 //      the stage is opened before placeholder contrast is measured.
-//  17. Landing primary action is "Start chatting" on the existing file
-//      route; meeting and viewer stay secondary.
+//  17. Single room entry starts in chat with media controls and invitations.
 //   18. Same-room mode switch (file -> push -> view, embed engine) keeps one
 //      session and swaps the media controls; locale switches re-label the
 //      conversation chrome.
@@ -670,7 +668,7 @@ async function testR08StandaloneExit() {
         }
         await page.fill('#roomInput', roomB);
         await page.selectOption('#signalSelect', 'manual');
-        await page.click('#startFileBtn');
+        await page.click('#enterRoomBtn');
       } else {
         await page.evaluate((id) => { location.hash = `#file=${id}&signal=manual`; }, roomB);
       }
@@ -764,20 +762,25 @@ async function testTouchGeometry() {
   }
 }
 
-async function testModeGridNoOrphan() {
-  const { context, page } = await openPage({ viewport: { width: 768, height: 1024 } });
-  const grid = await page.evaluate(() => {
-    const cards = Array.from(document.querySelectorAll('.mode-grid .mode-card'));
-    const rows = new Map();
-    for (const card of cards) {
-      const top = Math.round(card.getBoundingClientRect().top);
-      rows.set(top, (rows.get(top) || 0) + 1);
-    }
-    return { counts: Array.from(rows.values()), cols: getComputedStyle(document.querySelector('.mode-grid')).gridTemplateColumns };
-  });
-  assert(!(grid.counts.length > 1 && grid.counts[grid.counts.length - 1] === 1),
-    `mode grid orphans one card at 768x1024 (${grid.cols}; rows ${grid.counts.join('+')})`);
-  await context.close();
+async function testLandingEntry() {
+  for (const [width, height] of [[320, 568], [768, 1024]]) {
+    const { context, page } = await openPage({ viewport: { width, height }, touch: true, lang: 'en' });
+    const enter = page.getByRole('button', { name: 'Enter room', exact: true });
+    const box = await enter.boundingBox();
+    assert(box && box.x >= 0 && box.x + box.width <= width && box.y >= 0 && box.y + box.height <= height,
+      `room entry outside ${width}x${height}: ${JSON.stringify(box)}`);
+    await page.selectOption('#signalSelect', 'manual');
+    await page.fill('#roomInput', '');
+    await enter.tap();
+    await page.waitForURL(/#file=[^&]+&signal=manual$/);
+    const roomId = new URLSearchParams(new URL(page.url()).hash.slice(1)).get('file');
+    const frame = await roomFrameOf(page, roomId);
+    assert(!await frame.locator('#roomMediaPanel').isVisible(), 'entry unexpectedly opened media');
+    await frame.locator('#roomDetailsCloseBtn').click();
+    await frame.locator('#roomMediaBtn').click();
+    await frame.locator('#btnStartCam').waitFor({ state: 'visible' });
+    await context.close();
+  }
 }
 
 async function testHeadingStructureAndTitle() {
@@ -942,16 +945,11 @@ async function testContrastAA(contrast) {
 }
 
 async function testLandingPrimaryAction() {
-  for (const [lang, primary] of [['zh-CN', '开始聊天'], ['en', 'Start chatting']]) {
+  for (const [lang, label] of [['zh-CN', '进入房间'], ['en', 'Enter room']]) {
     const { context, page } = await openPage({ lang });
-    const actions = [primary, ...(lang === 'en' ? ['Join meeting', 'Open viewer'] : ['进入会议', '进入观看端'])];
-    for (const [i, id] of ['startFileBtn', 'startPushBtn', 'startViewBtn'].entries()) {
-      const button = page.getByRole('button', { name: actions[i], exact: true });
-      assert(await button.isVisible() && await button.getAttribute('id') === id,
-        `[${lang}] missing or mislabeled ${id}: expected ${actions[i]}`);
-      assert(await button.getByText(actions[i], { exact: true }).isVisible(),
-        `[${lang}] ${id} is missing its visible label`);
-    }
+    const button = page.getByRole('button', { name: label, exact: true });
+    assert(await button.isVisible() && (await button.innerText()).trim() === label,
+      `[${lang}] missing visible or accessible room action: ${label}`);
     await context.close();
   }
   // The primary action reuses the existing file route (shell): no camera,
@@ -959,7 +957,7 @@ async function testLandingPrimaryAction() {
   const { context, page } = await openPage({ lang: 'en' });
   await page.click('#roomInput');
   await page.keyboard.insertText('shared-room-key');
-  await page.click('#startFileBtn');
+  await page.keyboard.press('Enter');
   await page.waitForFunction(() => window.location.hash.startsWith('#file='));
   await page.waitForFunction(() => !document.getElementById('studioView').classList.contains('hidden'));
   const joined = await page.evaluate(() => ({
@@ -1455,7 +1453,7 @@ async function testPinnedSavedRoomCapacity() {
     && pinned('r06-seven-pin', 7).every((r) => sevenIds.includes(r.roomId)),
   `seven-pinned cap changed the wrong entries: ${sevenIds.join(',')}`);
   assert(await seven.page.locator('.toast.ok').count() > 0, 'successful seventh-pinned save had no success toast');
-  await seven.page.click('#startFileBtn');
+  await seven.page.click('#enterRoomBtn');
   await seven.page.waitForFunction(() => document.querySelector('.conversation-row[data-room-id="r06-seven-new"]')?.dataset.live === 'true');
   await seven.context.close();
 
@@ -1482,7 +1480,7 @@ async function testPinnedSavedRoomCapacity() {
     assert(await eight.page.evaluate((key) => localStorage.getItem(key), KEY) === beforeSave,
       `${lang} failed save changed saved metadata or order`);
     assert(await eight.page.locator('iframe[data-room-frame]').count() === 0
-      && await eight.page.locator('#startFileBtn').isVisible(),
+      && await eight.page.locator('#enterRoomBtn').isVisible(),
     `${lang} failed save hid the landing action or joined a room`);
 
     await eight.page.goto(`http://127.0.0.1:${server.port}/index.html#file=r06-eight-new&signal=manual`, { waitUntil: 'load' });
@@ -1497,7 +1495,7 @@ async function testPinnedSavedRoomCapacity() {
     await eight.page.click('#brandHomeBtn');
     await eight.page.waitForFunction(() => !document.getElementById('landingView').classList.contains('hidden'));
     await eight.page.fill('#roomInput', 'r06-eight-new');
-    await eight.page.click('#startFileBtn');
+    await eight.page.click('#enterRoomBtn');
     await eight.page.waitForFunction(() => document.querySelector('iframe[data-room-id="r06-eight-new"]')?.getAttribute('aria-hidden') === 'false');
     assert(await temporaryFrame.evaluate((el) => el === document.querySelector('iframe[data-room-frame]')),
       're-entering a temporary room replaced its running frame');
@@ -1542,7 +1540,7 @@ async function testPinnedSavedRoomCapacity() {
       await full.page.selectOption('#signalSelect', 'manual');
     }
     const beforeRefusal = await shellSnapshot();
-    if (fromHome) await full.page.click('#startFileBtn');
+    if (fromHome) await full.page.click('#enterRoomBtn');
     else await full.page.evaluate(() => { window.location.hash = '#file=r06-live-fifth&signal=manual'; });
     // Wait for the attempted route to be rejected, not a frame count that was
     // already four before the hashchange handler had a chance to run.
@@ -1561,10 +1559,10 @@ async function testPinnedSavedRoomCapacity() {
     assert(await currentEngine.locator('#chatInput').inputValue() === 'r06-running-draft',
       'refusing the fifth room lost a running room draft');
     if (fromHome) {
-      assert(await full.page.locator('#startFileBtn').isVisible() && await full.page.locator('#startFileBtn').isEnabled(),
+      assert(await full.page.locator('#enterRoomBtn').isVisible() && await full.page.locator('#enterRoomBtn').isEnabled(),
         'fifth-from-home refusal left no usable landing action');
       await full.page.fill('#roomInput', four[3].roomId);
-      await full.page.click('#startFileBtn');
+      await full.page.click('#enterRoomBtn');
     } else {
       // Selecting another existing room at capacity must still be allowed.
       await full.page.locator(`.conversation-row[data-room-id="${four[0].roomId}"] .conversation-item`).click();
@@ -2492,7 +2490,7 @@ async function main() {
     ['clean exit hash', () => testCleanExitHash()],
     ['R08 standalone exit + background ownership', () => testR08StandaloneExit()],
     ['touch geometry', () => testTouchGeometry()],
-    ['mode grid orphan', () => testModeGridNoOrphan()],
+    ['touch room entry + media', () => testLandingEntry()],
     ['heading structure + title', () => testHeadingStructureAndTitle()],
     ['i18n own-property guard', () => testI18nOwnPropertyGuard()],
     ['pill dot shrink', () => testPillDotShrink()],

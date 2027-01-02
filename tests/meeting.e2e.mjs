@@ -1229,14 +1229,14 @@ function identitySnapshotOk(reads) {
     };
     // Fresh navigations into a new tracker room (persistent contexts/pages).
     // Multi-room shell: drive the embedded engine route directly (?embed=1,
-    // top-level = plain fully-visible engine page) so #startPushBtn and the
+    // top-level = plain fully-visible engine page) so #enterRoomBtn and the
     // in-room controls stay on ONE document; the shell parent would host the
     // room in an iframe this page-level test cannot drive.
     await receiver.page.goto(`${baseUrl}?embed=1`, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await receiver.page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+    await receiver.page.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
     try { await receiver.page.evaluate((url) => { try { localStorage.setItem('v_donz_si_trackers_v2', JSON.stringify([url])); } catch {} }, relayUrl); } catch {}
     await receiver.page.selectOption('#signalSelect', 'tracker');
-    await receiver.page.click('#startPushBtn');
+    await receiver.page.click('#enterRoomBtn');
     await receiver.page.waitForFunction(() => {
       const el = document.querySelector('#meetingUrlInput');
       return el && el.value && el.value.length > 10;
@@ -1612,11 +1612,11 @@ try {
   phase = 'entry';
   const p1 = parts[0];
   // Multi-room shell: the creator drives the embedded engine route directly
-  // (?embed=1, top-level = plain fully-visible engine page) so #startPushBtn
+  // (?embed=1, top-level = plain fully-visible engine page) so #enterRoomBtn
   // and every in-room control stay on ONE document; the shell parent would
   // host this room in an iframe that page-level helpers cannot reach.
   await p1.page.goto(`${baseUrl}?embed=1`, { waitUntil: 'domcontentloaded', timeout: 30000 });
-  await p1.page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+  await p1.page.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
   // Identity regression: the persisted per-browser UUID is generated once
   // and reused across reloads (local only; live smoke may target an older
   // deployed revision).
@@ -1627,7 +1627,7 @@ try {
     const firstUuid = await readUuid();
     if (!IDENTITY_UUID_RE.test(firstUuid)) throw new Error('entry: identity UUID not persisted/valid on first load: ' + JSON.stringify(firstUuid));
     await p1.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
-    await p1.page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+    await p1.page.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
     const reloadUuid = await readUuid();
     if (reloadUuid !== firstUuid) throw new Error('entry: identity UUID changed across reload: ' + JSON.stringify({ firstUuid, reloadUuid }));
     log('entry', 'identity UUID persisted and stable across reload');
@@ -1664,14 +1664,14 @@ try {
     }
     log('entry', 'PASS home signal selection refreshed all three links on each method change');
   }
-  await p1.page.click('#startPushBtn');
+  await p1.page.click('#enterRoomBtn');
   await p1.page.waitForFunction(() => {
     const el = document.querySelector('#meetingUrlInput');
     return el && el.value && el.value.length > 10;
   }, null, { timeout: 20000 });
   const meetingUrl = (await p1.page.inputValue('#meetingUrlInput')).replace(/([^?#]+)#/, '$1?embed=1#');
-  if (!meetingUrl) throw new Error('entry: meetingUrlInput empty after #startPushBtn');
-  log('entry', 'creator entered via #startPushBtn; meeting link obtained (not logged)');
+  if (!meetingUrl) throw new Error('entry: meetingUrlInput empty after #enterRoomBtn');
+  log('entry', 'creator entered via #enterRoomBtn; meeting link obtained (not logged)');
   // Regression: the user-editable custom ID (persisted display identity,
   // labeled 自定义 ID（显示名称）/ Custom ID (display name); the generated
   // peerId stays the private routing key) saved BEFORE peers join must

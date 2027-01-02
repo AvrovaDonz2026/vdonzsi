@@ -81,7 +81,7 @@
       </svg>
     </div>
 
-    <div class="room-box">
+    <form class="room-box" id="roomForm">
       <div class="room-box-label">
         <label for="roomInput" data-i18n="room.label">房间密钥</label>
         <select class="select" id="signalSelect" data-i18n-title="signal.select.title" data-i18n-aria-label="signal.select.title" title="选择信令方式" aria-label="选择信令方式">
@@ -109,25 +109,11 @@
           </button>
         </div>
       </div>
-    </div>
-
-    <div class="mode-grid">
-      <button type="button" class="mode-card" id="startFileBtn" aria-labelledby="chatEntryTitle" aria-describedby="chatEntryHint">
-        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6 4h15a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3h-9l-7 5v-5a3 3 0 0 1-2-3V7a3 3 0 0 1 3-3ZM9 10h9M9 14h6"/><path d="M28 11a3 3 0 0 1 1 2v10a3 3 0 0 1-2 3v4l-6-4h-7"/></svg>
-        <span class="mode-title" id="chatEntryTitle" data-i18n="card3.btn">开始聊天</span>
-        <span id="chatEntryHint" data-i18n="card3.p">发消息、传文件，无需打开摄像头</span>
+      <button class="btn" type="submit" id="enterRoomBtn">
+        <span data-i18n="room.enter">进入房间</span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>
       </button>
-      <button type="button" class="mode-card" id="startPushBtn" aria-labelledby="meetingEntryTitle" aria-describedby="meetingEntryHint">
-        <svg viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="7" width="19" height="18" rx="3"/><path d="m21 13 9-5v16l-9-5M7 12h4"/></svg>
-        <span class="mode-title" id="meetingEntryTitle" data-i18n="card1.btn">进入会议</span>
-        <span id="meetingEntryHint" data-i18n="card1.p">视频通话，或共享你的屏幕</span>
-      </button>
-      <button type="button" class="mode-card" id="startViewBtn" aria-labelledby="viewerEntryTitle" aria-describedby="viewerEntryHint">
-        <svg viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="5" width="28" height="19" rx="3"/><path d="m13 10 7 4.5-7 4.5ZM16 24v4m-6 0h12"/></svg>
-        <span class="mode-title" id="viewerEntryTitle" data-i18n="card2.btn">进入观看端</span>
-        <span id="viewerEntryHint" data-i18n="card2.p">观看直播，或将画面接入 OBS</span>
-      </button>
-    </div>
+    </form>
 
     <section class="saved-rooms-box" id="savedRoomsSection" aria-labelledby="savedRoomsTitle">
       <div class="room-box-label">

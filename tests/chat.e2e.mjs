@@ -1949,7 +1949,7 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
       const cardCountE = await p3.page.locator('#chatList .chat-msg').filter({ hasText: 'oversize' }).count();
       assert(cardCountE === 0, `oversize-gate test: ${cardCountE} cards leaked for the rejected file, want 0`);
       // Leave roomE: the defect-6 startup-prune block expects P3 on the
-      // homepage (its #startPushBtn landmark wait).
+      // homepage (its #enterRoomBtn landmark wait).
       await p3.page.locator('#leaveRoomBtn').click();
       await until(async () => (await p3.page.locator('#peerCountLabel').textContent())?.trim()?.match(/\d+/)?.[0] === '0' || null, 'P3 left oversize room E');
     }
@@ -2013,7 +2013,7 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
     // p3 reloaded on the HOMEPAGE (it left room C earlier): #chatInput lives
     // inside the hidden #studioView, so it can never become visible here.
     // Wait for a real homepage landmark instead.
-    await p3.page.locator('#startPushBtn').waitFor({ state: 'visible', timeout: 30000 });
+    await p3.page.locator('#enterRoomBtn').waitFor({ state: 'visible', timeout: 30000 });
     await sleep(1500); // pruner + any debounced flush fully settled
     const snapPrune = await idbSnapshot(p3);
     // Row identity: msgs ciphertext values are opaque, so assert via KEY
@@ -2144,12 +2144,12 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
     // app root explicitly (deterministic: clears the hash, no dependency on
     // the leave flow's async timing) — then reload.
     await p3.page.goto(`${root}`, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await p3.page.locator('#startPushBtn').waitFor({ state: 'visible', timeout: 30000 });
+    await p3.page.locator('#enterRoomBtn').waitFor({ state: 'visible', timeout: 30000 });
     // REAL reload: the startup pruner runs against the legacy rooms (they
     // have no sidecar rows — the pruner must skip them) BEFORE the
     // in-room migration gets a chance.
     await p3.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
-    await p3.page.locator('#startPushBtn').waitFor({ state: 'visible', timeout: 30000 });
+    await p3.page.locator('#enterRoomBtn').waitFor({ state: 'visible', timeout: 30000 });
     await sleep(1500);
     const legacySurvival = await p3.page.evaluate(async ({ tokenA, tokenB }) => {
       const enc = new TextEncoder();

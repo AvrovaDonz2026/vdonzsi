@@ -307,9 +307,7 @@ import {
         savedRoomList: $('savedRoomList'),
         regenRoomBtn: $('regenRoomBtn'),
         copyRoomBtn: $('copyRoomBtn'),
-        startPushBtn: $('startPushBtn'),
-        startViewBtn: $('startViewBtn'),
-        startFileBtn: $('startFileBtn'),
+        roomForm: $('roomForm'),
         signalConfigBtn: $('signalConfigBtn'),
         signalConfigDialog: $('signalConfigDialog'),
         signalConfigCloseBtn: $('signalConfigCloseBtn'),
@@ -2462,7 +2460,7 @@ import {
           // Sessions with pre-negotiated sendrecv slots (envelope/manual offers,
           // any method) already replaced tracks — adding tracks here would
           // create extra m-lines, so only legacy tracker SDP renegotiates.
-          if (state.localStream && state.mode === 'push' && !session.negotiated) {
+          if (state.localStream && !session.negotiated) {
             if (attachStreamToPc(session.pc, state.localStream) || session.renegotiationPending) {
               queueLegacyRenegotiation(session);
             }
@@ -3264,7 +3262,7 @@ import {
           session.monitor = null;
           session.statsSample = null;
         });
-        if (state.mode === 'push') renderReceiverMonitors();
+        if (state.mode === 'push' || state.mode === 'file') renderReceiverMonitors();
       }
 
       function renderReceiverMonitors() {
@@ -3294,7 +3292,7 @@ import {
           nameSpan.textContent = session.remoteDisplayName || devLabel;
           div.appendChild(nameSpan);
           const parts = [];
-          if (state.mode === 'push') {
+          if (state.mode === 'push' || state.localStream) {
             const m = session.monitor;
             if (m && m.res) parts.push(t('rcv.metrics.partial', { res: m.res, fps: m.fps ?? '--' }));
             else parts.push(t('rcv.wait'));
@@ -10816,7 +10814,7 @@ import {
           // recv-only offer gets the stream via the ctrl-open attach +
           // legacy renegotiation path (startMedia's connected-peers loop
           // above covers the reverse order).
-          if (state.mode === 'push' && state.trackerRoute) {
+          if (state.trackerRoute) {
             await refreshPendingOffers(state.runId);
           }
 
@@ -10950,7 +10948,7 @@ import {
           const roomId = state.roomId;
           const mode = state.mode;
           const capture = state.localStream;
-          const isPush = mode === 'push';
+          const isPush = mode === 'push' || (mode === 'file' && !!capture);
           const connectedSessions = Array.from(state.peers.values()).filter(isPeerTransportConnected);
           const connectedSet = new Set(connectedSessions);
           try {
@@ -10999,7 +10997,7 @@ import {
             }));
 
             if (state.roomEpoch !== epoch || state.roomId !== roomId || state.mode !== mode ||
-              (isPush && state.localStream !== capture)) return;
+              state.localStream !== capture) return;
 
             let firstUpdated = false;
             for (const result of reports) {
@@ -12467,8 +12465,8 @@ import {
       // also the re-render path on language change.
       function renderModeTexts(m) {
         els.receiverMonitorCard.classList.toggle('hidden', m !== 'push' && m !== 'file');
-        els.meetingLinkWrap.classList.toggle('hidden', m !== 'push');
-        if (m === 'push') renderReceiverMonitors();
+        els.meetingLinkWrap.classList.toggle('hidden', m !== 'push' && m !== 'file');
+        if (m === 'push' || m === 'file') renderReceiverMonitors();
         if (m === 'home') {
           els.controlsCardTitle.textContent = t('controls.push');
           els.hudRoleChip.textContent = 'MODE';
@@ -14746,23 +14744,12 @@ import {
         copyText(els.roomInput.value.trim(), t('room.copied'));
       });
 
-      els.startPushBtn.addEventListener('click', () => {
-        const room = normalizeRoomToken(els.roomInput.value) || generateMnemonicToken(10);
-        window.location.hash = formatRoomHash({ mode: 'push', roomId: room, signal: els.signalSelect.value });
-      });
-
-      els.startViewBtn.addEventListener('click', () => {
-        const room = normalizeRoomToken(els.roomInput.value);
-        if (!room) {
-          showToast(t('room.need'), 'err');
-          return;
-        }
-        window.location.hash = formatRoomHash({ mode: 'view', roomId: room, signal: els.signalSelect.value });
-      });
-
-      els.startFileBtn.addEventListener('click', () => {
-        const room = normalizeRoomToken(els.roomInput.value) || generateMnemonicToken(10);
-        window.location.hash = formatRoomHash({ mode: 'file', roomId: room, signal: els.signalSelect.value });
+      els.roomForm.addEventListener('submit', (event) => {
+        event.preventDefault();
+        const roomId = normalizeRoomToken(els.roomInput.value) || generateMnemonicToken(10);
+        // Reopening a live meeting by key must not replace its running frame.
+        const mode = shellRoomOf(roomId)?.mode || 'file';
+        window.location.hash = formatRoomHash({ mode, roomId, signal: els.signalSelect.value });
       });
 
       els.signalSelect.addEventListener('change', () => {

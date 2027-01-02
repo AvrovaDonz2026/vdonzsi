@@ -243,12 +243,12 @@ try {
 
   // A enters the room first (nostr so the local relay carries signaling).
   // Multi-room shell: drive the embedded engine route directly (?embed=1,
-  // top-level = plain fully-visible engine page) so #startPushBtn and the
+  // top-level = plain fully-visible engine page) so #enterRoomBtn and the
   // in-room controls are on ONE document instead of the shell parent.
   await pageA.goto(`${baseUrl}?embed=1`, { waitUntil: 'domcontentloaded', timeout: 30000 });
-  await pageA.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+  await pageA.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
   await pageA.selectOption('#signalSelect', 'nostr');
-  await pageA.click('#startPushBtn');
+  await pageA.click('#enterRoomBtn');
   await pageA.waitForFunction(() => {
     const el = document.querySelector('#meetingUrlInput');
     return el && el.value && el.value.length > 10;
@@ -257,7 +257,7 @@ try {
   // usable, so B's opening hello cannot be published into a void.
   await waitRelayReady(pageA, 'A');
   const meetingUrl = (await pageA.inputValue('#meetingUrlInput')).replace(/([^?#]+)#/, '$1?embed=1#');
-  if (!meetingUrl) throw new Error('A: meetingUrlInput empty after #startPushBtn');
+  if (!meetingUrl) throw new Error('A: meetingUrlInput empty after #enterRoomBtn');
   log('setup', 'A entered room; meeting link obtained');
 
   // A starts camera, THEN saves its custom ID (nothing sent yet: no peers).

@@ -149,9 +149,9 @@ flowchart LR
 | `#file=<密钥>` | 文件快传 | 空值在进入时生成密钥 | 不看 `clean`；普通路由由 shell 托管。 |
 | 其它/未知参数 | home | 回首页 | 只认 `push`/`view`/`file`。 |
 
-`signal` 参数只接受 `auto`、`tracker`、`mqtt`、`nostr`、`manual`；其它值归一化为空。首次进房缺 `signal` 时走旧版 Tracker 路径；shell 重新打开已有房间时可沿用保存的方式。首页三个进入按钮都会写回 `&signal=<下拉值>`；「进入观看端」要求先有密钥，空值提示 `room.need`；会议与文件按钮允许自动生成。首页主按钮「开始聊天」复用原来的文件按钮和 `#file=` 路由（不新增路由、不改连接方式）；会议/观看为次级入口。
+`signal` 参数只接受 `auto`、`tracker`、`mqtt`、`nostr`、`manual`；其它值归一化为空。首次进房缺 `signal` 时走旧版 Tracker 路径；shell 重新打开已有房间时可沿用保存的方式。首页「进入房间」和密钥框回车使用同一入口，空密钥自动生成，默认进入 `#file=` 会话；已有运行中的房间沿用其模式。首页提交始终写回 `&signal=<下拉值>`。参会、观看和 OBS 链接仍按原路由进入。
 
-分享链接由 `buildShareUrls()` 生成四条：`chat` 为 `#file=<密钥>`（聊天/文件邀请，常驻显示），`push` 为 `#push=<密钥>`（参会链接，只在 push/会议模式显示，`meetingLinkWrap`），`obs` 为 `#view=<密钥>&clean=1`，`view` 为 `#view=<密钥>`；当前信令方式不是 `tracker` 时四者都追加 `&signal=<方式>`。分享链接始终去掉内部的 `?embed=1` 参数，收到链接的人打开的是普通页面而不是 shell 帧。
+分享链接由 `buildShareUrls()` 生成四条：`chat` 为 `#file=<密钥>`（聊天/文件邀请，常驻显示），`push` 为 `#push=<密钥>`（参会链接，在聊天和会议模式显示，`meetingLinkWrap`），`obs` 为 `#view=<密钥>&clean=1`，`view` 为 `#view=<密钥>`；当前信令方式不是 `tracker` 时四者都追加 `&signal=<方式>`。分享链接始终去掉内部的 `?embed=1` 参数，收到链接的人打开的是普通页面而不是 shell 帧。
 
 **多房间 shell（同一标签页）**：普通的 `#file` / `#push` / `#view` 房间由父页面 shell 托管：每个已加入房间在自己的同源 iframe（`…?embed=1#<模式>=<密钥>&signal=…`）里运行完整的单房间引擎，shell 只负责已保存清单、可见性、未读和生命周期。切换房间只切换 iframe 可见性（`shellShowRoom`），**不调用** `leaveCurrentRoom`/`enterMode`，所以后台房间保持连接。外层 URL 用 `history.replaceState` 始终指向可见房间（切换后刷新会重新加入它）；`#view=…&clean=1` 的 OBS 纯净模式仍是直接单房间页面，不进入 shell。`?embed=1` 在顶层打开时是普通引擎页面（隐藏 shell 自己的侧栏等），只有被 shell iframe 承载时才进入隐藏、受限模式。
 

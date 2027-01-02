@@ -365,7 +365,7 @@ try {
     page.on('pageerror', (e) => log(name + ':pageerror', String((e && e.message) || e)));
     const home = async (p) => {
       await p.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      await p.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await p.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
     };
 
     if (!runCase('migration')) await home(page);
@@ -486,7 +486,7 @@ try {
         log(name, 'legacy attachment download delivered legacy.bin with the exact seeded bytes');
       }
       await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await page.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
     }
 
     // ---- Gated load vs durable writes: a pre-merge flush (pagehide) must not
@@ -511,7 +511,7 @@ try {
       // Load the embed route armed, then enter the room via the hash so the
       // entry load runs under the gate in this same document.
       await page.goto(`${baseUrl}?embed=1`, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await page.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
       const gateUrl = `${baseUrl}?embed=1#push=${encodeURIComponent(gateTok)}&signal=nostr`;
       await page.evaluate((u) => { window.location.hash = new URL(u).hash; }, gateUrl);
       await poll(() => page.evaluate(() => !!(window.__vdsGate && window.__vdsGate.hits >= 1)),
@@ -550,7 +550,7 @@ try {
         `${name} gated attachment bytes wrong: len=${got.buf.length}`);
       log(name, 'gated load kept durable records/exclusion and the v4 attachment');
       await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await page.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
     }
 
     // ---- Loading status: must be cleared after the real load (never cached
@@ -610,7 +610,7 @@ try {
       }, `${name} too-long status re-translated back to zh`, 15000);
       await page.fill('#chatInput', '');
       await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await page.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
       log(name, 'loading status cleared after load; interpolated status re-rendered on language switches');
     }
 
@@ -638,7 +638,7 @@ try {
       // Same arming rule as the gate block above: the marker arms only the
       // NEXT document, so load the embed route armed and enter by hash.
       await page.goto(`${baseUrl}?embed=1`, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await page.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
       const clearUrl = `${baseUrl}?embed=1#push=${encodeURIComponent(clearTok)}&signal=nostr`;
       await page.evaluate((u) => { window.location.hash = new URL(u).hash; }, clearUrl);
       await poll(() => page.evaluate(() => !!(window.__vdsGate && window.__vdsGate.hits >= 1)),
@@ -689,7 +689,7 @@ try {
       assert(!uiHasOld, `${name} cleared stored history resurfaced in the UI after the suspended clear`);
       // Leave + re-enter (no peers: durable reload only).
       await page.click('#leaveRoomBtn');
-      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await page.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
       await page.goto(clearUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await page.waitForSelector('#chatInput', { state: 'visible', timeout: 30000 });
       await poll(() => page.evaluate((txt) =>
@@ -706,7 +706,7 @@ try {
         `${name} cleared history resurrected after leave/re-entry: ${JSON.stringify(reentry)}`);
       // Real reload, then the same room again: tombstones remain durable.
       await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await page.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
       await page.goto(clearUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await page.waitForSelector('#chatInput', { state: 'visible', timeout: 30000 });
       await poll(() => page.evaluate((txt) =>
@@ -724,7 +724,7 @@ try {
       assert(cleared.keys.every((k) => !k.startsWith(cleared.e.fp + '|')),
         `${name} cleared attachment byte rows survived the suspended clear: ${JSON.stringify(cleared.keys)}`);
       await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await page.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
       log(name, 'clear during suspended decrypt kept only post-clear send; tombstones survive leave/reload');
     }
 
@@ -745,7 +745,7 @@ try {
         await writer.waitForFunction(() => document.querySelector('.chat-msg .chat-text')?.textContent === 'prectx-before');
       }
       await page.goto(`${baseUrl}?embed=1`, { waitUntil: 'domcontentloaded' });
-      await page.locator('#startPushBtn').waitFor({ state: 'visible' });
+      await page.locator('#enterRoomBtn').waitFor({ state: 'visible' });
       await page.evaluate((url) => {
         const derive = crypto.subtle.deriveKey.bind(crypto.subtle);
         const gate = window.__r01DeriveGate = { claimed: false, release: null };
@@ -793,7 +793,7 @@ try {
         `${name} R01 pre-context post-clear send was tombstoned`);
       await observer.close();
       await page.locator('#leaveRoomBtn').click();
-      await page.locator('#startPushBtn').waitFor({ state: 'visible' });
+      await page.locator('#enterRoomBtn').waitFor({ state: 'visible' });
       await writer.close();
       log(name, `R01 pre-context ${clear ? 'clear plus cross-tab/local post-click sends' : 'local unsaved send'} preserved on fresh page`);
     }
@@ -839,13 +839,13 @@ try {
         return e && e.records.some((r) => r.text === appendText) ? e : null;
       }, `${name} R01 append durable before stale leave`, 20000);
       await r01B.locator('#leaveRoomBtn').click();
-      await r01B.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await r01B.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
       await poll(async () => {
         const e = await callHelpers(page, async (h, t) => h.readEntry(t.tok), { tok: r01Tok });
         return e && e.records.some((r) => r.text === appendText) ? e : null;
       }, `${name} R01 stale leave preserves append`, 20000);
       await page.locator('#leaveRoomBtn').click();
-      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await page.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
 
       // Re-enter both tabs with a shared snapshot, then A clears while B is
       // stale. B's reverse leave must not resurrect the cleared cards.
@@ -862,14 +862,14 @@ try {
         return e && e.records.length === 0 && e.exclusions.some((x) => x && x.id) ? e : null;
       }, `${name} R01 clear durable tombstones`, 20000);
       await r01B.locator('#leaveRoomBtn').click();
-      await r01B.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await r01B.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
       await page.locator('#leaveRoomBtn').click();
-      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await page.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
       await openRoom(r01C);
       await poll(() => r01C.evaluate(() => !(document.getElementById('chatList')?.textContent || '').includes('r01-append-')),
         `${name} R01 clear not resurrected on observer`, 20000);
       await r01C.locator('#leaveRoomBtn').click();
-      await r01C.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await r01C.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
 
       // Single delete has its own tombstone identity. Keep a second card so
       // the observer proves this is not an accidental whole-room replacement.
@@ -891,16 +891,16 @@ try {
           && e.exclusions.some((x) => x && x.id) ? e : null;
       }, `${name} R01 single delete durable tombstone`, 20000);
       await r01B.locator('#leaveRoomBtn').click();
-      await r01B.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await r01B.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
       await page.locator('#leaveRoomBtn').click();
-      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await page.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
       await openRoom(r01C);
       await poll(() => r01C.evaluate((v) => {
         const text = document.getElementById('chatList')?.textContent || '';
         return text.includes(v.keep) && !text.includes(v.drop);
       }, { keep: clearText, drop: deleteText }), `${name} R01 observer keeps non-deleted card`, 20000);
       await r01C.locator('#leaveRoomBtn').click();
-      await r01C.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await r01C.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
       await r01B.close();
       await r01C.close();
       log(name, 'R01 cross-tab append/clear/single-delete stale-leave regression passed');
@@ -960,10 +960,10 @@ try {
       const expectedIds = latest.records.map((rec) => rec.id);
       await observe(expectedIds, `R01 ${staleCount}-record stale window before leave`);
       await stale.locator('#leaveRoomBtn').click();
-      await stale.locator('#startPushBtn').waitFor({ state: 'visible' });
+      await stale.locator('#enterRoomBtn').waitFor({ state: 'visible' });
       await observe(expectedIds, `R01 ${staleCount}-record stale window after leave`);
       await page.locator('#leaveRoomBtn').click();
-      await page.locator('#startPushBtn').waitFor({ state: 'visible' });
+      await page.locator('#enterRoomBtn').waitFor({ state: 'visible' });
       await stale.close();
       log(name, `R01 stale m1..m${staleCount} leave preserved exact latest 200 ids/order on fresh pages`);
     }
@@ -1038,9 +1038,9 @@ try {
         === JSON.stringify(expectedIds), `${name} R01 after-clear-release observer ids/order`);
       await observerAfter.close();
       await sender.locator('#leaveRoomBtn').click();
-      await sender.locator('#startPushBtn').waitFor({ state: 'visible' });
+      await sender.locator('#enterRoomBtn').waitFor({ state: 'visible' });
       await page.locator('#leaveRoomBtn').click();
-      await page.locator('#startPushBtn').waitFor({ state: 'visible' });
+      await page.locator('#enterRoomBtn').waitFor({ state: 'visible' });
       await sender.close();
       log(name, 'R01 gated clear preserves post-click cross-tab sends and excludes only pre-click ids');
     }
@@ -1079,7 +1079,7 @@ try {
       assert(errors.length === 0, `${name} R01 closing database caused an unhandled clear error: ${errors.join('; ')}`);
       page.off('pageerror', onError);
       await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
-      await page.locator('#startPushBtn').waitFor({ state: 'visible' });
+      await page.locator('#enterRoomBtn').waitFor({ state: 'visible' });
       log(name, 'R01 closing cached database still clears UI synchronously and reports durable failure without page errors');
     }
 
@@ -1136,7 +1136,7 @@ try {
         return entry?.revision > (before.revision || 0) ? entry : null;
       }, `${name} R01 acknowledged-insert queued flush completes after compare/retry`);
       await page.locator('#leaveRoomBtn').click();
-      await page.locator('#startPushBtn').waitFor({ state: 'visible' });
+      await page.locator('#enterRoomBtn').waitFor({ state: 'visible' });
       const observer = await context.newPage();
       await observer.goto(url, { waitUntil: 'domcontentloaded' });
       await observer.waitForFunction(() => document.querySelectorAll('.chat-msg').length === 200);
@@ -1210,7 +1210,7 @@ try {
       assert(errors.length === 0, `${name} versionchange reopen raised page errors: ${JSON.stringify(errors)}`);
       assert(reopened.records.length >= 3, `${name} reopened write lost records: ${JSON.stringify(reopened.records)}`);
       await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await page.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
       log(name, `versionchange reopen: v${bumped} concurrent writes persisted without errors`);
     }
 
@@ -1282,7 +1282,7 @@ try {
         `${name} legacy packed attachment read failed (len=${lp.buf.length})`);
       log(name, 'legacy packed (no v) attachment row still readable');
       await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await page.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
     }
 
     // ---- Legacy packed geometry: the payload must be exactly the expected
@@ -1319,7 +1319,7 @@ try {
       await expectNoDownloadAndUnavailable(page, 'unknown-version.bin', `${name} unknown attachment row version`);
       log(name, 'legacy packed geometry: zero-byte legacy kept; stripped-v4/trailing/unknown rejected');
       await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+      await page.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
     }
 
     const expired = `st-exp-${TOK}`;

@@ -191,11 +191,11 @@ try {
 
   const homeUuid = async (page, who) => {
     await page.goto(`${baseUrl}?embed=1`, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+    await page.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
     const first = await readUuid(page);
     if (!UUID_RE.test(first)) throw new Error(`${who}: persisted identity UUID missing/invalid on first load: ${JSON.stringify(first)}`);
     await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
-    await page.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
+    await page.waitForSelector('#enterRoomBtn', { state: 'visible', timeout: 20000 });
     const second = await readUuid(page);
     if (second !== first) throw new Error(`${who}: identity UUID changed across reload: ${JSON.stringify({ first, second })}`);
     log('setup', `${who} UUID persisted across reload: ${first.slice(0, 8)}…`);
@@ -207,17 +207,17 @@ try {
   if (uuidA.slice(0, 8) === uuidB.slice(0, 8)) throw new Error('identity: short UUID display collision: ' + JSON.stringify({ uuidA, uuidB }));
   log('setup', 'PASS two independent profiles with identical default fingerprint signals have distinct UUIDs');
 
-  // A creates the push room on the local relay, starts camera, and saves the
+  // A creates the room on the local relay, starts camera, and saves the
   // shared human display ID BEFORE B joins.
   await pageA.selectOption('#signalSelect', 'nostr');
-  await pageA.click('#startPushBtn');
+  await pageA.click('#enterRoomBtn');
   await pageA.waitForFunction(() => {
     const el = document.querySelector('#meetingUrlInput');
     return el && el.value && el.value.length > 10;
   }, null, { timeout: 20000 });
   await until(() => pageA.evaluate(() => !!document.querySelector('#nostrStatusList .badge.ok')), 'A relay ready', 30000);
   const meetingUrl = (await pageA.inputValue('#meetingUrlInput')).replace(/([^?#]+)#/, '$1?embed=1#');
-  if (!meetingUrl) throw new Error('A: meetingUrlInput empty after #startPushBtn');
+  if (!meetingUrl) throw new Error('A: meetingUrlInput empty after #enterRoomBtn');
   await showRoomMedia(pageA);
   await pageA.waitForSelector('#btnStartCam', { state: 'visible', timeout: 30000 });
   await pageA.click('#btnStartCam');

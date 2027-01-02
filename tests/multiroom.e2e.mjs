@@ -593,21 +593,21 @@ async function runR05(local, remote, baseUrl) {
     }
     const saved = await savedOf();
     assert(saved.mode === mode && saved.signal === signal, `${label}: saved preference mismatch`);
-    assert(snapshot.meeting === (mode === 'push') && snapshot.media === (mode === 'push'), `${label}: wrong meeting/media controls`);
+    assert(snapshot.meeting && snapshot.media === (mode === 'push'), `${label}: wrong meeting/media controls`);
     assert(snapshot.manual === (signal === 'manual') && snapshot.chatEnabled && snapshot.cameraEnabled, `${label}: wrong usable controls`);
     if (signal === 'manual') assert(snapshot.sockets.length === 0, `${label}: manual engine opened signaling sockets`);
     else assert(snapshot.sockets.length > 0 && snapshot.sockets.every((socket) => socket.url === endpoint), `${label}: wrong signaling endpoint`);
     await assertOther(label);
   };
-  const startFromHome = async (mode, signal) => {
+  const startFromHome = async (signal) => {
     await local.locator('#brandHomeBtn').click();
     await local.locator('#roomInput').fill(room);
     await local.locator('#signalSelect').selectOption(signal);
-    await local.locator(mode === 'push' ? '#startPushBtn' : '#startFileBtn').click();
+    await local.locator('#enterRoomBtn').click();
   };
   await assertConfig('file', 'manual', 'R05 initial');
   const initialDocument = await documentOf();
-  await startFromHome('file', 'manual');
+  await startFromHome('manual');
   await waitForVisibleRoom(local, room, 'R05 identical file config');
   assert(await documentOf() === initialDocument, 'R05 identical config rebuilt iframe');
   await assertConfig('file', 'manual', 'R05 identical file config');
@@ -640,8 +640,10 @@ async function runR05(local, remote, baseUrl) {
       await route.abort();
     } else await route.continue();
   });
+  const invitation = await (await roomView(local, room)).locator('#meetingUrlInput').inputValue();
+  await local.locator('#brandHomeBtn').click();
   const acceptedMode = local.waitForEvent('dialog').then((dialog) => dialog.accept());
-  await startFromHome('push', 'manual');
+  await local.goto(invitation);
   await acceptedMode;
   await requestHeld;
   assert(await documentOf() === initialDocument, 'R05 replaced original before READY');
@@ -736,7 +738,7 @@ async function runR05(local, remote, baseUrl) {
   await local.unroute('**/signaling.js');
 
   const acceptedNostr = local.waitForEvent('dialog').then((dialog) => dialog.accept());
-  await startFromHome('push', 'nostr');
+  await startFromHome('nostr');
   await acceptedNostr;
   await local.waitForFunction((id) => location.hash === `#push=${id}&signal=nostr`, room);
   const nostrDocument = await documentOf();
@@ -744,7 +746,7 @@ async function runR05(local, remote, baseUrl) {
   await assertConfig('push', 'nostr', 'R05 manual→nostr');
   assert(subscriptions.length > 0 && unexpectedSockets.length === 0, `R05 endpoint mismatch: ${unexpectedSockets}`);
   const socketsBefore = await (await roomView(local, room)).evaluate(() => window.__r05Sockets.length);
-  await startFromHome('push', 'nostr');
+  await startFromHome('nostr');
   await waitForVisibleRoom(local, room, 'R05 identical Nostr config');
   assert(await documentOf() === nostrDocument, 'R05 identical Nostr config rebuilt iframe');
   assert(await (await roomView(local, room)).evaluate(() => window.__r05Sockets.length) === socketsBefore, 'R05 identical Nostr config reopened signaling');

@@ -387,7 +387,7 @@ async function enterRoom(page, url) {
   // directly (?embed=1) so in-room behaviour is exercised unchanged.
   const engineUrl = url.replace(/([^?#]+)#/, '$1?embed=1#');
   await page.goto(engineUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-  // Direct hash URLs auto-enter the room: never click #startPushBtn.
+  // Direct hash URLs auto-enter the room: never click #enterRoomBtn.
   await page.waitForSelector('#leaveRoomBtn', { state: 'visible', timeout: 30000 });
 }
 async function enterShellRoom(page, url) {
