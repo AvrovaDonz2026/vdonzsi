@@ -549,11 +549,32 @@ const parts = [];
 let relayUrl = null;
 let fixtureBase = null;
 
-async function openRoomDetails(page) {
+async function openRoomDetails({ page, label }) {
   const panel = page.locator('#roomDetailsPanel');
-  if (await panel.isVisible().catch(() => false)) return;
-  await page.click('#roomDetailsBtn');
-  await panel.waitFor({ state: 'visible', timeout: 20000 });
+  let action = 'check visibility';
+  try {
+    if (await panel.isVisible()) return;
+    action = 'click roomDetailsBtn';
+    await page.click('#roomDetailsBtn');
+    action = 'wait for roomDetailsPanel';
+    await panel.waitFor({ state: 'visible', timeout: 20000 });
+  } catch (error) {
+    // Never export Playwright's raw call log: it can contain room URLs and DOM text.
+    const reason = error.message.match(/intercepts pointer events|element is not (?:visible|stable|enabled)|outside of the viewport/gi)?.at(-1)
+      ?? (error.name === 'TimeoutError' ? 'timeout' : 'operation failed');
+    const snapshot = await beforeDeadline(page.evaluate(() => {
+      const button = document.getElementById('roomDetailsBtn');
+      const rect = button?.getBoundingClientRect();
+      const hit = rect && document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+      return {
+        panelVisible: document.getElementById('roomDetailsPanel')?.checkVisibility() ?? false,
+        button: rect?.toJSON() ?? null, centerHit: hit ? button.contains(hit) : null,
+        scrollY, dialogOpen: !!document.querySelector('dialog[open]')
+      };
+    }), Date.now() + 2000, 'room details diagnostics').catch(() => null);
+    evidence.phases.roomDetailsFailure = { participant: label, action, reason, snapshot };
+    throw new Error(`${label} ${action}: ${reason}`, { cause: error });
+  }
 }
 async function showRoomMedia(page) {
   const panel = page.locator('#roomMediaPanel');
@@ -812,10 +833,22 @@ async function waitForBadges(peers, expected) {
   return counts;
 }
 
+function downloadButton(page, name) {
+  const file = page.locator('.transfer-name', { hasText: name });
+  return page.locator('.transfer-item', { has: file }).locator('[data-dl]').first();
+}
 function waitForDownloadRow(p, name) {
-  const file = p.page.locator('.transfer-name', { hasText: name });
-  return p.page.locator('.transfer-item', { has: file }).locator('[data-dl]').first()
-    .waitFor({ state: 'attached', timeout: BUDGET.files });
+  return downloadButton(p.page, name).waitFor({ state: 'attached', timeout: BUDGET.files });
+}
+// Open the panel before arming the listener. Observe both promises immediately
+// so a stalled click cannot leave a rejected download wait unhandled.
+async function clickDownload(page, name, timeout = 15000) {
+  const button = downloadButton(page, name);
+  const [download] = await Promise.all([
+    page.waitForEvent('download', { predicate: (dl) => dl.suggestedFilename() === name, timeout }),
+    button.click()
+  ]);
+  return download;
 }
 // Plain traffic probe from the final stats pass: every participant must
 // show data-channel activity on file-* lanes (sent as sender, received as
@@ -1524,10 +1557,8 @@ function identitySnapshotOk(reads) {
       const nameD = `vdsAgain-${TOK}.bin`;
       await sender.page.setInputFiles('#fileInput', { name: nameD, mimeType: 'application/octet-stream', buffer: bufD });
       await waitForDownloadRow(receiver, nameD);
-      const dlPromise = receiver.page.waitForEvent('download', { timeout: 15000 });
-      await openRoomDetails(receiver.page);
-      await receiver.page.locator('.transfer-item', { hasText: nameD }).locator('[data-dl]').first().click();
-      const dl = await dlPromise;
+      await openRoomDetails(receiver);
+      const dl = await clickDownload(receiver.page, nameD);
       const savePath = path.join(dlDir, 'P1-' + nameD);
       await dl.saveAs(savePath);
       const got = await fs.readFile(savePath);
@@ -1536,10 +1567,8 @@ function identitySnapshotOk(reads) {
       const nameZ = `vdsZero-${TOK}.bin`;
       await sender.page.setInputFiles('#fileInput', { name: nameZ, mimeType: 'application/octet-stream', buffer: Buffer.alloc(0) });
       await waitForDownloadRow(receiver, nameZ);
-      const dlZPromise = receiver.page.waitForEvent('download', { timeout: 15000 });
-      await openRoomDetails(receiver.page);
-      await receiver.page.locator('.transfer-item', { hasText: nameZ }).locator('[data-dl]').first().click();
-      const dlZ = await dlZPromise;
+      await openRoomDetails(receiver);
+      const dlZ = await clickDownload(receiver.page, nameZ);
       const saveZPath = path.join(dlDir, 'P1-' + nameZ);
       await dlZ.saveAs(saveZPath);
       const gotZ = await fs.readFile(saveZPath);
@@ -1691,7 +1720,7 @@ try {
     return lab ? (lab.textContent || '') : '';
   });
   if (!p1IdLabel.includes('ID')) throw new Error('entry: editable identity field is not labeled as a custom ID: ' + JSON.stringify(p1IdLabel));
-  await openRoomDetails(p1.page);
+  await openRoomDetails(p1);
   await p1.page.fill('#displayNameInput', PARTICIPANT_NAMES[0]);
   await p1.page.click('#displayNameSaveBtn');
   for (let i = 1; i < 4; i++) {
@@ -1808,7 +1837,7 @@ try {
   // evidence records counts/booleans, never raw names/IPs/UAs/ufrags.
   await startPhase('stage1-identity');
   for (let i = 0; i < 4; i++) {
-    await openRoomDetails(parts[i].page);
+    await openRoomDetails(parts[i]);
     await parts[i].page.fill('#displayNameInput', PARTICIPANT_NAMES[i]);
     await parts[i].page.click('#displayNameSaveBtn');
   }
@@ -1986,8 +2015,16 @@ try {
   // No forced automatic save for ordinary files: count Playwright download
   // events BEFORE the sender submits and require zero until each recipient's
   // completed row button is clicked below.
-  const autoDl = parts.map(() => 0);
-  parts.forEach((p, i) => p.page.on('download', () => { autoDl[i]++; }));
+  const observed = parts.map(() => 0);
+  const clicked = parts.map(() => 0);
+  const counters = parts.map((p, i) => {
+    const count = () => { observed[i]++; };
+    p.page.on('download', count);
+    return count;
+  });
+  function checkDownloads(i) {
+    if (observed[i] !== clicked[i]) throw new Error(`stage3 ${parts[i].label} observed ${observed[i]} downloads for ${clicked[i]} explicit clicks`);
+  }
   const enq = await beforeDeadline(Promise.allSettled([
     parts[0].page.setInputFiles('#fileInput', pathA),
     parts[1].page.setInputFiles('#fileInput', pathB)
@@ -2093,17 +2130,10 @@ try {
   for (const d of deliveries) {
     const rec = parts[d.recipientIdx];
     const exp = expected[d.key];
-    // Race-free no-auto observation: downloads were counted from before the
-    // send; assert NONE happened for this recipient beyond its own earlier
-    // explicit clicks, then arm Playwright and click the real row button.
-    const before = autoDl[d.recipientIdx];
-    const clicked = results.filter((x) => x.recipient === 'P' + (d.recipientIdx + 1)).length;
-    if (before !== clicked) throw new Error(`stage3 ${'P' + (d.recipientIdx + 1)} auto-saved ${before - clicked} ordinary file(s) before any click`);
-    const dlPromise = rec.page.waitForEvent('download', { predicate: (dl) => dl.suggestedFilename() === exp.name, timeout: 15000 });
-    await openRoomDetails(rec.page);
-    await rec.page.locator('.transfer-item', { hasText: exp.name }).locator('[data-dl]').first().click();
-    const dl = await dlPromise;
-    if (dl.suggestedFilename() !== exp.name) throw new Error('stage3 download filename mismatch: expected ' + exp.name + ' got ' + dl.suggestedFilename());
+    await openRoomDetails(rec);
+    checkDownloads(d.recipientIdx);
+    const dl = await clickDownload(rec.page, exp.name);
+    clicked[d.recipientIdx]++;
     const savePath = path.join(dlDir, 'P' + (d.recipientIdx + 1) + '-' + exp.name);
     await dl.saveAs(savePath);
     const got = await fs.readFile(savePath);
@@ -2132,6 +2162,11 @@ try {
   const flow = await Promise.all(parts.map((p) => fileFlow(p)));
   evidence.phases.stage3.fileFlowThisRun = flow;
   if (!flow.every((f) => f.sent + f.received > 0)) throw new Error('stage3 a participant saw no file-lane traffic this run');
+  // Include unexpected downloads after a recipient's last explicit click.
+  parts.forEach((p, i) => {
+    p.page.off('download', counters[i]);
+    checkDownloads(i);
+  });
   // Ordinary (non-chat) oversize precheck (#9): a File above the receive cap
   // is rejected up front with the consumer-visible toast and no transfer row,
   // while a small file from the same batch still transfers normally. The
@@ -2168,10 +2203,8 @@ try {
     if (rowNames.some((n) => n.includes('\u2068') || n.includes('\u2069'))) throw new Error('ordinary bidi name: isolation marks were not stripped');
     const oversizeRows = await receiver.page.locator('#transferList .transfer-item', { hasText: 'vdsOversize.bin' }).count();
     if (oversizeRows !== 0) throw new Error(`ordinary oversize precheck leaked ${oversizeRows} transfer row(s)`);
-    const pending = receiver.page.waitForEvent('download', { predicate: (dl) => dl.suggestedFilename() === smallName, timeout: 20000 });
-    await openRoomDetails(receiver.page);
-    await smallRow.locator('[data-dl]').first().click();
-    const dlSmall = await pending;
+    await openRoomDetails(receiver);
+    const dlSmall = await clickDownload(receiver.page, smallName, 20000);
     const savedSmall = path.join(dlDir, 'P2-' + smallName);
     await dlSmall.saveAs(savedSmall);
     const gotSmall = await fs.readFile(savedSmall);
