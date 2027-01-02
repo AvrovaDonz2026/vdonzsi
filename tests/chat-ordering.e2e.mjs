@@ -4072,7 +4072,7 @@ try {
               return undefined;
             }
             if (m && m.type === 'file-meta' && m.hist === true && m.name === fname && m.size === fsize) {
-              st.meta = { seq: m.seq, aid: m.aid, id: m.id };
+              st.meta = { seq: m.seq, aid: m.aid, id: m.id, total: m.totalChunks };
               st.histSeq = m.seq;
             }
           }
@@ -4216,10 +4216,13 @@ try {
     assert(offs >= 1, `O20 released ${offs} offers for fresh rid ${fresh.rid}`);
     const bMeta = await until(() => l.page.evaluate(() => (window.__ordO20B && window.__ordO20B.meta ? window.__ordO20B.meta : null)),
       'O20 new donor replay meta', 30000);
-    const bChunks = await until(() => l.page.evaluate(() => {
+    assert(bMeta.total === aTotal, `O20 donors disagree on chunk count: ${bMeta.total} vs ${aTotal}`);
+    // The first intercepted send is not a snapshot of the whole replay:
+    // another lane can enqueue while the stale donor's final chunk travels.
+    const bChunks = await until(() => l.page.evaluate((total) => {
       const s = window.__ordO20B;
-      return s && s.chunks.length ? s.chunks.length : null;
-    }), 'O20 new donor chunks held in flight', 30000);
+      return s.chunks.length === total ? total : null;
+    }, bMeta.total), 'O20 all new donor chunks held in flight', 30000);
     log('O20-new-inflight', `meta=${JSON.stringify(bMeta)} chunks=${bChunks}`);
     const aActive = await r.page.evaluate((seq) => window.__ordO20R.sent.some(
       (m) => m.seq === seq && m.type === 'file-accept'), aSeq);

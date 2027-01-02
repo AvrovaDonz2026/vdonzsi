@@ -603,6 +603,10 @@ export async function runAttachmentEvictionScenario({ parts, baseUrl }) {
   receiver.page.once('dialog', (dialog) => dialog.accept());
   await card.locator('[data-chat-del]').click();
   await until(async () => await card.count() === 0, 'R09 local card deleted', 5000);
+  // The card disappears synchronously; only the success toast confirms
+  // both the durable exclusion and byte removal before we destroy the page.
+  await receiver.page.locator('#toastWrap .toast').filter({ hasText: /Message deleted from this device|已从本机删除这条消息/ })
+    .waitFor({ state: 'visible', timeout: 5000 });
   await donor.page.evaluate(() => { window.__r09Frames.length = 0; });
   await receiver.page.reload({ waitUntil: 'domcontentloaded' });
   await until(() => receiver.page.evaluate(() => window.__r09Frames.some((f) => f.type === 'chat-sync-request')), 'R09 deletion cursor', 10000);
