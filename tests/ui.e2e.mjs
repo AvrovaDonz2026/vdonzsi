@@ -1107,12 +1107,19 @@ async function testConversationNavigation() {
     // Existing row rail actions are still there.
     assert(await p.locator(`.conversation-row[data-room-id="${roomId}"] [data-pin-room-id]`).count() === 1,
       'row pin rail button lost');
-    // Real delete through the menu removes the saved room row.
+    // Deleting the last live room here must also leave it, not just hide
+    // its row while the engine keeps running or refresh rejoins the room.
+    const activeFrame = p.locator(`iframe[data-room-frame][data-room-id="${roomId}"]`);
+    await activeFrame.waitFor({ state: 'visible', timeout: 15000 });
     p.on('dialog', (dlg) => dlg.accept());
     await p.locator(`.conversation-row[data-room-id="${roomId}"] .conversation-item`).click({ button: 'right' });
     await menu.waitFor({ state: 'visible', timeout: 15000 });
     await p.locator('#conversationContextMenu [data-conversation-action="delete"]').click();
     await p.waitForFunction((r) => !document.querySelector(`.conversation-row[data-room-id="${r}"]`), roomId, { timeout: 15000 });
+    await activeFrame.waitFor({ state: 'detached', timeout: 15000 });
+    assert(!new URL(p.url()).hash, 'deleting the last room left a rejoin hash');
+    assert(await p.evaluate((id) => !JSON.parse(localStorage.getItem('v_donz_si_saved_rooms_v1') || '[]')
+      .some((entry) => entry.roomId === id), roomId), 'deleted room still saved after leaving');
     await c.context.close();
   }
 

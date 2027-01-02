@@ -12469,10 +12469,9 @@ import {
         if (conversationMenuRoomId === id) hideConversationContextMenu(false);
         cancelConversationLongPress();
         removeMutedRoom(id);
-        // Saved entries are open-next-time preferences, not runtime ownership.
-        // Removing one must never tear down a registered iframe; an active
-        // room remains reachable from conversationEntries() until explicitly
-        // left, while an offline room simply disappears from the list.
+        // Only an explicit removal in this tab leaves its room. Other tabs
+        // adopt the saved list via adoptStoredSavedRooms without disconnecting.
+        if (!embedMode && shellRoomOf(id)) shellLeaveRoom(id);
         let removed = false;
         const stored = mutateSavedRooms((list) => {
           const next = list.filter((r) => r.roomId !== id);
