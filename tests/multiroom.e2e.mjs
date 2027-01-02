@@ -767,6 +767,7 @@ try {
     headless: !process.env.VDS_HEADED,
     args: [
       '--no-sandbox', '--disable-dev-shm-usage', '--use-fake-device-for-media-stream',
+      '--allow-loopback-in-peer-connection',
       '--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling',
       '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
       '--window-size=1280,900',

@@ -549,6 +549,7 @@ async function createParticipant(idx, targetKey) {
     '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
     '--window-size=1280,900'
   ];
+  if (!LIVE) args.push('--allow-loopback-in-peer-connection');
   if (targetKey) {
     const title = TARGETS[targetKey].title;
     args.push('--auto-select-tab-capture-source-by-title=' + title);

@@ -68,11 +68,11 @@ jobs:
           cache-dependency-path: tests/package-lock.json
       - run: npm ci
       - run: npx playwright install --with-deps --no-shell chromium firefox
+      - run: npm run test:multiroom
       - run: npm run test:ui
       - run: npm run test:regressions
       - run: npm run test:receipts
       - run: npm run test:enhancements
-      - run: npm run test:multiroom
       - run: npm run test:mesh
       - run: npm run test:bridge
       - run: npm run test:storage

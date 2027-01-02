@@ -94,6 +94,8 @@ export function createChatHarness(log = () => {}) {
     } else {
       const args = [
         '--no-sandbox', '--disable-dev-shm-usage',
+        // Host-only ICE on one runner: allow a native path independent of its external NICs.
+        '--allow-loopback-in-peer-connection',
         '--use-fake-device-for-media-stream',
         '--autoplay-policy=no-user-gesture-required',
         '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
