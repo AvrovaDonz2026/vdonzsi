@@ -851,6 +851,18 @@ try {
   await sendChat(remoteBView, MSG.bRemote, 'B remote->local');
   await waitForChatText(viewB, MSG.bRemote, 'B remote->local received');
   console.log('[chat] room B bidirectional while A joined');
+  // One shared browser ID, including frames that were already online and
+  // unnamed before the first save. Do not switch to A to trigger a refresh.
+  if (!(await viewB.locator('#roomDetailsPanel').isVisible())) await viewB.click('#roomDetailsBtn');
+  const sharedName = 'first-id-' + TOKEN;
+  await viewB.fill('#displayNameInput', sharedName);
+  await viewB.press('#displayNameInput', 'Enter');
+  await viewA1.waitForFunction((name) => document.querySelector('#displayNameInput').value === name, sharedName);
+  await Promise.all([remoteAView, remoteBView].map((view) => view.waitForFunction((name) =>
+    document.querySelector('.room-member[data-connection="direct"] .room-member-name')?.textContent === name &&
+    document.querySelector('#chatList .chat-msg:not(.chat-self) .chat-name')?.textContent === name, sharedName)));
+  await viewB.click('#roomDetailsCloseBtn');
+  console.log('[identity] first ID reached both existing rooms and their remote timelines');
   await assertPcConnected(await roomView(local, ROOM_A, 'frame A'), 'after joining B, frame A');
   await assertPcConnected(viewB, 'after joining B, frame B');
   await assertPcConnected(remoteAView, 'after joining B, remote A frame untouched');

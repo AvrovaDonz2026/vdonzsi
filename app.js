@@ -3171,8 +3171,11 @@ import {
         const rev = (typeof msg.rev === 'number' && Number.isFinite(msg.rev)) ? msg.rev : null;
         if (rev !== null && session.remoteDisplayNameRev != null && rev < session.remoteDisplayNameRev) return;
         if (rev !== null) session.remoteDisplayNameRev = rev;
-        session.remoteDisplayName = sanitizeDisplayName(msg.name) || null;
+        const name = sanitizeDisplayName(msg.name) || null;
+        const changed = !session.remoteDisplayNameReceived || session.remoteDisplayName !== name;
+        session.remoteDisplayName = name;
         session.remoteDisplayNameReceived = true;
+        if (changed) refreshChatPeerIdentity(session.remotePeerId);
         updateRemoteTileLabel(session);
         renderRoomMembers();
         renderConversationIdentity();
@@ -3217,10 +3220,15 @@ import {
         state.peers.forEach((session) => sendDisplayName(session));
       }
       function applyDisplayNameFromInput() {
-        const name = sanitizeDisplayName(els.displayNameInput ? els.displayNameInput.value : '');
-        state.displayName = name;
-        if (els.displayNameInput) els.displayNameInput.value = name;
+        const name = sanitizeDisplayName(els.displayNameInput.value);
+        els.displayNameInput.value = name;
         persistDisplayName(name);
+        applyDisplayName(name);
+      }
+      function applyDisplayName(name) {
+        // Another open room can save the shared ID while this one has a draft.
+        if (els.displayNameInput.value === state.displayName) els.displayNameInput.value = name;
+        state.displayName = name;
         state.peers.forEach((session) => {
           session.localDisplayNameRev = (session.localDisplayNameRev || 0) + 1;
           session.displayNameAcked = false;
@@ -5023,18 +5031,42 @@ import {
         if (focus && els.chatSearchBtn) els.chatSearchBtn.focus();
         scheduleChatReadRefresh();
       }
-      // Chat authors always resolve to the human display ID (never the raw
-      // UUID). Records carry the sender's ID at send time; a record stored
-      // before name sync completed prefers the live peer's synced name.
+      // A synced empty name is an explicit clear, not a missing announcement.
+      // Keep the stored snapshot for offline history; never rewrite messages.
+      function chatPeerName(peerId, storedName) {
+        const session = state.peers.get(peerId);
+        return session?.remoteDisplayNameReceived ? session.remoteDisplayName : sanitizeChatName(storedName);
+      }
       function chatRecordAuthorName(rec) {
         if (!rec) return '';
         if (rec.mine) return t('chat.you');
-        const name = sanitizeChatName(rec.name);
-        if (name) return name;
-        for (const se of state.peers.values()) {
-          if (se && se.remotePeerId === rec.from && se.remoteDisplayName) return se.remoteDisplayName;
+        return chatPeerName(rec.from, rec.name) || '…' + (rec.fromShort || shortPeerId(rec.from));
+      }
+      function refreshChatPeerIdentity(peerId) {
+        if (state.roomUi.typingPeers?.has(peerId)) renderChatTypingIndicator();
+        const dialog = els.chatReceiptDetails;
+        if (dialog.open) {
+          const rec = chatRecordById(dialog.dataset.recordId);
+          if (rec?.readers?.some((reader) => reader.id === peerId)) renderReceiptDetails(rec);
         }
-        return '…' + (rec.fromShort || shortPeerId(rec.from));
+        // Update grouped messages and references in place. Rebuilding the
+        // timeline here would interrupt selection, scrolling and read tracking.
+        const records = new Map();
+        for (const rec of state.chatRecords) {
+          if (!rec.mine && rec.from === peerId) records.set(rec.id, rec);
+        }
+        if (!records.size) return;
+        const update = (container, selector, idKey, label) => {
+          for (const row of container.querySelectorAll(selector)) {
+            const rec = records.get(row.dataset[idKey]);
+            if (rec) row.querySelector(label).textContent = chatRecordAuthorName(rec);
+          }
+        };
+        update(els.chatList, '.chat-msg', 'chatId', '.chat-name');
+        update(els.chatList, '.chat-quote', 'chatQuote', '.chat-quote-author');
+        update(els.chatSearchResults, '.chat-search-result', 'searchId', '.chat-search-result-sender');
+        if (records.has(state.roomUi.chatReply?.id)) renderChatReplyBar();
+        if (els.roomShared.open) notifyRoomSharedChanged();
       }
       function chatRecordElement(rec, grouped = false) {
         const wrap = document.createElement('div');
@@ -6975,9 +7007,10 @@ import {
           const row = document.createElement('li');
           const name = document.createElement('strong');
           const id = shortPeerId(reader.id);
-          name.textContent = reader.name || id;
+          const currentName = chatPeerName(reader.id, reader.name);
+          name.textContent = currentName || id;
           const detail = document.createElement('small');
-          detail.textContent = (reader.name ? id + ' · ' : '') + formatSavedRoomTime(reader.at);
+          detail.textContent = (currentName ? id + ' · ' : '') + formatSavedRoomTime(reader.at);
           row.append(name, detail);
           list.appendChild(row);
         }
@@ -7626,10 +7659,8 @@ import {
           el.textContent = '';
           return;
         }
-        let name = '';
-        for (const entry of map.values()) {
-          if (entry && entry.name) { name = entry.name; break; }
-        }
+        const peerId = map.keys().next().value;
+        const name = chatPeerName(peerId) || shortPeerId(peerId);
         el.textContent = t('chat.typing', { name: name || '…' });
         el.classList.remove('hidden');
       }
@@ -7689,8 +7720,7 @@ import {
             return;
           }
           if (!existing && map.size >= CHAT_TYPING_MAX_PEERS) return;
-          const name = sanitizeChatName(session.remoteDisplayName || '') || shortPeerId(peerId);
-          const entry = { name, timer: null };
+          const entry = { timer: null };
           entry.timer = setTimeout(() => {
             const current = map.get(peerId);
             if (current === entry) { map.delete(peerId); renderChatTypingIndicator(); }
@@ -16166,9 +16196,13 @@ import {
           }
         } catch (_) {}
       }
-      // Cross-tab saved-room sync: another tab's write/removal updates this
-      // tab's lists; the active room session keeps running untouched.
+      // Same-origin tabs and room frames share one saved ID. Read the latest
+      // value so queued events cannot undo a newer save. Never write it back.
       window.addEventListener('storage', (ev) => {
+        if (ev.key === DISPLAY_NAME_STORAGE_KEY || ev.key === null) {
+          const name = loadStoredDisplayName();
+          if (name !== state.displayName) applyDisplayName(name);
+        }
         if (ev.key === SAVED_ROOMS_STORAGE_KEY || ev.key === null) adoptStoredSavedRooms();
         if (ev.key === MUTED_ROOMS_STORAGE_KEY || ev.key === null) adoptStoredMutedRooms();
       });

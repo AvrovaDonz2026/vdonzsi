@@ -399,6 +399,33 @@ try {
     log('PASS', 'malformed device-info not acked and learned UA preserved (sanitize-first gate)');
   }
 
+  // B has already spoken anonymously. No new message, reload or reconnect
+  // may be required to update A's existing bubble, quote and pending reply.
+  {
+    if (await pageA.locator('#roomDetailsCloseBtn').isVisible()) await pageA.click('#roomDetailsCloseBtn');
+    const text = 'before-first-id';
+    await pageB.fill('#chatInput', text);
+    await pageB.click('#chatSendBtn');
+    const bubble = pageA.locator('#chatList .chat-msg').filter({ hasText: text });
+    const fallback = await bubble.locator('.chat-name').innerText();
+    if (!fallback.startsWith('…')) throw new Error('B should start without a custom ID');
+    await bubble.locator('[data-chat-reply]').click();
+    await pageA.fill('#chatInput', 'quoted');
+    await pageA.click('#chatSendBtn');
+    await pageA.locator('#chatList .chat-quote-author').waitFor({ state: 'visible' });
+    await pageA.locator('#chatList .chat-msg:not(.chat-self) [data-chat-reply]').click();
+    await openRoomDetails(pageB);
+    for (const name of ['首次设置', '更名', '']) {
+      await pageB.fill('#displayNameInput', name);
+      await pageB.click('#displayNameSaveBtn');
+      await pageA.waitForFunction((expected) => [
+        '.room-member[data-connection="direct"] .room-member-name',
+        '#chatList .chat-msg:not(.chat-self) .chat-name', '#chatList .chat-quote-author', '#chatReplyAuthor'
+      ].every((selector) => document.querySelector(selector)?.textContent === expected), name || fallback, { timeout: 10000 });
+    }
+    log('PASS', 'first ID, rename and clear update existing messages, quotes, reply bar and membership together');
+  }
+
   // Rebind monotonicity: repeatedly save/clear from A so its per-peer rev
   // climbs above 1, then force a full in-room signaling restart (every peer
   // torn down and rediscovered — a REAL rebind through bindPeerSession).
