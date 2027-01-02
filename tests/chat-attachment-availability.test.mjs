@@ -22,6 +22,7 @@ let serial = 0, encryptGate = null;
 const no = () => {};
 const state = { mode: 'file', roomId: 'room', roomEpoch: 1, peerId: 'bob', chatClearGenerations: new Map(),
   chatRoomCtx: null, chatRecords: [], chatExclusions: new Map(), transfers: new Map(),
+  chatPendingInserts: new WeakSet(), chatClearBoundaries: new Map(),
   peers: new Map(), chatRestoreFailed: new Set(), chatSyncOut: new Map() };
 const peer = { remotePeerId: 'donor', chatCapable: true,
   dcCtrl: { readyState: 'open', send: (frame) => sent.push(JSON.parse(frame)) } };
@@ -60,7 +61,8 @@ const globals = { state, Map, Set, Blob, Uint8Array, Number, Array, Date, Promis
   } } },
   chatAttachmentAad: () => new Uint8Array(), withChatPersistLock: (fn) => fn(), openChatDb: async () => db,
   idbRequest: async (value) => value, idbTxComplete: (tx) => tx.done,
-  deriveChatRoomMaterial: async () => ({ ...material }), decryptChatRecords: async () => structuredClone(stored),
+  deriveChatRoomFingerprint: async () => material.fp, deriveChatRoomMaterial: async () => ({ ...material }),
+  decryptChatRecords: async () => structuredClone(stored),
   pruneChatRetention: async () => {}, beginChatLoadStatus: () => state.chatLoadStatusId = ++serial,
   finishChatLoadStatus: no, restoreChatPinForRoom: no, syncChatSelectionUI: no, syncChatExpirySidecar: no,
   renderChatMessages: no, renderTransfers: no, updateChatStatus: no, scheduleChatPersist: no,
@@ -80,7 +82,8 @@ const globals = { state, Map, Set, Blob, Uint8Array, Number, Array, Date, Promis
 const f = vm.createContext(globals);
 const names = ['persistChatAttachmentBytes', 'chatAttachmentByteAids', 'hasChatAttachmentBytes',
   'chatAttachmentTransferHasBytes', 'chatAttachmentLocallyOwned', 'loadChatForRoom',
-  'sanitizeStoredChatRecord', 'chatExclusionTimestamp', 'mergeChatExclusions', 'chatExclusionsFromRoom',
+  'sanitizeStoredChatRecord', 'chatEnhancementState', 'chatEnhancementRevision',
+  'chatExclusionTimestamp', 'mergeChatExclusions', 'chatExclusionsFromRoom',
   'chatAidExcluded', 'chatRecordExcluded', 'maybeRequestChatHistory', 'requestChatHistoryFromPeers',
   'normalizeChatSyncAid', 'normalizeChatSyncCursor', 'chatSyncReplayPlan',
   'pickChatSyncDonor', 'handleChatSyncRequest', 'handleChatSyncPull', 'handleChatHistoryBatch',

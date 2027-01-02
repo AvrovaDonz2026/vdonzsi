@@ -530,6 +530,10 @@ async function runR05(local, remote, baseUrl) {
   const otherView = await enterShellRoom(local, baseUrl, 'file', other, 'R05 other room');
   const remoteView = await enterShellRoom(remote, baseUrl, 'view', other, 'R05 remote');
   await pairManual(otherView, remoteView, 'R05 unaffected room');
+  // The file transport negotiates after the main chat PC becomes live.
+  // Snapshot identities only once both transports are actually usable.
+  await Promise.all([otherView, remoteView].map((view) => view.waitForFunction(() =>
+    Number(document.getElementById('fileChannelStatus')?.textContent.match(/\d+/)?.[0]) > 0)));
   const otherDocument = await otherView.evaluate(() => window.__r05Document);
   const otherPCs = await pcStates(otherView);
   let ping = 0;
@@ -635,28 +639,86 @@ async function runR05(local, remote, baseUrl) {
   assert(pushDocument !== initialDocument, 'R05 file→push kept old engine');
   await assertConfig('push', 'manual', 'R05 file→push');
 
-  // Fail only the next replacement module and shorten only its existing
-  // readiness deadline; no old frame/session is stopped on the failure.
-  action = 'fail';
-  await local.evaluate(() => {
+  // Control only the parent's existing readiness deadline. Fire it after
+  // observing the actual failed request, never via a sleep or padded timer.
+  const holdReadyDeadline = () => local.evaluate(() => {
     const native = window.setTimeout;
     window.setTimeout = function (callback, delay, ...args) {
       if (delay === 20000) {
         window.setTimeout = native;
-        return native(callback, 250, ...args);
+        const timer = native(callback, delay, ...args);
+        window.__r05ReadyDeadline = () => {
+          clearTimeout(timer);
+          callback(...args);
+          delete window.__r05ReadyDeadline;
+        };
+        return timer;
       }
       return native(callback, delay, ...args);
     };
   });
+  const expireReadyDeadline = () => local.evaluate(() => {
+    if (typeof window.__r05ReadyDeadline !== 'function') throw new Error('R05 readiness deadline was not armed');
+    window.__r05ReadyDeadline();
+  });
+
+  // A frame whose app.js never loads must preserve the original engine too.
+  action = 'fail';
+  await holdReadyDeadline();
   const beforeFailure = JSON.stringify(await savedOf());
+  const appFailed = local.waitForEvent('requestfailed', {
+    predicate: (request) => new URL(request.url()).pathname === '/app.js',
+  });
   const acceptedSignal = local.waitForEvent('dialog').then((dialog) => dialog.accept());
   await local.evaluate((id) => { location.hash = `push=${id}&signal=nostr`; }, room);
   await acceptedSignal;
+  await appFailed;
+  await expireReadyDeadline();
   await local.waitForFunction(() => !document.querySelector('[data-room-pending]'));
   assert(action === '', 'R05 failure fixture never intercepted replacement module');
   assert(await documentOf() === pushDocument, 'R05 failure discarded original engine');
   assert(JSON.stringify(await savedOf()) === beforeFailure, 'R05 failure changed saved preference');
   await assertConfig('push', 'manual', 'R05 failed signal change');
+
+  // app.js runs normally, but its manual→nostr initializer cannot load the
+  // local signaling module. Hold that exact request first: neither READY nor
+  // route/preference promotion may escape while the import is unresolved.
+  let heldSignalRoute;
+  let signalHeld;
+  const signalRequested = new Promise((resolve) => { signalHeld = resolve; });
+  await local.route('**/signaling.js', (route) => {
+    heldSignalRoute = route;
+    signalHeld();
+  });
+  await holdReadyDeadline();
+  const oldView = await roomView(local, room);
+  await oldView.locator('#chatInput').fill('keep draft after signaling module failure');
+  const acceptedModule = local.waitForEvent('dialog').then((dialog) => dialog.accept());
+  await local.evaluate((id) => { location.hash = `push=${id}&signal=nostr`; }, room);
+  await acceptedModule;
+  await signalRequested;
+  assert(await local.locator('[data-room-pending]').count() === 1, 'R05 signaling initializer was already promoted');
+  assert(await documentOf() === pushDocument, 'R05 unresolved signaling import discarded original iframe');
+  assert(new URL(local.url()).hash === `#push=${room}&signal=manual`, 'R05 unresolved signaling import changed outer route');
+  assert(JSON.stringify(await savedOf()) === beforeFailure, 'R05 unresolved signaling import changed preference');
+  await waitForLiveFlag(local, room, true, 'R05 original stays live during import');
+  await waitForVisibleRoom(local, room, 'R05 original stays visible during import');
+  await assertOther('R05 signaling startup pending');
+  const signalFailed = local.waitForEvent('requestfailed', {
+    predicate: (request) => new URL(request.url()).pathname === '/signaling.js',
+  });
+  const moduleError = local.waitForEvent('pageerror', {
+    predicate: (error) => error.message.includes('signaling-module-load-failed'),
+  });
+  await heldSignalRoute.abort();
+  await Promise.all([signalFailed, moduleError]);
+  await expireReadyDeadline();
+  await local.waitForFunction(() => !document.querySelector('[data-room-pending]'));
+  assert(await documentOf() === pushDocument, 'R05 aborted signaling import discarded original iframe');
+  assert(await oldView.locator('#chatInput').inputValue() === 'keep draft after signaling module failure', 'R05 aborted signaling import lost original draft');
+  assert(JSON.stringify(await savedOf()) === beforeFailure, 'R05 aborted signaling import changed preference');
+  await assertConfig('push', 'manual', 'R05 aborted signaling module');
+  await local.unroute('**/signaling.js');
 
   const acceptedNostr = local.waitForEvent('dialog').then((dialog) => dialog.accept());
   await startFromHome('push', 'nostr');
@@ -672,7 +734,7 @@ async function runR05(local, remote, baseUrl) {
   assert(await documentOf() === nostrDocument, 'R05 identical Nostr config rebuilt iframe');
   assert(await (await roomView(local, room)).evaluate(() => window.__r05Sockets.length) === socketsBefore, 'R05 identical Nostr config reopened signaling');
   await assertConfig('push', 'nostr', 'R05 identical Nostr config');
-  console.log('[R05] PASS file→push, manual→nostr, identical configs, failed startup, cancellation; connected room untouched');
+  console.log('[R05] PASS file→push, manual→nostr, identical configs, app.js failure, held/aborted signaling.js import, cancellation; connected room untouched');
 }
 
 let ok = false;

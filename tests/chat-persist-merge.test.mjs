@@ -233,6 +233,29 @@ test('bounded reaction tombstones retain a frontier that suppresses evicted stal
   assert.deepEqual(structuredClone(rec.reactions), { '👍': ['peer-0'] }, 'a new operation beyond the frontier can re-add an evicted peer');
 });
 
+test('N01 compacting 65 withdrawals preserves a long-lived reactor without reviving stale adds', () => {
+  const tab = createTab(), rec = structuredClone(base);
+  const emoji = tab.CHAT_REACTION_EMOJI[0];
+  tab.applyChatReaction(rec, emoji, 'original', 'add');
+  const stale = [];
+  for (let i = 0; i < 65; i++) {
+    const id = `visitor-${i}`;
+    assert.equal(tab.applyChatReaction(rec, emoji, id, 'add'), true);
+    if (i === 0 || i === 64) stale.push(structuredClone(rec));
+    assert.equal(tab.applyChatReaction(rec, emoji, id, 'remove'), true);
+    assert.deepEqual(structuredClone(rec.reactions), { [emoji]: ['original'] }, `withdrawal ${i + 1}`);
+  }
+  const restored = tab.sanitizeStoredChatRecord(tab.persistedChatRecord(rec), true);
+  for (const snapshot of stale) {
+    for (const [left, right] of [[restored, snapshot], [snapshot, restored]]) {
+      const [joined] = merge([left], [right]);
+      assert.deepEqual(joined.reactions, { [emoji]: ['original'] });
+      assert.equal(tab.applyChatReaction(joined, emoji, 'original', 'remove'), true);
+      assert.equal(merge([joined], [snapshot])[0].reactions, undefined);
+    }
+  }
+});
+
 test('concurrent reaction unions stay bounded and stable under stale snapshot flushes', () => {
   const tabA = createTab(), tabB = createTab();
   const a = structuredClone(base), b = structuredClone(base);
@@ -320,6 +343,43 @@ test('R01 delete, attachment exclusions and clear outrank even newer same-id rec
 test('R01 stale tab still appends only absent ids and retention keeps the newest tail', () => {
   const latest = Array.from({ length: 200 }, (_, i) => ({ id: String(i), text: 'latest', ts: i + 1 }));
   const added = { id: 'new', text: 'new message', ts: 201 };
-  const result = merge(latest, [{ ...latest[199], text: 'stale' }, added]);
+  const result = structuredClone(context.mergeChatPersistRecords(latest,
+    [{ ...latest[199], text: 'stale' }, added], new Map(), 'merge', 0, new Set([added.id])));
   assert.deepEqual(result, [...latest.slice(1), added]);
+});
+
+for (const staleCount of [1, 200]) {
+  test(`R01 a stale m1..m${staleCount} window cannot displace the latest 200 records`, () => {
+    const make = (n) => ({ id: `m${n}`, text: `message ${n}`, ts: n });
+    const stale = Array.from({ length: staleCount }, (_, i) => make(i + 1));
+    const latest = Array.from({ length: 200 }, (_, i) => make(staleCount + i + 1));
+    const result = merge(latest, stale);
+    assert.deepEqual(result, latest, 'leave refreshes expiry without re-inserting evicted loaded ids');
+    assert.deepEqual(merge(result, stale), latest, 'repeated queued stale flushes preserve ids and order');
+  });
+}
+
+test('R01 genuine unsaved old-timestamp inserts survive alongside same-id edits and receipts', () => {
+  const latest = Array.from({ length: 200 }, (_, i) => ({ ...base, id: `m${i + 2}`, ts: i + 2 }));
+  const unsaved = { ...base, id: 'local-unsaved', ts: 1, text: 'valid delayed local insert' };
+  const stale = { ...base, id: 'm1', ts: 1 };
+  const changed = { ...latest[199], read: true, delivery: 'delivered', readers: [{ id: 'reader', at: 300 }] };
+  edit(context, changed, 'local edit');
+  context.applyChatReaction(changed, '👍', 'reader', 'add');
+  const result = structuredClone(context.mergeChatPersistRecords(latest, [stale, changed, unsaved],
+    new Map(), 'merge', 0, new Set([unsaved.id])));
+  assert.deepEqual(result.map((r) => r.id), [...latest.slice(1).map((r) => r.id), unsaved.id]);
+  assert.equal(result.at(-2).text, 'local edit');
+  assert.deepEqual(result.at(-2).reactions, { '👍': ['reader'] });
+  assert.deepEqual(result.at(-2).readers, changed.readers);
+  assert.equal(result.at(-1).text, unsaved.text, 'sender timestamp does not determine insertion intent');
+});
+
+test('R01 explicit clear ids preserve post-click cross-tab sends despite older or equal sender clocks', () => {
+  const old = { ...base, id: 'old', ts: 100 };
+  const postClick = [{ ...base, id: 'new-equal-clock', ts: 100 }, { ...base, id: 'new-old-clock', ts: 1 }];
+  const result = structuredClone(context.mergeChatPersistRecords([old, ...postClick], [],
+    new Map([[old.id, { ts: 100 }]]), 'clear', 100, new Set(), new Set([old.id])));
+  assert.deepEqual(result, postClick);
+  assert.deepEqual(merge(result, [old], new Map([[old.id, { ts: 100 }]])), postClick);
 });

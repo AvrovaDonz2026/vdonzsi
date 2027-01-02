@@ -467,6 +467,12 @@ export async function runAttachmentEvictionScenario({ parts, baseUrl }) {
   const bytes = Buffer.from('R09 retained bytes, recovered once');
   await Promise.all(parts.map((part) => enter(part.page, url)));
   await Promise.all(parts.map((part) => waitNumber(part.page, '#fileChannelStatus', 4, 'R09 ready file lanes')));
+  // The lane badge can precede chat-hello. Both the sender and receiver
+  // require the other end's chat capability before accepting chat files.
+  await Promise.all(parts.map(({ page }) => page.waitForFunction(() => {
+    const { peers } = window.__r09.state;
+    return peers.size === 1 && peers.values().next().value.chatCapable === true;
+  }, null, { timeout: 15000 })));
   await donor.page.setInputFiles('#chatFileInput', { name, mimeType: 'application/octet-stream', buffer: bytes });
   const card = receiver.page.locator('#chatList .chat-msg').filter({ hasText: name });
   await card.locator('[data-chat-dl]').waitFor({ state: 'visible', timeout: 15000 });
@@ -513,8 +519,11 @@ export async function runAttachmentEvictionScenario({ parts, baseUrl }) {
         const h = window.__r09, ctx = h.state.chatRoomCtx;
         h.endChatSyncIn('settled');
         const rec = h.state.chatRecords.find((r) => r.kind === 'file');
-        // Both provider-ID shapes are legitimate stored-record fixtures.
-        rec.id = originalId;
+        // A new fixture ID is an insertion, not a stale snapshot flush.
+        if (rec.id !== originalId) {
+          rec.id = originalId;
+          h.state.chatPendingInserts.add(rec);
+        }
         await h.persistChatRoom(ctx, h.state.chatRecords, h.state.chatExclusions);
         const db = await h.openChatDb(), key = ctx.fp + '|' + rec.file.aid;
         const tx = db.transaction('files', 'readwrite'), store = tx.objectStore('files');

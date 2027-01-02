@@ -6,6 +6,8 @@
   "scripts": {
     "test": "node meeting.e2e.mjs",
     "test:protocol": "node --test ctrl-protocol.test.mjs room-links.test.mjs shell-protocol.test.mjs",
+    "test:unit": "node --test *.test.mjs",
+    "test:regressions": "node --test static-assets.e2e.mjs deployment-headers.e2e.mjs && node capture-visibility.e2e.mjs && node chat.e2e.mjs --d03 --r10 --r11 --r09 --voice-recovery && node file-fanout.e2e.mjs --r12",
     "test:late-join": "node late-join-name.e2e.mjs",
     "test:identity": "node identity.e2e.mjs",
     "test:chat": "node meeting.e2e.mjs --chat",

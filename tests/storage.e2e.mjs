@@ -296,6 +296,9 @@ async function expectNoDownloadAndUnavailable(page, name, label) {
 
 let ok = false;
 const results = {};
+const storageCases = new Set((process.env.VDS_STORAGE_CASES || '').split(',').filter(Boolean));
+const runCase = (group) => !storageCases.size || storageCases.has(group)
+  || (storageCases.has('r01') && group.startsWith('r01-'));
 const browsers = [];
 let staticServer = null, wssHandle = null;
 try {
@@ -365,10 +368,11 @@ try {
       await p.waitForSelector('#startPushBtn', { state: 'visible', timeout: 20000 });
     };
 
+    if (!runCase('migration')) await home(page);
     // Legacy upgrade arm FIRST, on a clean profile: seed the OLD v1 schema
     // and rows BEFORE the app is ever visited, then let the real app open
     // upgrade the DB in place. Never pins the app to v1.
-    {
+    if (runCase('migration')) {
       const upTok = `st-up-${TOK}`;
       const upAid = 'upaid1';
       // A fresh page starts at about:blank, which has no localhost origin:
@@ -488,7 +492,7 @@ try {
     // ---- Gated load vs durable writes: a pre-merge flush (pagehide) must not
     // replace the stored snapshot; the merge must preserve served records +
     // exclusions and write them once after loading, including attachment bytes.
-    {
+    if (runCase('r01-load')) {
       const gateTok = `st-gate-${TOK}`;
       const gateAid = 'gateaid1';
       const gateRecs = [
@@ -516,7 +520,6 @@ try {
       // deferred (not write the empty pre-merge record set), then honored once
       // after the merge with the complete snapshot + exclusions.
       await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
-      await sleep(300); // bounded: let any pre-fix empty write reach IDB
       await page.evaluate(() => {
         const g = window.__vdsGate;
         g.arm = false;
@@ -553,7 +556,7 @@ try {
     // ---- Loading status: must be cleared after the real load (never cached
     // forever), and its stored translation KEY + args must re-render on a
     // locale switch (chat.too.long's {max} is the observable arg).
-    {
+    if (runCase('baseline')) {
       const statusTok = `st-status-${TOK}`;
       const statusText = `status-loaded-${TOK}`;
       await callHelpers(page, async (h, t) => {
@@ -615,7 +618,7 @@ try {
     // snapshot must not resurrect. The user can keep sending while the clear's
     // durable half waits, then leave, re-enter and reload: the post-clear send
     // survives and the cleared rid/aid tombstones stay durable.
-    {
+    if (runCase('r01-load')) {
       const clearTok = `st-cleargate-${TOK}`;
       const oldId = `cleargate-old-${TOK}`;
       const oldFileId = `cleargate-file-${TOK}`;
@@ -640,10 +643,14 @@ try {
       await page.evaluate((u) => { window.location.hash = new URL(u).hash; }, clearUrl);
       await poll(() => page.evaluate(() => !!(window.__vdsGate && window.__vdsGate.hits >= 1)),
         `${name} clear-arm entry decrypt suspended`, 30000);
-      page.once('dialog', (dialog) => dialog.accept().catch(() => {}));
+      const acceptClear = (dialog) => dialog.accept();
+      page.once('dialog', acceptClear);
       await page.locator('#roomDetailsBtn').click();
       await page.locator('#roomDetailsPanel').waitFor({ state: 'visible', timeout: 20000 });
       await page.locator('#chatClearBtn').click();
+      // Loading has no visible records and may show no confirmation dialog;
+      // do not leave a handler that could accept a later scenario's dialog.
+      page.off('dialog', acceptClear);
       // Live send during the clear window: appended locally and must survive.
       await page.fill('#chatInput', postText);
       await page.click('#chatSendBtn');
@@ -688,7 +695,6 @@ try {
       await poll(() => page.evaluate((txt) =>
         (document.getElementById('chatList')?.textContent || '').includes(txt), postText),
       `${name} post-clear send survives leave/re-entry`, 20000);
-      await sleep(1000);
       const reentry = await page.evaluate(({ oldText, oldName }) => {
         const list = document.getElementById('chatList');
         return {
@@ -722,12 +728,82 @@ try {
       log(name, 'clear during suspended decrypt kept only post-clear send; tombstones survive leave/reload');
     }
 
+    // Hold room-key derivation BEFORE loadChatForRoom adopts its context.
+    // Real sends in that interval must retain insertion intent. A clear in
+    // the same interval must discard its snapshot, not later cross-tab sends.
+    if (runCase('r01-load')) for (const clear of [false, true]) {
+      const token = `st-r01-prectx-${clear}-${TOK}`;
+      const url = `${baseUrl}?embed=1#push=${encodeURIComponent(token)}&signal=manual`;
+      const oldId = `prectx-old-${clear}`;
+      const writer = await context.newPage();
+      await writer.goto(`${baseUrl}__seed.html`, { waitUntil: 'domcontentloaded' });
+      await callHelpers(writer, async (h, t) => h.writeEntry(t.token,
+        [{ id: t.oldId, from: 'p', text: 'prectx-before', ts: 1, kind: 'text', read: true }],
+        Date.now() + 3600000, true), { token, oldId });
+      if (clear) {
+        await writer.goto(url, { waitUntil: 'domcontentloaded' });
+        await writer.waitForFunction(() => document.querySelector('.chat-msg .chat-text')?.textContent === 'prectx-before');
+      }
+      await page.goto(`${baseUrl}?embed=1`, { waitUntil: 'domcontentloaded' });
+      await page.locator('#startPushBtn').waitFor({ state: 'visible' });
+      await page.evaluate((url) => {
+        const derive = crypto.subtle.deriveKey.bind(crypto.subtle);
+        const gate = window.__r01DeriveGate = { claimed: false, release: null };
+        crypto.subtle.deriveKey = function (...args) {
+          if (gate.claimed) return derive(...args);
+          gate.claimed = true;
+          return derive(...args).then((key) => new Promise((resolve) => { gate.release = () => resolve(key); }));
+        };
+        window.location.hash = new URL(url).hash;
+      }, url);
+      await page.waitForFunction(() => !!window.__r01DeriveGate.release);
+      if (clear) {
+        if (!await page.locator('#roomDetailsPanel').isVisible()) await page.locator('#roomDetailsBtn').click();
+        await page.locator('#chatClearBtn').click();
+        await poll(async () => {
+          const entry = await callHelpers(writer, async (h, t) => h.readEntry(t.token), { token });
+          return entry?.records.length === 0 && entry.exclusions.some((t) => t.id === oldId);
+        }, `${name} R01 pre-context clear committed while load derivation gated`);
+        await writer.fill('#chatInput', 'prectx-cross-tab-after-clear');
+        await writer.locator('#chatSendBtn').click();
+        await poll(async () => {
+          const entry = await callHelpers(writer, async (h, t) => h.readEntry(t.token), { token });
+          return entry?.records.length === 1 && entry.records[0].text === 'prectx-cross-tab-after-clear';
+        }, `${name} R01 cross-tab post-clear send committed before load reads`);
+      }
+      const localText = clear ? 'prectx-local-after-clear' : 'prectx-valid-unsaved';
+      await page.fill('#chatInput', localText);
+      await page.locator('#chatSendBtn').click();
+      await page.evaluate(() => window.__r01DeriveGate.release());
+      const expected = [clear ? 'prectx-cross-tab-after-clear' : 'prectx-before', localText];
+      const durable = await poll(async () => {
+        const entry = await callHelpers(writer, async (h, t) => h.readEntry(t.token), { token });
+        return entry?.records.length === 2 && entry.records.every((rec, i) => rec.text === expected[i]) ? entry : null;
+      }, `${name} R01 pre-context sends survive completed load${clear ? '/clear' : ''}`);
+      await page.waitForFunction((texts) => {
+        const records = Array.from(document.querySelectorAll('.chat-msg .chat-text'));
+        return records.length === texts.length && records.every((el, i) => el.textContent === texts[i]);
+      }, expected);
+      const observer = await context.newPage();
+      await observer.goto(url, { waitUntil: 'domcontentloaded' });
+      await observer.waitForFunction(() => document.querySelectorAll('.chat-msg').length === 2);
+      assert(JSON.stringify(await observer.locator('.chat-msg').evaluateAll((els) => els.map((el) => el.dataset.chatId)))
+        === JSON.stringify(durable.records.map((rec) => rec.id)), `${name} R01 pre-context observer ids/order changed`);
+      if (clear) assert(!durable.exclusions.some((t) => durable.records.some((rec) => rec.id === t.id)),
+        `${name} R01 pre-context post-clear send was tombstoned`);
+      await observer.close();
+      await page.locator('#leaveRoomBtn').click();
+      await page.locator('#startPushBtn').waitFor({ state: 'visible' });
+      await writer.close();
+      log(name, `R01 pre-context ${clear ? 'clear plus cross-tab/local post-click sends' : 'local unsaved send'} preserved on fresh page`);
+    }
+
     // ---- R01: two same-origin room tabs intentionally hold different
     // snapshots. A stale tab leaving must merge only its incremental intent;
     // it must not replace an append, clear tombstone, or single-delete from
     // the other tab. A third fresh page observes the durable result, so this
     // covers the actual browser/IndexedDB boundary rather than page internals.
-    {
+    if (runCase('r01-basic')) {
       const r01Tok = `st-r01-${TOK}`;
       const r01Url = `${baseUrl}?embed=1#push=${encodeURIComponent(r01Tok)}&signal=nostr`;
       const baseText = `r01-base-${TOK}`;
@@ -830,6 +906,248 @@ try {
       log(name, 'R01 cross-tab append/clear/single-delete stale-leave regression passed');
     }
 
+    // ---- R01 retained-window regressions: use real composer events in
+    // independent manual rooms and observe exact durable ids/order on NEW
+    // pages, both before and after the stale page's ordinary leave button.
+    for (const staleCount of [200, 1].filter((count) => runCase('r01-window') || runCase(`r01-window-${count}`))) {
+      const token = `st-r01-window-${staleCount}-${TOK}`;
+      const url = `${baseUrl}?embed=1#push=${encodeURIComponent(token)}&signal=manual`;
+      const stale = await context.newPage();
+      const open = async (p) => {
+        await p.goto(url, { waitUntil: 'domcontentloaded' });
+        await p.locator('#chatInput').waitFor({ state: 'visible' });
+      };
+      const sendRange = async (p, first, last) => {
+        await p.evaluate(({ first, last }) => {
+          const input = document.getElementById('chatInput');
+          for (let i = first; i <= last; i++) {
+            input.value = `m${i}`;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            document.getElementById('chatSendBtn').click();
+          }
+        }, { first, last });
+        await p.waitForFunction((text) => Array.from(document.querySelectorAll('.chat-msg .chat-text'))
+          .some((el) => el.textContent === text), `m${last}`);
+      };
+      const read = () => callHelpers(page, async (h, t) => h.readEntry(t.token), { token });
+      const expectedTexts = Array.from({ length: 200 }, (_, i) => `m${staleCount + i + 1}`);
+      const observe = async (expectedIds, label) => {
+        const observer = await context.newPage();
+        try {
+          await open(observer);
+          await observer.waitForFunction((texts) => {
+            const records = Array.from(document.querySelectorAll('.chat-msg'));
+            return records.length === texts.length && records.every((el, i) =>
+              el.querySelector('.chat-text')?.textContent === texts[i]);
+          }, expectedTexts);
+          const ids = await observer.locator('.chat-msg').evaluateAll((els) => els.map((el) => el.dataset.chatId));
+          assert(JSON.stringify(ids) === JSON.stringify(expectedIds), `${name} ${label}: wrong ids/order`);
+        } finally { await observer.close(); }
+      };
+      await open(page);
+      await sendRange(page, 1, staleCount);
+      await poll(async () => {
+        const entry = await read();
+        return entry?.records.length === staleCount && entry.records.at(-1)?.text === `m${staleCount}`;
+      }, `${name} R01 first ${staleCount} sends durable`);
+      await open(stale);
+      await stale.waitForFunction((count) => document.querySelectorAll('.chat-msg').length === count, staleCount);
+      await sendRange(page, staleCount + 1, staleCount + 200);
+      const latest = await poll(async () => {
+        const entry = await read();
+        return entry?.records.length === 200 && entry.records.every((rec, i) => rec.text === expectedTexts[i]) ? entry : null;
+      }, `${name} R01 latest window durable`);
+      const expectedIds = latest.records.map((rec) => rec.id);
+      await observe(expectedIds, `R01 ${staleCount}-record stale window before leave`);
+      await stale.locator('#leaveRoomBtn').click();
+      await stale.locator('#startPushBtn').waitFor({ state: 'visible' });
+      await observe(expectedIds, `R01 ${staleCount}-record stale window after leave`);
+      await page.locator('#leaveRoomBtn').click();
+      await page.locator('#startPushBtn').waitFor({ state: 'visible' });
+      await stale.close();
+      log(name, `R01 stale m1..m${staleCount} leave preserved exact latest 200 ids/order on fresh pages`);
+    }
+
+    // Gate the clear's captured-entry decrypt, then let an independent tab
+    // really send after the click. Its clock intentionally runs behind A's:
+    // the storage boundary must not infer age from a sender's timestamp.
+    if (runCase('r01-clear')) {
+      const token = `st-r01-clear-cross-${TOK}`;
+      const url = `${baseUrl}?embed=1#push=${encodeURIComponent(token)}&signal=manual`;
+      const oldId = `cross-old-${TOK}`;
+      const sender = await context.newPage();
+      await callHelpers(page, async (h, t) => h.writeEntry(t.token,
+        [{ id: t.oldId, from: 'p', name: 'P', text: 'before-clear', ts: 1, kind: 'text' }],
+        Date.now() + 3600000, true), { token, oldId });
+      for (const p of [page, sender]) {
+        await p.goto(url, { waitUntil: 'domcontentloaded' });
+        await p.waitForFunction(() => document.querySelector('.chat-msg .chat-text')?.textContent === 'before-clear');
+      }
+      await page.evaluate(() => { window.__vdsGate.arm = true; window.__vdsGate.skip = 0; });
+      const acceptClear = (dialog) => dialog.accept();
+      page.once('dialog', acceptClear);
+      if (!await page.locator('#roomDetailsPanel').isVisible()) await page.locator('#roomDetailsBtn').click();
+      await page.locator('#roomDetailsPanel').waitFor({ state: 'visible' });
+      await page.locator('#chatClearBtn').click();
+      page.off('dialog', acceptClear);
+      await page.waitForFunction(() => window.__vdsGate.hits === 1 && !!window.__vdsGate.release);
+      const messages = ['after-clear', 'after-clear-with-older-clock'];
+      await sender.evaluate((messages) => {
+        const now = Date.now;
+        for (const [i, text] of messages.entries()) {
+          if (i) Date.now = () => now() - 60000;
+          const input = document.getElementById('chatInput');
+          input.value = text;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          document.getElementById('chatSendBtn').click();
+        }
+        Date.now = now;
+      }, messages);
+      const sent = await poll(async () => {
+        const entry = await callHelpers(sender, async (h, t) => h.readEntry(t.token), { token });
+        return entry?.records.length === 3 && entry.records.slice(1).every((rec, i) => rec.text === messages[i]) ? entry : null;
+      }, `${name} R01 post-click cross-tab sends committed while clear gated`);
+      const expectedIds = sent.records.slice(1).map((rec) => rec.id);
+      // A fresh observer proves both messages were committed BEFORE releasing
+      // A's clear, not just queued in the sender's live DOM.
+      const observerBefore = await context.newPage();
+      await observerBefore.goto(url, { waitUntil: 'domcontentloaded' });
+      await observerBefore.waitForFunction(() => document.querySelectorAll('.chat-msg').length === 3);
+      assert(JSON.stringify(await observerBefore.locator('.chat-msg').evaluateAll((els) => els.slice(1).map((el) => el.dataset.chatId)))
+        === JSON.stringify(expectedIds), `${name} R01 before-clear-release observer ids`);
+      await observerBefore.close();
+      await page.evaluate(() => {
+        window.__vdsGate.arm = false;
+        window.__vdsGate.release();
+        window.__vdsGate.release = null;
+      });
+      const cleared = await poll(async () => {
+        const entry = await callHelpers(sender, async (h, t) => h.readEntry(t.token), { token });
+        return entry?.records.length === 2 && entry.exclusions.some((t) => t.id === oldId) ? entry : null;
+      }, `${name} R01 clear commits only pre-click tombstones`);
+      assert(JSON.stringify(cleared.records.map((rec) => rec.id)) === JSON.stringify(expectedIds),
+        `${name} R01 clear changed post-click ids/order`);
+      assert(!cleared.exclusions.some((t) => expectedIds.includes(t.id)), `${name} R01 new send was tombstoned`);
+      const observerAfter = await context.newPage();
+      await observerAfter.goto(url, { waitUntil: 'domcontentloaded' });
+      await observerAfter.waitForFunction((messages) => {
+        const els = Array.from(document.querySelectorAll('.chat-msg'));
+        return els.length === messages.length && els.every((el, i) => el.querySelector('.chat-text')?.textContent === messages[i]);
+      }, messages);
+      assert(JSON.stringify(await observerAfter.locator('.chat-msg').evaluateAll((els) => els.map((el) => el.dataset.chatId)))
+        === JSON.stringify(expectedIds), `${name} R01 after-clear-release observer ids/order`);
+      await observerAfter.close();
+      await sender.locator('#leaveRoomBtn').click();
+      await sender.locator('#startPushBtn').waitFor({ state: 'visible' });
+      await page.locator('#leaveRoomBtn').click();
+      await page.locator('#startPushBtn').waitFor({ state: 'visible' });
+      await sender.close();
+      log(name, 'R01 gated clear preserves post-click cross-tab sends and excludes only pre-click ids');
+    }
+
+    // A closing cached connection can throw synchronously when the boundary
+    // transaction is created. That storage failure must not abort the clear's
+    // immediate UI half or turn into an unhandled click-handler rejection.
+    if (runCase('r01-clear')) {
+      const token = `st-r01-closing-${TOK}`;
+      const url = `${baseUrl}?embed=1#push=${encodeURIComponent(token)}&signal=manual`;
+      await callHelpers(page, async (h, t) => h.writeEntry(t.token,
+        [{ id: 'closing-old', from: 'p', text: 'closing-db-record', ts: 1, kind: 'text', read: true }],
+        Date.now() + 3600000, true), { token });
+      await page.goto(url, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => document.querySelector('.chat-msg .chat-text')?.textContent === 'closing-db-record');
+      await page.selectOption('#languageSelect', 'en');
+      const errors = [];
+      const onError = (error) => errors.push(error.message);
+      page.on('pageerror', onError);
+      await page.evaluate(() => {
+        const original = IDBDatabase.prototype.transaction;
+        let armed = true;
+        IDBDatabase.prototype.transaction = function (stores, mode, ...rest) {
+          if (armed && mode === 'readonly' && Array.isArray(stores) && stores.includes('msgs') && stores.includes('files')) {
+            armed = false;
+            this.close();
+          }
+          return original.call(this, stores, mode, ...rest);
+        };
+      });
+      page.once('dialog', (dialog) => dialog.accept());
+      if (!await page.locator('#roomDetailsPanel').isVisible()) await page.locator('#roomDetailsBtn').click();
+      await page.locator('#chatClearBtn').click();
+      await page.waitForFunction(() => document.querySelectorAll('.chat-msg').length === 0
+        && /cleanup did not complete|Local history unavailable/.test(document.getElementById('chatStatus')?.textContent || ''));
+      assert(errors.length === 0, `${name} R01 closing database caused an unhandled clear error: ${errors.join('; ')}`);
+      page.off('pageerror', onError);
+      await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+      await page.locator('#startPushBtn').waitFor({ state: 'visible' });
+      log(name, 'R01 closing cached database still clears UI synchronously and reports durable failure without page errors');
+    }
+
+    // A real unsaved local insertion must survive a compare/retry against a
+    // newer full window. Once acknowledged, its already-queued second flush
+    // must not reinsert it if another tab evicts it before that flush commits.
+    if (runCase('r01-inserts')) {
+      const token = `st-r01-inserts-${TOK}`;
+      const url = `${baseUrl}?embed=1#push=${encodeURIComponent(token)}&signal=manual`;
+      const writer = await context.newPage();
+      await callHelpers(page, async (h, t) => h.writeEntry(t.token,
+        [{ id: 'insert-baseline', from: 'p', text: 'insert-baseline', kind: 'text', ts: 1, read: true }],
+        Date.now() + 3600000, true), { token });
+      await page.goto(url, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => document.querySelector('.chat-msg .chat-text')?.textContent === 'insert-baseline');
+      await writer.goto(`${baseUrl}__seed.html`, { waitUntil: 'domcontentloaded' });
+      await page.evaluate(() => {
+        const original = crypto.subtle.encrypt.bind(crypto.subtle);
+        const gate = window.__r01WriteGate = { hits: 0, release: null };
+        crypto.subtle.encrypt = function (...args) {
+          const n = ++gate.hits;
+          if (n !== 1 && n !== 3) return original(...args);
+          return new Promise((resolve) => { gate.release = () => resolve(original(...args)); });
+        };
+        const now = Date.now;
+        Date.now = () => now() - 60000;
+        const input = document.getElementById('chatInput');
+        input.value = 'valid-unsaved-local';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        document.getElementById('chatSendBtn').click();
+        Date.now = now;
+        window.dispatchEvent(new Event('pagehide'));
+      });
+      await page.waitForFunction(() => window.__r01WriteGate.hits === 1 && !!window.__r01WriteGate.release);
+      const seedWindow = async (start) => {
+        const records = Array.from({ length: 200 }, (_, i) => ({
+          id: `insert-m${start + i}`, from: 'p', text: `insert-m${start + i}`, ts: start + i, kind: 'text', read: true,
+        }));
+        await callHelpers(writer, async (h, t) => h.writeEntry(t.token, t.records, Date.now() + 3600000, true), { token, records });
+        return records;
+      };
+      const firstWindow = await seedWindow(2);
+      await page.evaluate(() => { const gate = window.__r01WriteGate; const release = gate.release; gate.release = null; release(); });
+      await page.waitForFunction(() => window.__r01WriteGate.hits === 3 && !!window.__r01WriteGate.release);
+      const inserted = await callHelpers(writer, async (h, t) => h.readEntry(t.token), { token });
+      assert(JSON.stringify(inserted.records.slice(0, -1).map((rec) => rec.id))
+        === JSON.stringify(firstWindow.slice(1).map((rec) => rec.id)), `${name} R01 unsaved insert displaced the wrong retained ids`);
+      assert(inserted.records.at(-1)?.text === 'valid-unsaved-local', `${name} R01 valid unsaved insertion lost on compare/retry`);
+      const secondWindow = await seedWindow(202);
+      const before = await callHelpers(writer, async (h, t) => h.readEntry(t.token), { token });
+      await page.evaluate(() => { const gate = window.__r01WriteGate; const release = gate.release; gate.release = null; release(); });
+      await poll(async () => {
+        const entry = await callHelpers(writer, async (h, t) => h.readEntry(t.token), { token });
+        return entry?.revision > (before.revision || 0) ? entry : null;
+      }, `${name} R01 acknowledged-insert queued flush completes after compare/retry`);
+      await page.locator('#leaveRoomBtn').click();
+      await page.locator('#startPushBtn').waitFor({ state: 'visible' });
+      const observer = await context.newPage();
+      await observer.goto(url, { waitUntil: 'domcontentloaded' });
+      await observer.waitForFunction(() => document.querySelectorAll('.chat-msg').length === 200);
+      assert(JSON.stringify(await observer.locator('.chat-msg').evaluateAll((els) => els.map((el) => el.dataset.chatId)))
+        === JSON.stringify(secondWindow.map((rec) => rec.id)), `${name} R01 acknowledged insertion resurrected after later eviction`);
+      await observer.close();
+      await writer.close();
+      log(name, 'R01 unsaved insert survives retry; acknowledged insert cannot resurrect from queued flush/retry/leave');
+    }
+
+    if (runCase('baseline')) {
     // ---- IDB onversionchange: a newer same-origin tab invalidates the cached
     // connection. Later chat writes (including CONCURRENT opens) must reopen at
     // the current version instead of failing or adopting two handles.
@@ -1079,6 +1397,7 @@ try {
       log(name, 'cross-tab prune visible from the first tab');
     }
     await pageB.close();
+    }
     await context.close();
     results[name] = 'passed';
   }

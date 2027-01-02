@@ -109,7 +109,7 @@ try {
   const relayUrl = `ws://127.0.0.1:${relay.port}`;
   const baseUrl = `http://127.0.0.1:${stat.port}/`;
 
-  async function createPage() {
+  async function createPage(storageMode = 'normal') {
     const args = [
       '--no-sandbox', '--disable-dev-shm-usage',
       '--use-fake-device-for-media-stream',
@@ -138,6 +138,43 @@ try {
       try { localStorage.setItem('v_donz_si_nostr_v1', JSON.stringify([url])); } catch {}
       try { localStorage.setItem('v_donz_si_trackers_v2', JSON.stringify([url])); } catch {}
     }, relayUrl);
+    await context.addInitScript((mode) => {
+      // Keep native IDB requests: failure aborts their actual upgrade;
+      // delay holds actual successful-open delivery, not a fake timer.
+      const probe = window.__r03Storage = { mode, opens: 0, successes: 0, failures: 0, held: 0, released: false };
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      probe.release = () => { probe.released = true; release(); };
+      const open = indexedDB.open.bind(indexedDB);
+      indexedDB.open = function (name, ...args) {
+        const req = open(name, ...args);
+        if (name !== 'v_donz_si_chat_v3') return req;
+        probe.opens++;
+        if (mode === 'failed') {
+          req.addEventListener('upgradeneeded', (event) => {
+            event.stopImmediatePropagation();
+            req.transaction.abort();
+          }, { capture: true });
+          req.addEventListener('error', () => { probe.failures++; });
+        } else if (mode === 'delayed' && !probe.released) {
+          let handler;
+          Object.defineProperty(req, 'onsuccess', {
+            configurable: true,
+            get: () => handler,
+            set: (value) => { handler = value; },
+          });
+          req.addEventListener('success', async (event) => {
+            probe.held++;
+            await gate;
+            probe.successes++;
+            handler?.call(req, event);
+          });
+        } else {
+          req.addEventListener('success', () => { probe.successes++; });
+        }
+        return req;
+      };
+    }, storageMode);
     await context.route('**/*', (route) => {
       const u = route.request().url();
       if (u.startsWith('http://127.0.0.1')) return route.continue();
@@ -270,8 +307,8 @@ try {
   // genuinely queued. Probe the native send boundary (ctrl AND file lanes),
   // not application state: a forgotten filename must never leave the sender.
   // Run just these cases with: node tests/chat-tombstone.e2e.mjs --r03
-  {
-    const sender = await createPage();
+  for (const storageMode of ['normal', 'failed', 'delayed']) {
+    const sender = await createPage(storageMode);
     const receiver = await createPage();
     const card = (page, name) => page.locator('#chatList .chat-msg').filter({ hasText: name });
     async function downloadHash(page, name) {
@@ -289,21 +326,34 @@ try {
     async function deleteOne(page, name) {
       page.once('dialog', (dialog) => dialog.accept());
       await card(page, name).locator('[data-chat-del]').click();
-      await until(async () => await card(page, name).count() === 0, `R03 ${name} deleted`);
+      await card(page, name).waitFor({ state: 'detached' });
     }
     try {
       for (const mode of ['single', 'batch', 'clear', 'active']) {
-        const room = `r03-${mode}-${TOK}`;
+        const label = `${storageMode}/${mode}`;
+        const room = `r03-${storageMode}-${mode}-${TOK}`;
         const roomUrl = `${baseUrl}?embed=1#file=${room}&signal=nostr`;
+        // Hash-only navigation reuses the app and its released open gate.
+        // Each case must exercise a fresh native database-open lifecycle.
+        await Promise.all([sender, receiver].map((p) => p.page.goto('about:blank')));
         await enter(sender.page, roomUrl);
         await enter(receiver.page, roomUrl);
-        await Promise.all([sender, receiver].map((p) => waitNumber(p.page, '#fileChannelStatus', 4, `R03 ${mode} lanes ready`)));
+        await Promise.all([sender, receiver].map((p) => p.page.waitForFunction(() =>
+          Number(document.querySelector('#fileChannelStatus')?.textContent.match(/\d+/)?.[0]) === 4)));
+        await sender.page.waitForFunction((storage) => {
+          const p = window.__r03Storage;
+          if (storage === 'failed') return p.failures > 0;
+          if (storage === 'delayed') return p.held > 0 && p.successes === 0 && !p.released;
+          return p.successes > 0 && !/loading|加载/i.test(document.querySelector('#chatStatus')?.textContent || '');
+        }, storageMode);
         // A live text establishes chat capability before the attachment gate.
-        const marker = `r03-ready-${mode}-${TOK}`;
+        const marker = `r03-ready-${storageMode}-${mode}-${TOK}`;
         await send(receiver.page, marker);
-        await waitText(sender.page, marker);
-        const fileNames = [1, 2, 3].map((n) => `r03-${mode}-${n}-${TOK}.bin`);
+        await sender.page.locator('#chatList .chat-text').filter({ hasText: marker }).waitFor();
+        const fileNames = [1, 2, 3].map((n) => `r03-${storageMode}-${mode}-${n}-${TOK}.bin`);
         const fixture = Buffer.alloc(4096, 37);
+        const queuedFixture = Buffer.from(Array.from({ length: 64 }, (_, i) => (i * 17 + 3) & 255));
+        const fixtureFor = (name) => name === fileNames[2] ? queuedFixture : fixture;
         await sender.page.evaluate((names) => {
           const probe = window.__r03 = { frames: [], reads: [], released: false };
           let release;
@@ -336,20 +386,20 @@ try {
           };
         }, fileNames);
         await sender.page.setInputFiles('#chatFileInput', fileNames.map((name) => ({
-          name, mimeType: 'application/octet-stream', buffer: fixture,
+          name, mimeType: 'application/octet-stream', buffer: fixtureFor(name),
         })));
         await sender.page.waitForFunction(() => new Set(window.__r03.reads).size === 2, null, { timeout: 15000 });
         const before = await sender.page.evaluate(() => window.__r03.frames.slice());
         const metas = before.filter((frame) => frame.type === 'file-meta');
         assert(metas.length === 2 && metas.every((frame, i) => frame.name === fileNames[i]),
-          `R03 ${mode} must hold exactly the first two sends: ${JSON.stringify(before)}`);
+          `R03 ${label} must hold exactly the first two sends: ${JSON.stringify(before)}`);
         const thirdSeq = metas[1].seq + 1;
         assert(await card(sender.page, fileNames[2]).count() === 1, `R03 ${mode} third card not queued`);
         assert(await card(receiver.page, fileNames[2]).count() === 0, `R03 ${mode} third metadata sent before deletion`);
         if (mode === 'single') {
           await deleteOne(sender.page, fileNames[2]);
         } else if (mode === 'batch') {
-          const extra = `r03-batch-selected-${TOK}`;
+          const extra = `r03-batch-selected-${storageMode}-${TOK}`;
           await send(sender.page, extra);
           await card(sender.page, fileNames[2]).click({ button: 'right' });
           await sender.page.locator('#chatContextMenu [data-chat-action="select"]').click();
@@ -357,13 +407,13 @@ try {
           assert(await sender.page.locator('#chatList .chat-selected').count() === 2, 'R03 batch must select two records');
           sender.page.once('dialog', (dialog) => dialog.accept());
           await sender.page.locator('#chatSelectionDelete').click();
-          await until(async () => await card(sender.page, fileNames[2]).count() === 0, 'R03 batch third card removed');
+          await card(sender.page, fileNames[2]).waitFor({ state: 'detached' });
           assert(await card(sender.page, extra).count() === 0, 'R03 batch selected text survived');
         } else if (mode === 'clear') {
           await openRoomDetails(sender.page);
           sender.page.once('dialog', (dialog) => dialog.accept());
           await sender.page.locator('#chatClearBtn').click();
-          await until(async () => await sender.page.locator('#chatList .chat-msg').count() === 0, 'R03 clear removes queued and active cards');
+          await sender.page.waitForFunction(() => document.querySelectorAll('#chatList .chat-msg').length === 0);
           await sender.page.click('#roomDetailsBtn');
         } else {
           // Metadata already exists remotely: deletion must explicitly abort,
@@ -373,7 +423,8 @@ try {
         if (mode === 'active' || mode === 'clear') {
           const aborted = mode === 'clear' ? fileNames.slice(0, 2) : [fileNames[0]];
           for (const name of aborted) {
-            await until(async () => /failed|失败/i.test(await card(receiver.page, name).innerText()), `R03 ${mode} explicit remote failure before read release`);
+            await receiver.page.waitForFunction((fileName) => Array.from(document.querySelectorAll('#chatList .chat-msg'))
+              .some((el) => el.textContent.includes(fileName) && /failed|失败/i.test(el.textContent)), name);
             assert(!await card(receiver.page, name).locator('[data-chat-dl]').isVisible(),
               `R03 ${mode} aborted attachment became downloadable`);
           }
@@ -381,19 +432,35 @@ try {
         await sender.page.evaluate(() => window.__r03.release());
         const completed = mode === 'clear' ? [] : mode === 'active' ? fileNames.slice(1) : fileNames.slice(0, 2);
         for (const name of completed) {
-          assert(await downloadHash(receiver.page, name) === sha256(fixture), `R03 ${mode} ${name} delivery corrupted`);
+          assert(await downloadHash(receiver.page, name) === sha256(fixtureFor(name)), `R03 ${label} ${name} delivery corrupted`);
         }
-        // A final real delivery is a queue-drain barrier. An accidentally
-        // retained third task would have dispatched before this fourth task.
-        const barrier = `r03-barrier-${mode}-${TOK}.bin`;
-        await sender.page.setInputFiles('#chatFileInput', { name: barrier, mimeType: 'application/octet-stream', buffer: fixture });
-        assert(await downloadHash(receiver.page, barrier) === sha256(fixture), `R03 ${mode} queue did not recover`);
+        // Subsequent real deliveries are queue-drain barriers. An accidentally
+        // retained third task would have dispatched before these tasks.
+        const barriers = [1, 2].map((n) => `r03-barrier-${storageMode}-${mode}-${n}-${TOK}.bin`);
+        await sender.page.setInputFiles('#chatFileInput', barriers.map((name) => ({
+          name, mimeType: 'application/octet-stream', buffer: fixture,
+        })));
+        for (const name of barriers) {
+          assert(await downloadHash(receiver.page, name) === sha256(fixture), `R03 ${label} subsequent ${name} did not complete`);
+        }
+        if (storageMode === 'delayed') {
+          const pending = await sender.page.evaluate(() => ({ held: window.__r03Storage.held, successes: window.__r03Storage.successes }));
+          assert(pending.held > 0 && pending.successes === 0, `R03 ${label} open was not pending through queue drain`);
+          await sender.page.evaluate(() => window.__r03Storage.release());
+          await sender.page.waitForFunction(() => window.__r03Storage.successes > 0
+            && !/loading|加载/i.test(document.querySelector('#chatStatus')?.textContent || ''));
+          // Delivery after native-open recovery also must not revive the task.
+          const recovered = `r03-recovered-${mode}-${TOK}.bin`;
+          await sender.page.setInputFiles('#chatFileInput', { name: recovered, mimeType: 'application/octet-stream', buffer: fixture });
+          assert(await downloadHash(receiver.page, recovered) === sha256(fixture), `R03 ${label} post-open delivery failed`);
+          barriers.push(recovered);
+        }
         const frames = await sender.page.evaluate(() => window.__r03.frames.slice());
         if (mode !== 'active') {
           assert(!frames.some((frame) => frame.seq === thirdSeq), `R03 ${mode} deleted queued task sent frames: ${JSON.stringify(frames)}`);
           assert(await card(receiver.page, fileNames[2]).count() === 0, `R03 ${mode} deleted queued card reached receiver`);
         }
-        for (const name of completed) {
+        for (const name of [...completed, ...barriers]) {
           const seq = frames.find((frame) => frame.type === 'file-meta' && frame.name === name)?.seq;
           assert(seq && frames.some((frame) => frame.seq === seq && frame.type === 'file-done')
             && !frames.some((frame) => frame.seq === seq && frame.type === 'file-abort'),
@@ -407,7 +474,7 @@ try {
             && /failed|失败/i.test(await card(receiver.page, meta.name).innerText()),
           `R03 ${mode} must retain the explicit failed remote card`);
         }
-        log(`R03-${mode}`, 'PASS queued deletion zero frames/cards; surviving sends verified; in-flight cancellation explicit');
+        log(`R03-${label}`, 'PASS 64-byte queued deletion zero frames/cards; initial and subsequent survivors verified; in-flight cancellation explicit');
       }
     } finally {
       await sender.close();

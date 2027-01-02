@@ -1445,6 +1445,7 @@ async function testPinnedSavedRoomCapacity() {
   const seven = await openPage({ lang: 'en' });
   await seed(seven.page, [...pinned('r06-seven-pin', 7),
     { roomId: 'r06-seven-old', mode: 'file', signal: 'manual', ts: 99 }]);
+  await seven.page.selectOption('#signalSelect', 'manual');
   await seven.page.fill('#roomInput', 'r06-seven-new');
   await seven.page.click('#saveRoomBtn');
   await seven.page.waitForFunction((key) => JSON.parse(localStorage.getItem(key) || '[]')
@@ -1456,40 +1457,57 @@ async function testPinnedSavedRoomCapacity() {
   `seven-pinned cap changed the wrong entries: ${sevenIds.join(',')}`);
   assert(await seven.page.locator('.toast.ok').count() > 0, 'successful seventh-pinned save had no success toast');
   await seven.page.click('#startFileBtn');
-  await seven.page.waitForSelector('iframe[data-room-frame][data-room-id="r06-seven-new"]', { timeout: 15000 });
+  await seven.page.waitForFunction(() => document.querySelector('.conversation-row[data-room-id="r06-seven-new"]')?.dataset.live === 'true');
   await seven.context.close();
 
   // Eight pinned entries cannot be silently displaced. The failed save is
   // explicit, but the same key remains joinable as a temporary room from a
   // direct link and from the landing action.
-  const eight = await openPage({ lang: 'en' });
-  await seed(eight.page, pinned('r06-eight-pin', 8));
-  await eight.page.fill('#roomInput', 'r06-eight-new');
-  await eight.page.click('#saveRoomBtn');
-  await eight.page.waitForSelector('.toast.warn', { timeout: 5000 });
-  const eightAfterSave = await storedIds(eight.page);
-  assert(eightAfterSave.length === 8 && !eightAfterSave.includes('r06-eight-new')
-    && pinned('r06-eight-pin', 8).every((r) => eightAfterSave.includes(r.roomId)),
-  `eight-pinned save displaced an original entry: ${eightAfterSave.join(',')}`);
-  const warning = await eight.page.locator('.toast.warn').last().innerText();
-  assert(warning.length > 0, 'full saved-room capacity gave an empty warning');
+  for (const [lang, expectedWarning] of [
+    ['en', 'All 8 saved-room slots are pinned; unpin a room to save another, or join temporarily without saving'],
+    ['zh-CN', '最多可保存 8 个房间，且当前均已置顶；请先取消一个房间的置顶，或直接临时加入而不保存'],
+  ]) {
+    const eight = await openPage({ lang });
+    await seed(eight.page, pinned('r06-eight-pin', 8));
+    const beforeSave = await eight.page.evaluate((key) => localStorage.getItem(key), KEY);
+    await eight.page.selectOption('#signalSelect', 'manual');
+    await eight.page.fill('#roomInput', 'r06-eight-new');
+    await eight.page.click('#saveRoomBtn');
+    await eight.page.waitForSelector('.toast.warn', { timeout: 5000 });
+    const eightAfterSave = await storedIds(eight.page);
+    assert(eightAfterSave.length === 8 && !eightAfterSave.includes('r06-eight-new')
+      && pinned('r06-eight-pin', 8).every((r) => eightAfterSave.includes(r.roomId)),
+    `eight-pinned save displaced an original entry: ${eightAfterSave.join(',')}`);
+    const warning = await eight.page.locator('.toast.warn').last().innerText();
+    assert(warning === expectedWarning, `${lang} saved capacity warning confused saved and live limits: ${warning}`);
+    assert(await eight.page.evaluate((key) => localStorage.getItem(key), KEY) === beforeSave,
+      `${lang} failed save changed saved metadata or order`);
+    assert(await eight.page.locator('iframe[data-room-frame]').count() === 0
+      && await eight.page.locator('#startFileBtn').isVisible(),
+    `${lang} failed save hid the landing action or joined a room`);
 
-  await eight.page.goto(`http://127.0.0.1:${server.port}/index.html#file=r06-eight-new&signal=manual`, { waitUntil: 'load' });
-  await eight.page.waitForSelector('iframe[data-room-frame][data-room-id="r06-eight-new"]', { timeout: 15000 });
-  const direct = await eight.page.evaluate(() => ({
-    hash: decodeURIComponent(window.location.hash),
-    frames: document.querySelectorAll('iframe[data-room-frame]').length,
-  }));
-  assert(direct.hash.includes('r06-eight-new') && direct.frames === 1,
-    `direct unsaved route failed: ${JSON.stringify(direct)}`);
-  await eight.page.click('#brandHomeBtn');
-  await eight.page.waitForFunction(() => !document.getElementById('landingView').classList.contains('hidden'));
-  await eight.page.fill('#roomInput', 'r06-eight-new');
-  await eight.page.click('#startFileBtn');
-  await eight.page.waitForSelector('iframe[data-room-frame][data-room-id="r06-eight-new"]', { timeout: 15000 });
-  assert((await eight.page.locator('#savedRoomList .saved-room[data-room-id="r06-eight-new"]').count()) === 0,
-    'temporary room was presented as a persisted saved row');
-  await eight.context.close();
+    await eight.page.goto(`http://127.0.0.1:${server.port}/index.html#file=r06-eight-new&signal=manual`, { waitUntil: 'load' });
+    await eight.page.waitForFunction(() => document.querySelector('.conversation-row[data-room-id="r06-eight-new"]')?.dataset.live === 'true');
+    const direct = await eight.page.evaluate(() => ({
+      hash: decodeURIComponent(window.location.hash),
+      frames: document.querySelectorAll('iframe[data-room-frame]').length,
+    }));
+    assert(direct.hash.includes('r06-eight-new') && direct.frames === 1,
+      `direct unsaved route failed: ${JSON.stringify(direct)}`);
+    const temporaryFrame = await eight.page.locator('iframe[data-room-frame]').elementHandle();
+    await eight.page.click('#brandHomeBtn');
+    await eight.page.waitForFunction(() => !document.getElementById('landingView').classList.contains('hidden'));
+    await eight.page.fill('#roomInput', 'r06-eight-new');
+    await eight.page.click('#startFileBtn');
+    await eight.page.waitForFunction(() => document.querySelector('iframe[data-room-id="r06-eight-new"]')?.getAttribute('aria-hidden') === 'false');
+    assert(await temporaryFrame.evaluate((el) => el === document.querySelector('iframe[data-room-frame]')),
+      're-entering a temporary room replaced its running frame');
+    assert((await eight.page.locator('#savedRoomList .saved-room[data-room-id="r06-eight-new"]').count()) === 0,
+      'temporary room was presented as a persisted saved row');
+    assert(await eight.page.evaluate((key) => localStorage.getItem(key), KEY) === beforeSave,
+      'temporary joins changed the eight pinned saved entries');
+    await eight.context.close();
+  }
 
   // Four live frames are a separate limit: a fifth route is rejected without
   // hiding the usable shell or dropping any existing frame.
@@ -1500,19 +1518,65 @@ async function testPinnedSavedRoomCapacity() {
   await seed(full.page, four);
   for (const room of four) {
     await full.page.evaluate((id) => { window.location.hash = `#file=${id}&signal=manual`; }, room.roomId);
-    await full.page.waitForSelector(`iframe[data-room-frame][data-room-id="${room.roomId}"]`, { timeout: 15000 });
+    await full.page.waitForFunction((id) => document.querySelector(`.conversation-row[data-room-id="${id}"]`)?.dataset.live === 'true', room.roomId);
   }
-  await full.page.evaluate(() => { window.location.hash = '#file=r06-live-fifth&signal=manual'; });
-  await full.page.waitForFunction(() => document.querySelectorAll('iframe[data-room-frame]').length === 4, null, { timeout: 15000 });
-  const cappedLive = await full.page.evaluate(() => ({
-    hash: decodeURIComponent(window.location.hash),
-    studio: !document.getElementById('studioView').classList.contains('hidden'),
-    rows: document.querySelectorAll('#conversationList .conversation-row').length,
-    frames: document.querySelectorAll('iframe[data-room-frame]').length,
-  }));
-  assert(cappedLive.studio && cappedLive.frames === 4 && cappedLive.rows >= 4
-    && !cappedLive.hash.includes('r06-live-fifth'),
-  `four-live cap left shell unusable or changed route: ${JSON.stringify(cappedLive)}`);
+  const runningFrames = await full.page.locator('iframe[data-room-frame]').elementHandles();
+  const currentEngine = await runningFrames[3].contentFrame();
+  await currentEngine.locator('#chatInput').fill('r06-running-draft');
+  const shellSnapshot = () => full.page.evaluate((key) => ({
+    saved: localStorage.getItem(key),
+    hash: window.location.hash,
+    landing: document.getElementById('landingView').className,
+    studio: document.getElementById('studioView').className,
+    frames: Array.from(document.querySelectorAll('iframe[data-room-frame]'), (el) => ({
+      id: el.dataset.roomId, src: el.src, hidden: el.getAttribute('aria-hidden'),
+    })),
+    rows: Array.from(document.querySelectorAll('#conversationList .conversation-row'), (el) => ({
+      id: el.dataset.roomId, live: el.dataset.live,
+    })),
+  }), KEY);
+  for (const fromHome of [false, true]) {
+    if (fromHome) {
+      await full.page.click('#brandHomeBtn');
+      await full.page.waitForFunction(() => !document.getElementById('landingView').classList.contains('hidden'));
+      await full.page.fill('#roomInput', 'r06-live-fifth');
+      await full.page.selectOption('#signalSelect', 'manual');
+    }
+    const beforeRefusal = await shellSnapshot();
+    if (fromHome) await full.page.click('#startFileBtn');
+    else await full.page.evaluate(() => { window.location.hash = '#file=r06-live-fifth&signal=manual'; });
+    // Wait for the attempted route to be rejected, not a frame count that was
+    // already four before the hashchange handler had a chance to run.
+    await full.page.waitForFunction((hash) => window.location.hash === hash
+      && Array.from(document.querySelectorAll('.toast.warn')).some((el) =>
+        el.textContent === 'At most 4 rooms can be live at once; leave one first'), beforeRefusal.hash);
+    const afterRefusal = await shellSnapshot();
+    assert(JSON.stringify(afterRefusal) === JSON.stringify(beforeRefusal),
+      `fifth from ${fromHome ? 'home' : 'active room'} changed saved list, route, view or running rooms: ${JSON.stringify(afterRefusal)}`);
+    assert(afterRefusal.rows.length === 4 && afterRefusal.rows.every((row) => row.live === 'true'),
+      'refusing the fifth room disconnected an existing session');
+    for (const frame of runningFrames) {
+      assert(await frame.evaluate((el) => el.isConnected && el === document.querySelector(`iframe[data-room-frame][data-room-id="${el.dataset.roomId}"]`)),
+        'refusing the fifth room replaced a running iframe');
+    }
+    assert(await currentEngine.locator('#chatInput').inputValue() === 'r06-running-draft',
+      'refusing the fifth room lost a running room draft');
+    if (fromHome) {
+      assert(await full.page.locator('#startFileBtn').isVisible() && await full.page.locator('#startFileBtn').isEnabled(),
+        'fifth-from-home refusal left no usable landing action');
+      await full.page.fill('#roomInput', four[3].roomId);
+      await full.page.click('#startFileBtn');
+    } else {
+      // Selecting another existing room at capacity must still be allowed.
+      await full.page.locator(`.conversation-row[data-room-id="${four[0].roomId}"] .conversation-item`).click();
+    }
+    const reentered = fromHome ? four[3].roomId : four[0].roomId;
+    await full.page.waitForFunction((id) => document.querySelector(`iframe[data-room-frame][data-room-id="${id}"]`)?.getAttribute('aria-hidden') === 'false'
+      && decodeURIComponent(window.location.hash).includes(`#file=${id}`), reentered);
+    assert(await full.page.locator('iframe[data-room-frame]').count() === 4
+      && await full.page.locator('#studioView').isVisible(), 're-entering an existing room at capacity failed');
+    assert((await shellSnapshot()).saved === beforeRefusal.saved, 're-entering an existing room rewrote saved preferences');
+  }
   await full.context.close();
 }
 

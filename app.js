@@ -264,6 +264,7 @@ import {
         localSourceType: 'camera',
         localAddress: null,
         chatRecords: [],
+        chatPendingInserts: new WeakSet(), // Record objects not yet acknowledged by a durable write.
         chatSeen: new Set(),
         chatStorageOk: true,
         chatLastStatus: '',
@@ -278,7 +279,9 @@ import {
         chatDbOpening: null, // Single in-flight openChatDb() promise; dedupes concurrent reopens.
         chatPersistChain: Promise.resolve(), // Serializes async persist work against synchronous snapshot flushes.
         chatRoomCtx: null, // { fp, key, loadGen } for the active room's durable store; identity-guarded against room switches.
+        chatRoomLookup: null, // Early fingerprint lookup while the room's key/context is still loading.
         chatClearGenerations: new Map(), // roomId -> clear count; lets a clear land during loadChatForRoom's pre-context awaits and still be observed by that load.
+        chatClearBoundaries: new Map(), // roomId -> ciphertext snapshot requested synchronously at the clear click.
         chatSyncIn: null, // Incoming replay session: { donorPeerId, expiresAt, seen:Set(rid) }
         chatSyncOut: new Map(), // remotePeerId -> { session }
         chatSyncCancelAcks: new Map(), // rid -> { peerId, timer, resolve } for explicit-clear cancels
@@ -5199,6 +5202,7 @@ import {
         state.chatSeen.add(rec.id);
         const prevRec = state.chatRecords[state.chatRecords.length - 1] || null;
         state.chatRecords.push(rec);
+        state.chatPendingInserts.add(rec);
         if (state.chatRoomCtx) state.chatRoomCtx.pendingPersistMode = 'append';
         // Embed frames: a peer record appended while the room is hidden is
         // unread (badge + divider share this predicate). History replay on
@@ -5314,9 +5318,9 @@ import {
       // any retained attachment bytes and records a tombstone (rid AND the
       // attachment's durable aid, so replay under a donor-generated record id
       // is excluded too) so history replay cannot resurrect it. Remote copies
-      // are never touched and no deletion message is ever sent. If the
-      // durable stores cannot take the tombstone/byte deletion, the record
-      // stays only in this page and the UI surfaces the storage failure.
+      // are never touched and no deletion message is ever sent. Local tasks
+      // are canceled even without storage; a failed durable tombstone/byte
+      // deletion is surfaced separately as a storage failure.
       function forgetChatTransfer(item) {
         if (!item) return;
         item.failed = true;
@@ -5353,26 +5357,31 @@ import {
           for (const id of want) state.roomUi.chatSelection.delete(id);
           if (!state.roomUi.chatSelection.size) state.roomUi.chatSelection = null;
         }
-        for (const rec of recs) {
-          if (rec.file && rec.file.transferId) state.chatRestoreFailed.delete(rec.file.transferId);
-        }
-        renderChatMessages();
         const ctx = state.chatRoomCtx;
-        if (!ctx) return 'chat.history.unavailable';
         if (!state.chatExclusions) state.chatExclusions = new Map();
         const ts = Date.now();
-        let hadAid = false;
+        let hadTransfer = false;
         for (const rec of recs) {
           const tomb = { ts };
-          if (rec.file && rec.file.aid) {
-            tomb.aid = rec.file.aid;
-            (ctx.deletedAids ??= new Set()).add(rec.file.aid);
-            forgetChatTransfer(state.transfers.get(rec.file.transferId));
-            hadAid = true;
+          if (rec.file) {
+            // Cancel/release page-owned work before any storage-dependent
+            // return. A queued file must never dispatch after its card was
+            // deleted, including while IndexedDB is opening or unavailable.
+            if (rec.file.transferId) {
+              state.chatRestoreFailed.delete(rec.file.transferId);
+              forgetChatTransfer(state.transfers.get(rec.file.transferId));
+              hadTransfer = true;
+            }
+            if (rec.file.aid) {
+              tomb.aid = rec.file.aid;
+              if (ctx) (ctx.deletedAids ??= new Set()).add(rec.file.aid);
+            }
           }
           state.chatExclusions.set(rec.id, tomb);
         }
-        if (hadAid) renderTransfers();
+        if (hadTransfer) renderTransfers();
+        renderChatMessages();
+        if (!ctx) return 'chat.history.unavailable';
         // One snapshot write carries every removed id/aid + surviving records.
         const recordWrite = flushChatHistory('delete');
         let bytesDirty = false;
@@ -6865,11 +6874,10 @@ import {
             if (entry.present) adds++; else removes++;
           } else if (compareChatEnhancementClocks(entry.clock, floor) > 0) floor = entry.clock;
         }
-        // A frontier is a conservative summary of forgotten removals. Apply
-        // it to both sides, including explicitly carried stale entries, so
-        // compaction and subsequent joins remain order-independent.
-        return { ...(floor ? { floor } : {}),
-          peers: floor ? peers.filter((entry) => compareChatEnhancementClocks(entry.clock, floor) > 0) : peers };
+        // The floor summarizes forgotten peers, not retained ones. Only use
+        // it when a peer is absent on that side of a merge. An older explicit
+        // add can still be live after many unrelated peers have withdrawn.
+        return { ...(floor ? { floor } : {}), peers };
       }
       function chatEnhancementState(rec) {
         const raw = rec.enhancementState;
@@ -7830,9 +7838,17 @@ import {
       // Room key material for the durable store: same derivation flow as the
       // legacy cookie entries, but info domain-separated for the IDB entry
       // format. fp is a truncated SHA-256 of the room token (lookup only).
-      async function deriveChatRoomMaterial(roomToken) {
+      async function deriveChatRoomFingerprint(roomToken) {
         const token = normalizeRoomToken(roomToken);
         if (!token) return null;
+        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('v-donz-si/chat-fp/v3:' + token));
+        return Array.from(new Uint8Array(digest)).slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
+      }
+      async function deriveChatRoomMaterial(roomToken, fingerprint = null) {
+        const token = normalizeRoomToken(roomToken);
+        if (!token) return null;
+        const fp = await (fingerprint || deriveChatRoomFingerprint(token));
+        if (!fp) return null;
         const prk = await crypto.subtle.importKey('raw', new TextEncoder().encode('v-donz-si/chat-seed/v2:' + token), 'HKDF', false, ['deriveKey']);
         const key = await crypto.subtle.deriveKey(
           { name: 'HKDF', hash: 'SHA-256', salt: new TextEncoder().encode('v-donz-si/chat-salt/v2'), info: new TextEncoder().encode('v-donz-si/chat-idb-entry/v3') },
@@ -7843,8 +7859,6 @@ import {
         const attachmentKey = await crypto.subtle.deriveKey(
           { name: 'HKDF', hash: 'SHA-256', salt: new TextEncoder().encode('v-donz-si/chat-salt/v2'), info: new TextEncoder().encode('v-donz-si/chat-idb-attachment/v4') },
           prk, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-        const fpDigest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('v-donz-si/chat-fp/v3:' + token));
-        const fp = Array.from(new Uint8Array(fpDigest)).slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
         return { key, attachmentKey, fp };
       }
       // Room-level retention: the WHOLE room's records+blobs share one
@@ -7988,18 +8002,23 @@ import {
       // Cross-tab writes join receipt progress and logical enhancement state,
       // retaining other durable fields. Tombstones are applied last so an old
       // tab can never resurrect a delete or clear, even with a newer revision.
-      function mergeChatPersistRecords(latest, page, exclusions, mode, clearAt) {
+      function mergeChatPersistRecords(latest, page, exclusions, mode, clearAt, insertIds = new Set(), clearIds = null) {
         const out = [];
         const positions = new Map();
         const add = (rec) => {
           if (!rec || typeof rec.id !== 'string' || !rec.id) return;
-          if (mode === 'clear' && Number(rec.ts) <= clearAt) return;
+          if (mode === 'clear' && (clearIds ? clearIds.has(rec.id) : Number(rec.ts) <= clearAt)) return;
           const index = positions.get(rec.id);
           if (index !== undefined) out[index] = mergeChatPersistContentState(out[index], rec);
           else { positions.set(rec.id, out.length); out.push(rec); }
         };
         for (const rec of Array.isArray(latest) ? latest : []) add(rec);
-        for (const rec of Array.isArray(page) ? page : []) add(rec);
+        // Absence from the retained window is not insertion intent: a stale
+        // loaded record may already have been evicted by another tab. Still
+        // merge edits/reactions/receipts for every id that remains durable.
+        for (const rec of Array.isArray(page) ? page : []) {
+          if (rec && (positions.has(rec.id) || insertIds.has(rec.id))) add(rec);
+        }
         return out.filter((rec) => !chatRecordSuppressedByExclusions(rec, exclusions))
           .slice(-CHAT_RETENTION_MAX_RECORDS);
       }
@@ -8009,11 +8028,15 @@ import {
         // while this call reopens the DB must still invalidate the caller's
         // pre-clear snapshot.
         const generationAtCall = ctx.clearGeneration || 0;
-        if (!await openChatDb()) return;
         const migrationSnapshot = records === undefined;
         const snapshot = migrationSnapshot ? null : records.map(persistedChatRecord);
+        const pendingInserts = (source) => new Map(source
+          .filter((rec) => state.chatPendingInserts.has(rec)).map((rec) => [rec.id, rec]));
+        let inserts = migrationSnapshot ? null : pendingInserts(records);
         const mode = options && options.mode || 'merge';
         const clearAt = options && Number.isFinite(options.clearAt) ? options.clearAt : 0;
+        const clearIds = options && options.clearIds || null;
+        if (!await openChatDb()) return;
         const expiresAt = Date.now() + CHAT_RETENTION_MS;
         const exclusionList = (map) => map
           ? Array.from(map.entries()).map(([id, value]) => {
@@ -8032,8 +8055,9 @@ import {
             if (migrationSnapshot && !active) return false;
             let generation = active ? (ctx.clearGeneration || 0) : generationAtCall;
             let current = active ? state.chatExclusions : exclusions;
-            let currentRecords = migrationSnapshot || (active && generation !== generationAtCall)
-              ? state.chatRecords.map(persistedChatRecord) : snapshot;
+            const useLive = migrationSnapshot || (active && generation !== generationAtCall);
+            let currentRecords = useLive ? state.chatRecords.map(persistedChatRecord) : snapshot;
+            if (useLive) inserts = pendingInserts(state.chatRecords);
             for (let attempt = 0; attempt < 3; attempt++) {
               // Read and decrypt the newest entry before constructing the
               // payload. This is deliberately repeated after a compare failure:
@@ -8043,14 +8067,17 @@ import {
               const latest = latestBytes ? await decryptChatRecords(ctx, latestBytes) : null;
               const mergedExclusions = mergeChatExclusions(
                 chatExclusionsFromRoom(latest && latest.exclusions), current);
+              const insertIds = new Set(Array.from(inserts || [])
+                .filter(([, rec]) => state.chatPendingInserts.has(rec)).map(([id]) => id));
               const mergedRecords = mergeChatPersistRecords(
-                latest && latest.records, currentRecords, mergedExclusions, mode, clearAt);
+                latest && latest.records, currentRecords, mergedExclusions, mode, clearAt, insertIds, clearIds);
               // A clear tombstones every durable record it removes, including
               // records unknown to this stale page. Keep records created after
               // the clear and never let their ids enter the tombstone set.
               if (mode === 'clear' && latest && Array.isArray(latest.records)) {
                 for (const rec of latest.records) {
-                  if (Number(rec && rec.ts) <= clearAt && rec && rec.id && !mergedRecords.some((r) => r.id === rec.id)) {
+                  if (rec && rec.id && (clearIds ? clearIds.has(rec.id) : Number(rec.ts) <= clearAt)
+                    && !mergedRecords.some((r) => r.id === rec.id)) {
                     const tomb = { ts: clearAt || Date.now() };
                     const aid = chatRecordAid(rec);
                     if (aid) tomb.aid = aid;
@@ -8066,6 +8093,7 @@ import {
                 generation = ctx.clearGeneration || 0;
                 current = state.chatExclusions;
                 currentRecords = state.chatRecords.map(persistedChatRecord);
+                inserts = pendingInserts(state.chatRecords);
                 continue;
               }
               // Optimistic compare inside the mutation transaction prevents a
@@ -8080,6 +8108,10 @@ import {
               store.put({ expiresAt }, chatExpirySidecarKey(ctx.fp));
               await idbTxComplete(tx);
               ctx.revision = revision;
+              // A queued snapshot must stop treating these ids as inserts as
+              // soon as an earlier write acknowledges them (even if retention
+              // or a tombstone omitted them from that write's final window).
+              for (const rec of (inserts || new Map()).values()) state.chatPendingInserts.delete(rec);
               return true;
             }
             return false;
@@ -8542,12 +8574,21 @@ import {
         state.chatRoomCtx = null;
         if (myMode === 'home' || !myRoom) { renderChatMessages(); updateChatStatus(); return; }
         const loadStatusId = beginChatLoadStatus();
+        // Resolve the lookup-only fingerprint independently of the DB/key
+        // awaits, so an early clear can already read only this room.
+        const lookup = { roomId: myRoom, fp: null, ready: null };
+        lookup.ready = deriveChatRoomFingerprint(myRoom).then((fp) => (lookup.fp = fp), () => null);
+        state.chatRoomLookup = lookup;
         const currentLoad = () => state.chatLoadStatusId === loadStatusId && state.roomId === myRoom && state.mode === myMode;
-        const finishLoadStatus = () => finishChatLoadStatus(loadStatusId);
+        const finishLoadStatus = () => {
+          finishChatLoadStatus(loadStatusId);
+          const boundary = state.chatClearBoundaries.get(myRoom);
+          if (boundary && boundary.loadId === loadStatusId) state.chatClearBoundaries.delete(myRoom);
+        };
         const db = await openChatDb();
         if (!db) { renderChatMessages(); updateChatStatus(); finishLoadStatus(); return; }
         let material = null;
-        try { material = await deriveChatRoomMaterial(myRoom); } catch (_) { material = null; }
+        try { material = await deriveChatRoomMaterial(myRoom, lookup.ready); } catch (_) { material = null; }
         if (!material || !currentLoad()) { finishLoadStatus(); return; }
         try { await pruneChatRetention(material); } catch (_) {}
         if (!currentLoad()) { finishLoadStatus(); return; }
@@ -8591,19 +8632,23 @@ import {
           // Tombstone the stored records about to be discarded (rid + durable
           // aid) so donor replay cannot resurrect them under another record
           // id, then merge ONLY records that were received after the clear.
-          if (stored && Array.isArray(stored.records)) {
+          const boundary = state.chatClearBoundaries.get(myRoom);
+          const captured = boundary ? await boundary.consume(material, entryBytes, stored) : null;
+          if (state.chatRoomCtx !== material || !currentLoad()) { abandonLoad(); return; }
+          if (captured) {
             let liveExclusions = state.chatExclusions;
             if (!(liveExclusions instanceof Map)) {
               liveExclusions = new Map();
               state.chatExclusions = liveExclusions;
             }
             const mergedTombstones = mergeChatExclusions(
-              chatTombstonesFromRecords(stored.records.filter((raw) => raw && typeof raw.id === 'string')),
+              captured.tombstones,
               liveExclusions);
             liveExclusions.clear();
             for (const [id, tomb] of mergedTombstones) liveExclusions.set(id, tomb);
           }
-          stored = null;
+          // Keep post-click cross-tab arrivals already present in the read;
+          // exclusions remove exactly the click's durable/UI snapshot.
         }
         // Merge exclusions first so a stale durable or live copy cannot
         // resurrect a locally deleted record.
@@ -8612,18 +8657,27 @@ import {
         // No await or mutation occurs during this synchronous merge.
         const live = state.chatRecords;
         const merged = [];
-        const seen = new Set();
+        const seen = new Map();
         const seenAids = new Map();
         const attachmentAid = (rec) => rec && rec.kind === 'file' && rec.file
           && typeof rec.file.aid === 'string' && rec.file.aid ? rec.file.aid : '';
         const addMergedRecord = (rec) => {
-          if (!rec || chatRecordExcluded(rec) || seen.has(rec.id)) return;
-          const aid = attachmentAid(rec);
-          seen.add(rec.id);
-          if (aid && seenAids.has(aid)) {
-            merged[seenAids.get(aid)] = rec;
+          if (!rec || chatRecordExcluded(rec)) return;
+          if (seen.has(rec.id)) {
+            const index = seen.get(rec.id);
+            // Live same-id changes made during loading are real intent too.
+            Object.assign(rec, mergeChatPersistContentState(merged[index], rec));
+            merged[index] = rec;
             return;
           }
+          const aid = attachmentAid(rec);
+          if (aid && seenAids.has(aid)) {
+            const index = seenAids.get(aid);
+            seen.set(rec.id, index);
+            merged[index] = rec;
+            return;
+          }
+          seen.set(rec.id, merged.length);
           if (aid) seenAids.set(aid, merged.length);
           merged.push(rec);
         };
@@ -8672,7 +8726,7 @@ import {
         // now, with the merged record set + merged tombstones.
         if (material.flushAfterLoad || hadLive || clearedDuringLoad) {
           material.flushAfterLoad = false;
-          const ok = await persistChatRoom(material, state.chatRecords.map(persistedChatRecord), state.chatExclusions);
+          const ok = await persistChatRoom(material, state.chatRecords, state.chatExclusions);
           if (state.chatRoomCtx !== material) { abandonLoad(); return; }
           persisted = persisted || ok;
         }
@@ -8726,6 +8780,7 @@ import {
           if (!rec || chatRecordExcluded(rec) || existing.has(rec.id)) continue;
           rec._migrated = true;
           state.chatRecords.push(rec);
+          state.chatPendingInserts.add(rec);
           state.chatSeen.add(rec.id);
           migrated++;
         }
@@ -8775,7 +8830,7 @@ import {
         // serialized into it. There is deliberately no late ctx-identity
         // guard on the queued write (same contract as the old cookie flow).
         const exclusions = state.chatExclusions;
-        const snapshot = state.chatRecords.map(persistedChatRecord);
+        const snapshot = state.chatRecords;
         const persistMode = mode || ctx.pendingPersistMode || 'merge';
         ctx.pendingPersistMode = null;
         return persistChatRoom(ctx, snapshot, exclusions, { mode: persistMode });
@@ -8814,6 +8869,53 @@ import {
         let roomLiveRecords = null;
         let roomExclusions = null;
         const ctxAtStart = state.chatRoomCtx;
+        // Issue the IndexedDB read before the first await. Transaction order,
+        // not a sender's wall clock or this page's incomplete list, defines
+        // which durable ids the click clears. A later cross-tab commit must
+        // never be added to this boundary's tombstones.
+        const lookup = state.chatRoomLookup && state.chatRoomLookup.roomId === myRoom ? state.chatRoomLookup : null;
+        const fpAtClick = ctxAtStart?.fp || lookup?.fp;
+        const readBoundary = async (db) => {
+          if (!db) return null;
+          const tx = db.transaction([CHAT_IDB_MSGS, CHAT_IDB_FILES], 'readonly');
+          const store = tx.objectStore(CHAT_IDB_MSGS);
+          const fileKeys = idbRequest(tx.objectStore(CHAT_IDB_FILES).getAllKeys(fpAtClick
+            ? IDBKeyRange.bound(fpAtClick + '|', fpAtClick + '}', false, true) : undefined));
+          const entries = fpAtClick ? idbRequest(store.get(fpAtClick))
+            .then((bytes) => new Map([[fpAtClick, bytes]]))
+            : Promise.all([idbRequest(store.getAllKeys()), idbRequest(store.getAll())])
+              .then(([keys, values]) => new Map(keys.map((key, index) => [key, values[index]])));
+          const [capturedEntries, capturedKeys] = await Promise.all([entries, fileKeys]);
+          // Only the immediate pre-fingerprint interval needs the wider read.
+          // Drop its unrelated ciphertext/keys as soon as the lookup resolves.
+          const fp = fpAtClick || (lookup && await lookup.ready);
+          const bytes = fp && capturedEntries.get(fp);
+          if (fp) capturedEntries.clear();
+          return { entries: fp ? new Map([[fp, bytes]]) : capturedEntries,
+            fileKeys: fp ? capturedKeys.filter((key) => typeof key === 'string' && key.startsWith(fp + '|')) : capturedKeys };
+        };
+        const boundary = {
+          loadId: state.chatLoadStatusId,
+          pending: (state.chatDb ? readBoundary(state.chatDb) : openChatDb().then(readBoundary)).catch(() => null),
+          consumed: null,
+          consume(material, entryBytes = null, stored = null) {
+            if (!this.consumed) this.consumed = this.pending.then(async (captured) => {
+              this.pending = null;
+              if (!captured) return { ok: false, tombstones: [], exclusions: [], fileKeys: [] };
+              const bytes = captured.entries.get(material.fp);
+              captured.entries.clear();
+              const fileKeys = captured.fileKeys.filter((key) => typeof key === 'string' && key.startsWith(material.fp + '|'));
+              captured.fileKeys = [];
+              const prior = bytes && sameChatCiphertext(bytes, entryBytes) ? stored
+                : bytes ? await decryptChatRecords(material, bytes) : null;
+              // Retain identities only, never message text, keys or ciphertext.
+              return { ok: !bytes || !!prior, tombstones: chatTombstonesFromRecords(prior?.records || []),
+                exclusions: prior?.exclusions || [], fileKeys };
+            });
+            return this.consumed;
+          },
+        };
+        if (myRoom) state.chatClearBoundaries.set(myRoom, boundary);
         if (ctxAtStart) ctxAtStart.clearGeneration = (ctxAtStart.clearGeneration || 0) + 1;
         // EVERYTHING up to the first await below must stay synchronous: the
         // caller of the clear click observes an immediately emptied list
@@ -8851,6 +8953,7 @@ import {
         clearRoomSharedRows();
         setRoomSharedCount(0);
         // ---- first await: the durable half ----
+        try {
         let ctx = ctxAtStart;
         let ctxDerived = false;
         if (cancelWait) await cancelWait;
@@ -8890,19 +8993,12 @@ import {
           // write could still resurrect from. Report failure honestly —
           // the local UI copy is cleared either way, but the durable copy is
           // only "cleared" when both steps succeeded.
-          // Room-scoped ALL-rows cleanup: every file row under this room's
-          // fingerprint goes with the clear — including stale/orphan rows
-          // no longer referenced by a surviving record. Other rooms' rows
-          // (and other members' copies) are unreachable by construction.
-          const prior = await withChatPersistLock(async () => {
-            const db = await openChatDb();
-            if (!db) return null;
-            const tx = db.transaction(CHAT_IDB_MSGS, 'readonly');
-            const bytes = await idbRequest(tx.objectStore(CHAT_IDB_MSGS).get(ctx.fp));
-            return bytes ? await decryptChatRecords(ctx, bytes) : null;
-          }).catch(() => null);
+          // The same click boundary covers byte rows, including old orphans.
+          // Rows created after it (and all other rooms' rows) survive.
+          const captured = await boundary.consume(ctx);
           if (!ctxDerived && state.chatRoomCtx !== ctx) return 'chat.history.unavailable';
-          const removedBytes = await removeChatAttachmentsForRoom(ctx);
+          const removedBytes = captured.ok && await removeChatAttachmentsForRoom(ctx, captured.fileKeys);
+          captured.fileKeys = [];
           if (!ctxDerived && state.chatRoomCtx !== ctx) return 'chat.history.unavailable';
           // Room-scoped persistence snapshot. While the captured room is
           // still active its live map/records are authoritative (the load may
@@ -8914,14 +9010,13 @@ import {
             ? state.chatExclusions : new Map(roomExclusions || []);
           const keptRecords = roomActive ? state.chatRecords : (roomLiveRecords || []);
           const mergedExclusions = mergeChatExclusions(
-            chatExclusionsFromRoom(prior && prior.exclusions), targetExclusions);
+            chatExclusionsFromRoom(captured.exclusions), targetExclusions);
           // Tombstone only the durable records this clear actually removes: a
           // message sent while the clear/load window was open is a post-clear
           // arrival and MUST NOT be tombstoned (it must survive the next load).
-          const keepIds = new Set(keptRecords.map((r) => r.id));
-          for (const t of chatTombstonesFromRecords(
-            (prior && Array.isArray(prior.records) ? prior.records : [])
-              .filter((raw) => raw && typeof raw.id === 'string' && !keepIds.has(raw.id)))) {
+          const clearIds = new Set(clearedRecords.map((r) => r.id));
+          for (const t of captured.tombstones) {
+            clearIds.add(t.id);
             mergedExclusions.set(t.id, t.aid ? { ts: t.ts, aid: t.aid } : { ts: t.ts });
           }
           if (roomActive && state.chatExclusions instanceof Map) {
@@ -8933,7 +9028,7 @@ import {
             // clear's record wipe happens only once, before the first await.
             const saved = await persistChatRoom(ctx, keptRecords.slice(),
               roomActive && state.chatExclusions instanceof Map ? state.chatExclusions : mergedExclusions,
-              { mode: 'clear', clearAt });
+              { mode: 'clear', clearAt, clearIds });
             if (!ctxDerived && state.chatRoomCtx !== ctx) return 'chat.history.unavailable';
             if (!saved || !removedBytes) {
               const key = removedBytes ? 'chat.history.unavailable' : 'chat.storage.deleted.dirty';
@@ -8953,24 +9048,25 @@ import {
         const key = ctx ? 'chat.cleared' : 'chat.history.unavailable';
         setChatStatus(key);
         return key;
+        } finally {
+          if ((!boundary.loadId || state.chatLoadStatusId !== boundary.loadId)
+            && state.chatClearBoundaries.get(myRoom) === boundary) state.chatClearBoundaries.delete(myRoom);
+        }
       }
-      // Bounded room-scoped byte cleanup: deletes ONLY the current room's
-      // retained rows for the given attachment ids (keys are roomFp-prefixed;
-      // other rooms' rows and other members' copies are unreachable). An
-      // omitted list means EVERY row under this room's fingerprint. Returns
-      // whether every targeted row is verifiably gone.
-      async function removeChatAttachmentsForRoom(ctx) {
+      // Delete only byte rows present at the clear boundary, including
+      // orphan rows. New post-click attachments and other rooms survive.
+      async function removeChatAttachmentsForRoom(ctx, keys) {
         if (!ctx?.fp) return false;
         return withChatPersistLock(async () => {
           const db = await openChatDb();
           if (!db) return false;
           const tx = db.transaction(CHAT_IDB_FILES, 'readwrite');
           const store = tx.objectStore(CHAT_IDB_FILES);
-          const range = IDBKeyRange.bound(ctx.fp + '|', ctx.fp + '}', false, true);
-          store.delete(range);
-          const remaining = await idbRequest(store.count(range));
+          const targets = keys.filter((key) => typeof key === 'string' && key.startsWith(ctx.fp + '|'));
+          for (const key of targets) store.delete(key);
+          const remaining = await Promise.all(targets.map((key) => idbRequest(store.count(key))));
           await idbTxComplete(tx);
-          return remaining === 0;
+          return remaining.every((count) => count === 0);
         }).catch(() => false);
       }
       // Fire-and-forget persistence of the current room snapshot (records +
@@ -8980,7 +9076,7 @@ import {
         const ctx = state.chatRoomCtx;
         if (ctx.loading) { ctx.flushAfterLoad = true; return; }
         const exclusions = state.chatExclusions;
-        const snapshot = state.chatRecords.map(persistedChatRecord);
+        const snapshot = state.chatRecords;
         persistChatRoom(ctx, snapshot, exclusions, { mode }).catch(() => {});
       }
       // The old 3 KiB cookie kept ~90 days of ciphertext per room. Its
@@ -9405,7 +9501,7 @@ import {
       async function joinVoiceChat() {
         if (state.voiceJoining || state.voiceJoined) return;
         // Mic is a shared device: only the visible shell room may acquire it.
-        if (embedMode && !state.roomUi.shellVisible) {
+        if (embedMode && !captureVisibleNow()) {
           showToast(t('shell.hiddenCapture'), 'warn');
           return;
         }
@@ -9414,6 +9510,7 @@ import {
         const roomAtStart = state.roomId;
         const requestId = ++voiceCapture.seq;
         const startedVisible = captureVisibleNow();
+        const startedVisibilityGeneration = captureVisibilityGeneration();
         state.voiceJoining = true;
         updateVoiceUI('voice.status.requesting');
         let stream = null;
@@ -9422,9 +9519,12 @@ import {
             audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
           });
         } catch (e) {
+          // A superseded request owns neither the current busy state nor UI.
+          if (requestId !== voiceCapture.seq) return;
           state.voiceJoining = false;
-          if (requestId !== voiceCapture.seq || gen !== state.roomEpoch ||
-            roomAtStart !== state.roomId || !startedVisible || !captureVisibleNow()) {
+          if (gen !== state.roomEpoch || roomAtStart !== state.roomId ||
+            !startedVisible || !captureVisibleNow() ||
+            startedVisibilityGeneration !== captureVisibilityGeneration()) {
             updateVoiceUI();
             return;
           }
@@ -9436,10 +9536,12 @@ import {
         // Room/visibility changed while permission was pending: never start mic here.
         if (requestId !== voiceCapture.seq || gen !== state.roomEpoch ||
           roomAtStart !== state.roomId || !startedVisible || !captureVisibleNow() ||
-          state.mode === 'home') {
+          startedVisibilityGeneration !== captureVisibilityGeneration() || state.mode === 'home') {
           if (stream) stream.getTracks().forEach((tr) => { try { tr.stop(); } catch (_) {} });
-          state.voiceJoining = false;
-          updateVoiceUI();
+          if (requestId === voiceCapture.seq) {
+            state.voiceJoining = false;
+            updateVoiceUI();
+          }
           return;
         }
         state.voiceJoining = false;
@@ -9900,13 +10002,14 @@ import {
         }, AUTO_FALLBACK_MS);
       }
       function startAutoSignaling(runId) {
-        (async () => {
+        const initialized = (async () => {
           const mod = await ensureSignalModule();
           if (!isCurrentRun(runId) || roomTokenForRun(runId) !== state.roomId) return;
           const room = await mod.createSignalRoom(state.roomId);
           if (!isCurrentRun(runId) || roomTokenForRun(runId) !== state.roomId) return;
           state.signalRoom = room;
           AUTO_ENCRYPTED_METHODS.forEach((m) => startSignalEndpoints(m, runId, room));
+          return true;
         })().catch((err) => {
           console.warn('auto encrypted signaling start failed:', err);
           if (isCurrentRun(runId)) {
@@ -9915,10 +10018,12 @@ import {
               renderSignalList(m);
             });
           }
+          return false;
         });
         state.autoRun = { id: runId, timer: null, evidenceTimer: null, encryptedEvidenceDeadline: 0 };
         updateAutoFallback(runId);
         startHelloKeepalive();
+        return initialized;
       }
 
       // Pure closer for both socket families (no run bump; caller owns it).
@@ -10385,7 +10490,14 @@ import {
       }
 
       function captureVisibleNow() {
-        return document.visibilityState === 'visible' && (!embedMode || state.roomUi.shellVisible);
+        return document.visibilityState === 'visible' && (!embedMode || state.roomUi.shellVisible) &&
+          (!embedFramed || window.frameElement?.getAttribute('aria-hidden') === 'false');
+      }
+
+      function captureVisibilityGeneration() {
+        // Same-origin parent marks transitions synchronously, before its
+        // postMessage reaches this frame. A -> B -> A is still a new turn.
+        return embedFramed ? window.frameElement?.getAttribute('data-capture-generation') : null;
       }
 
       // Visibility and room transitions invalidate only pending permission
@@ -10403,7 +10515,7 @@ import {
         // Hidden shell rooms stay connected but never capture: the camera and
         // microphone are shared devices and a background room must not grab
         // them from the visible one. Switch to the room to start capture.
-        if (embedMode && !state.roomUi.shellVisible) {
+        if (embedMode && !captureVisibleNow()) {
           showToast(t('shell.hiddenCapture'), 'warn');
           return;
         }
@@ -10411,6 +10523,7 @@ import {
         const startedRoomId = state.roomId;
         const startedEpoch = state.roomEpoch;
         const startedVisible = captureVisibleNow();
+        const startedVisibilityGeneration = captureVisibilityGeneration();
         const requestId = ++mediaCapture.seq;
         const [w, h] = els.selResolution.value.split('x').map(Number);
         const fps = parseInt(els.selFps.value, 10) || 60;
@@ -10436,6 +10549,7 @@ import {
           // stream and leave the active stream and its ended handlers alone.
           if (startedRunId !== state.runId || startedRoomId !== state.roomId ||
             startedEpoch !== state.roomEpoch || !startedVisible || !captureVisibleNow() ||
+            startedVisibilityGeneration !== captureVisibilityGeneration() ||
             state.mode === 'home' || requestId !== mediaCapture.seq) {
             stream.getTracks().forEach((track) => { try { track.stop(); } catch (_) {} });
             return;
@@ -10511,7 +10625,8 @@ import {
           // the UI; only the newest request in the same room reports failure.
           if (requestId !== mediaCapture.seq || startedRunId !== state.runId ||
             startedRoomId !== state.roomId || startedEpoch !== state.roomEpoch ||
-            !startedVisible || !captureVisibleNow() || state.mode === 'home') return;
+            !startedVisible || !captureVisibleNow() ||
+            startedVisibilityGeneration !== captureVisibilityGeneration() || state.mode === 'home') return;
           showToast(t('capture.failed', { msg: err.message || t('capture.failed.default') }), 'err');
         }
       }
@@ -12458,7 +12573,7 @@ import {
         // unpinned one. Report the actual post-cap list rather than claiming a
         // save that cannot be reopened from the saved-room list.
         if (!savedRoomEntry(roomId)) {
-          showToast(t('shell.cap', { max: SAVED_ROOMS_MAX }), 'warn');
+          showToast(t('saved.cap', { max: SAVED_ROOMS_MAX }), 'warn');
           return;
         }
         els.roomInput.value = roomId;
@@ -12726,8 +12841,13 @@ import {
         state.shell.rooms.forEach((room) => {
           const visible = room.roomId === state.shell.visibleRoom;
           if (room.iframe) {
+            const hidden = visible ? 'false' : 'true';
+            if (room.iframe.getAttribute('aria-hidden') !== hidden) {
+              const generation = Number(room.iframe.getAttribute('data-capture-generation')) || 0;
+              room.iframe.setAttribute('data-capture-generation', String(generation + 1));
+            }
             room.iframe.classList.toggle('is-visible', visible);
-            room.iframe.setAttribute('aria-hidden', visible ? 'false' : 'true');
+            room.iframe.setAttribute('aria-hidden', hidden);
           }
           shellPost(room, { type: SHELL_MSG.VISIBLE, visible });
           shellPostReadCoverage(room);
@@ -12807,16 +12927,18 @@ import {
           if (frame) frame.focus();
         } catch (_) {}
       }
+      function shellCanJoinRoom(roomId) {
+        if (shellRoomOf(roomId) || shellFrameCount() < MAX_LIVE_ROOMS) return true;
+        showToast(t('shell.cap', { max: MAX_LIVE_ROOMS }), 'warn');
+        return false;
+      }
       function shellJoinRoom(roomId, config = null, replaces = null) {
         const id = normalizeRoomToken(roomId);
         const saved = config || savedRoomEntry(id);
         if (!saved || !shellActive()) return null;
         const existing = shellRoomOf(id);
         if (existing && !replaces) { shellShowRoom(id); return existing; }
-        if (!replaces && shellFrameCount() >= MAX_LIVE_ROOMS) {
-          showToast(t('shell.cap', { max: MAX_LIVE_ROOMS }), 'warn');
-          return null;
-        }
+        if (!replaces && !shellCanJoinRoom(id)) return null;
         const base = window.location.href.split('#')[0].split('?')[0];
         const iframe = document.createElement('iframe');
         iframe.className = 'room-frame';
@@ -12965,6 +13087,9 @@ import {
       function embedAnnounceReady() {
         if (!embedFramed) return;
         embedPost(SHELL_MSG.READY, { roomId: state.roomId, mode: state.mode, signal: state.signalMethod });
+        // SESSION can arrive while local initialization is pending. Re-send
+        // after READY, which resets the parent's capability snapshot.
+        embedAnnounceCapability();
       }
       // Closing every room when the route becomes a direct page (OBS clean or
       // home via hash): each frame gets the graceful LEAVE first, and the
@@ -12989,6 +13114,12 @@ import {
       // saved list, visibility, unread and lifecycle.
       function enterShellRoute(mode, roomId, signal) {
         const id = normalizeRoomToken(roomId) || generateMnemonicToken(10);
+        // Refuse a new session before changing saved preferences or the view.
+        // An existing frame remains selectable even when all slots are full.
+        if (!shellCanJoinRoom(id)) {
+          shellWriteOuterHash();
+          return;
+        }
         const existing = shellRoomOf(id);
         const config = { mode, signal: SIGNAL_METHODS.includes(signal) ? signal : 'tracker' };
         if (existing && (existing.mode !== config.mode || existing.signal !== config.signal)) {
@@ -14206,8 +14337,6 @@ import {
           els.exitCleanBtn.classList.add('hidden');
         }
 
-        // A shell frame reports readiness once its room engine is running.
-        embedAnnounceReady();
         const urls = buildShareUrls(window.location.href, { roomId: state.roomId, signal: state.signalMethod });
         els.obsUrlInput.value = urls.obs;
         els.viewUrlInput.value = urls.view;
@@ -14225,6 +14354,7 @@ import {
         startStatsLoop();
         // Signaling cards selected for this room entry (auto shows both).
         syncSignalCards();
+        let trackerStartup;
         if (state.signalMethod === 'manual') {
           // No signaling sockets at all; human-paced code exchange.
           setGlobalStatus('manual.wait.codes', 'warn');
@@ -14235,11 +14365,18 @@ import {
           if (state.signalMethod === 'mqtt' || state.signalMethod === 'nostr') {
             await startEncryptedRoom(state.signalMethod, runId);
           } else if (state.signalMethod === AUTO_METHOD) {
-            startAutoSignaling(runId);
+            if (!await startAutoSignaling(runId)) return;
           } else {
-            await startTrackers(runId);
+            // ICE gathering is discovery, not local module initialization.
+            trackerStartup = startTrackers(runId);
           }
         }
+        // READY commits a replacement in the parent. Required local modules
+        // and the room handle must exist first; socket reachability is not a
+        // prerequisite. A failed or superseded initializer cannot retire the
+        // old engine or commit its pending route/preferences.
+        if (isCurrentRun(runId) && roomTokenForRun(runId) === state.roomId) embedAnnounceReady();
+        await trackerStartup;
       }
 
       function leaveCurrentRoom(resetHash = true, keepRoomEntry = false) {

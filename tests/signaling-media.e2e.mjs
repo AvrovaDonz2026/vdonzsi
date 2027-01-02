@@ -127,10 +127,25 @@ async function runNostrEligibilityChecks() {
       signNostrEvent(priv, { ...base, tags: [['t', topic], ...Array.from({ length: 16 }, () => ['x', 'y'])] }), // >16 tags
       signNostrEvent(priv, { ...base, tags: [['t', topic], ['x', 'y'.repeat(1100)]] }), // >1024 tag chars
     ];
-    for (const event of ineligible) ws.deliver(['EVENT', subId, event]);
-    await sleep(80);
-    ok(received.length === 0, `ineligible Nostr events must not reach onMessage (got ${received.length})`);
-    checks++;
+    // Signing can cross a second boundary and make now + 121 eligible.
+    // Freeze only synchronous delivery, not the socket setup or wait loops.
+    const edges = [-120, 120].map((delta) => signNostrEvent(priv, {
+      ...base, createdAt: now + delta, content: (delta < 0 ? 'P' : 'F').repeat(40),
+    }));
+    const realNow = Date.now;
+    try {
+      Date.now = () => now * 1000;
+      for (const event of ineligible) ws.deliver(['EVENT', subId, event]);
+      ok(received.length === 0, `ineligible Nostr events must not reach onMessage (got ${received.length})`);
+      checks++;
+      for (const event of edges) ws.deliver(['EVENT', subId, event]);
+      ok(received.length === edges.length && edges.every((event, i) => received[i] === event.content),
+        'both inclusive Nostr clock boundaries must be accepted');
+      checks++;
+    } finally {
+      Date.now = realNow;
+    }
+    received.length = 0;
 
     const valid = signNostrEvent(priv, { ...base, content: 'V'.repeat(40) });
     ws.deliver(['EVENT', subId, valid]);
@@ -489,9 +504,9 @@ async function main() {
       const b = await createParticipant();
       await enterRoom(a.page, `${baseUrl}#push=${encodeURIComponent(room)}&signal=mqtt`);
       await enterRoom(b.page, `${baseUrl}#view=${encodeURIComponent(room)}&signal=mqtt`);
-      await waitFor(() => peerCount(b.page).then((n) => n >= 1), { label: 'B discovers A over MQTT', timeout: 30000 });
-      const seenAt = { a: await peerCount(a.page), b: await peerCount(b.page) };
-      ok(seenAt.a >= 1 && seenAt.b >= 1, `MQTT peers not mutually discovered: ${JSON.stringify(seenAt)}`);
+      const seenAt = await waitFor(() => Promise.all([peerCount(a.page), peerCount(b.page)])
+        .then(([na, nb]) => na >= 1 && nb >= 1 ? { a: na, b: nb } : null),
+      { label: 'A and B mutually discover each other over MQTT', timeout: 30000 });
       const text = `mqtt-hello-${TOK}`;
       await waitFor(() => a.page.locator('#chatInput').isVisible(), { label: 'A chat input visible' });
       await sendChat(a.page, text);
