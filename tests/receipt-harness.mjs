@@ -15,10 +15,27 @@ export const installWireTap = (context, options) => context.addInitScript(({ hol
   if (!location.hash.includes(roomToken)) return;
   window.__wireSent = [];
   window.__receiptGate = [];
+  // A bridge also sends ctrl frames on behalf of other readers. Only endpoint
+  // PCs have a logical _remotePeerId; do not capture or hold forwarded ACKs.
+  const owners = new WeakMap();
+  const pcProto = RTCPeerConnection.prototype;
+  const create = pcProto.createDataChannel;
+  pcProto.createDataChannel = function (...args) {
+    const dc = create.apply(this, args);
+    owners.set(dc, this);
+    return dc;
+  };
+  window.RTCPeerConnection = new Proxy(RTCPeerConnection, {
+    construct(target, args, newTarget) {
+      const pc = Reflect.construct(target, args, newTarget);
+      pc.addEventListener('datachannel', ({ channel }) => owners.set(channel, pc));
+      return pc;
+    },
+  });
   const proto = RTCDataChannel.prototype;
   const send = proto.send;
   proto.send = function (data) {
-    if (this.label === 'ctrl' && typeof data === 'string') {
+    if (this.label === 'ctrl' && typeof data === 'string' && owners.get(this)?._remotePeerId) {
       let msg;
       try { msg = JSON.parse(data); } catch {}
       if (msg?.type?.startsWith('chat-')) window.__wireSent.push({ raw: data, m: msg });

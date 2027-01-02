@@ -11,7 +11,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
 import { createChatHarness, enter, send, sleep, waitText } from './chat-harness.mjs';
-import { closeRoomDetails, getLang, labelFor, waitReceipt, assertExactReceipt } from './receipt-harness.mjs';
+import { closeRoomDetails, getLang, labelFor, waitReceipt, assertExactReceipt, installWireTap, waitHeldAcks, releaseGate } from './receipt-harness.mjs';
 import { PeerBridge } from '../peer-bridge.js';
 
 const UUID = {
@@ -394,12 +394,20 @@ async function assertAllPageErrors(peers, label) {
   }
 }
 
-async function expectMessage({ from, text, allPages, readers, label }) {
+async function expectMessage({ from, text, allPages, readers, label, holdAt }) {
   await send(from.page, text);
   for (const p of allPages) {
     await waitFor(async () => (await countText(p.page, text)) === 1, `${p.role} receives ${text} exactly once`, 25000);
   }
   const lang = await getLang(from.page);
+  if (holdAt) {
+    // The other reader's ACK must traverse the bridge while its own is held.
+    const partial = labelFor(lang, 'read', readers - 1, readers);
+    const { id } = await waitReceipt(from.page, text, 'read', partial, `${label}: forwarded ACK`);
+    const held = await waitHeldAcks(holdAt.page, id, `${label}: bridge's own ACKs`);
+    assert(held.delivery.length === 1 && held.read.length === 1, `${label}: forwarded ACKs held at bridge`);
+    await releaseGate(holdAt.page, id, ['chat-delivery-ack', 'chat-read-ack'], label);
+  }
   const expected = labelFor(lang, 'read', readers, readers);
   const bubble = await waitReceipt(from.page, text, 'read', expected, `${label}: receipt ${expected}`, 25000);
   assertExactReceipt(bubble, 'read', expected, true, label);
@@ -860,7 +868,7 @@ async function runInvalidBridgeFrames(a, b, c, log) {
   }
   // Ctrl heartbeat/chat must remain live after the hostile frames.
   const afterText = `after-invalid-${TOK}`;
-  await expectMessage({ from: a, text: afterText, allPages: [a, b, c], readers: 2, label: 'post-invalid A->C' });
+  await expectMessage({ from: a, text: afterText, allPages: [a, b, c], readers: 2, holdAt: b, label: 'post-invalid A->C' });
   log('invalid', `PASS hostile bridge frames ignored: variants=${JSON.stringify(sendResults.reduce((o, r) => { o[`${r.kind}:${r.sent ? 'sent' : 'err'}`] = (o[`${r.kind}:${r.sent ? 'sent' : 'err'}`] || 0) + 1; return o; }, {}))} oversize=${overResult.sent ? 'sent' : 'native-reject'} pcsCreated=${JSON.stringify(Object.fromEntries(peers.map((p) => [p.role, before[p.role].pcsCreated])))}`);
 }
 
@@ -951,6 +959,7 @@ async function groupCore() {
   const { harness, peers, urlFor, log } = g;
   const [a, b, c] = ['A', 'B', 'C'].map((r) => peers[r]);
   try {
+    await installWireTap(b.context, { hold: true, roomToken: room });
     await joinPeer(a, urlFor('push', room), `A-core-${TOK}`);
     await joinPeer(b, urlFor('view', room), `B-core-${TOK}`);
     await waitPeers(a.page, 1, 'A sees direct B'); await waitPeers(b.page, 1, 'B sees direct A');
@@ -978,9 +987,9 @@ async function groupCore() {
     await takeBridgeScreenshots(a, log);
 
     const a2c = `A2C-${TOK}`;
-    await expectMessage({ from: a, text: a2c, allPages: [a, b, c], readers: 2, label: 'bridged A->C chat' });
+    await expectMessage({ from: a, text: a2c, allPages: [a, b, c], readers: 2, holdAt: b, label: 'bridged A->C chat' });
     const c2a = `C2A-${TOK}`;
-    await expectMessage({ from: c, text: c2a, allPages: [a, b, c], readers: 2, label: 'bridged C->A chat' });
+    await expectMessage({ from: c, text: c2a, allPages: [a, b, c], readers: 2, holdAt: b, label: 'bridged C->A chat' });
     log('chat', `A->C and C->A exact-once with Read 2/2; bridge negotiation frames A=${routeAC.bridgeFrames} C=${routeCA.bridgeFrames}`);
 
     const fileSize = 4 * FILE_CHUNK_SIZE + 123;
