@@ -1641,6 +1641,19 @@ try {
     }
     if (lastErr) throw lastErr;
     log('entry', p.label + ' opened meeting link');
+    // This fixture checks the remote endpoint's own ICE address. If an
+    // earlier pair is still discovering each other when a third peer joins,
+    // a bridge can legitimately expose the relay's address instead. Finish
+    // each local mesh expansion before admitting the next participant or
+    // renegotiating all cameras. Keep production smoke on its natural path.
+    if (!LIVE) {
+      await Promise.all(parts.slice(0, i + 1).map(({ page }) => page.waitForFunction((expected) => {
+        const { dataChannels, pcs } = window.__vds;
+        return dataChannels.filter((dc) => dc.label === 'ctrl' && dc.readyState === 'open').length === expected
+          && !pcs.some((pc) => pc._bridgeVia && pc.connectionState === 'connected');
+      }, i, { timeout: 30000 })));
+      log('entry', `direct control mesh ready for ${i + 1} participants`);
+    }
   }
   for (const p of parts) {
     await showRoomMedia(p.page);

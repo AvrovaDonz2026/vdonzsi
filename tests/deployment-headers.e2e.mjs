@@ -64,7 +64,10 @@ try {
       res.end(`<!doctype html><title>Foreign parent</title><iframe src="${target}"></iframe>`);
     },
   } });
-  browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+  browser = await chromium.launch({
+    ...(process.env.VDS_CHROME_PATH ? { executablePath: process.env.VDS_CHROME_PATH } : { channel: 'chromium' }),
+    headless: true, args: ['--no-sandbox'],
+  });
   const context = await browser.newContext();
   const allowedOrigins = new Set([selfOrigin, noneOrigin, foreignOrigin].map(url => new URL(url).origin));
   await context.route(url => !allowedOrigins.has(url.origin), route => route.abort());
