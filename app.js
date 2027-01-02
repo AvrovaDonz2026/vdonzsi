@@ -14722,6 +14722,9 @@ import {
         enterMode('home', '');
       });
 
+      // The lobby starts with a complete key. Pasting on first focus should
+      // replace it, not append an invitation to the generated words.
+      els.roomInput.addEventListener('focus', () => els.roomInput.select());
       els.regenRoomBtn.addEventListener('click', () => {
         els.roomInput.value = generateMnemonicToken(10);
         showToast(t('room.regen.toast'), 'ok');

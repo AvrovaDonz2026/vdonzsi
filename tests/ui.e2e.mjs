@@ -944,23 +944,21 @@ async function testContrastAA(contrast) {
 async function testLandingPrimaryAction() {
   for (const [lang, primary] of [['zh-CN', '开始聊天'], ['en', 'Start chatting']]) {
     const { context, page } = await openPage({ lang });
-    const labels = await page.evaluate(() => ({
-      primary: document.getElementById('startFileBtn')?.textContent.trim(),
-      push: document.getElementById('startPushBtn')?.textContent.trim(),
-      view: document.getElementById('startViewBtn')?.textContent.trim(),
-      fileBtnVisible: !!document.getElementById('startFileBtn')?.getClientRects().length,
-      pushVisible: !!document.getElementById('startPushBtn')?.getClientRects().length,
-      viewVisible: !!document.getElementById('startViewBtn')?.getClientRects().length,
-    }));
-    assert(labels.primary === primary, `[${lang}] primary file-route action is "${labels.primary}", expected "${primary}"`);
-    assert(labels.push && labels.view && labels.push !== labels.primary && labels.view !== labels.primary,
-      `[${lang}] secondary meeting/viewer actions missing or duplicated`);
-    assert(labels.fileBtnVisible && labels.pushVisible && labels.viewVisible, `[${lang}] landing actions not visible`);
+    const actions = [primary, ...(lang === 'en' ? ['Join meeting', 'Open viewer'] : ['进入会议', '进入观看端'])];
+    for (const [i, id] of ['startFileBtn', 'startPushBtn', 'startViewBtn'].entries()) {
+      const button = page.getByRole('button', { name: actions[i], exact: true });
+      assert(await button.isVisible() && await button.getAttribute('id') === id,
+        `[${lang}] missing or mislabeled ${id}: expected ${actions[i]}`);
+      assert(await button.getByText(actions[i], { exact: true }).isVisible(),
+        `[${lang}] ${id} is missing its visible label`);
+    }
     await context.close();
   }
   // The primary action reuses the existing file route (shell): no camera,
   // and the composer is reachable inside the joined room's frame.
   const { context, page } = await openPage({ lang: 'en' });
+  await page.click('#roomInput');
+  await page.keyboard.insertText('shared-room-key');
   await page.click('#startFileBtn');
   await page.waitForFunction(() => window.location.hash.startsWith('#file='));
   await page.waitForFunction(() => !document.getElementById('studioView').classList.contains('hidden'));
@@ -970,6 +968,7 @@ async function testLandingPrimaryAction() {
   }));
   assert(joined.frame, `primary entry did not join a shell room frame: ${joined.hash}`);
   const roomId = decodeURIComponent(joined.hash).split('=')[1].split('&')[0];
+  assert(roomId === 'shared-room-key', 'first entry did not replace the generated key');
   const frame = await roomFrameOf(page, roomId);
   const draft = 'primary-entry-draft';
   await frame.locator('#chatInput').fill(draft);
