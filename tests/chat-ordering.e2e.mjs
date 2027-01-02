@@ -215,6 +215,8 @@ let staticServer = null, wssHandle = null;
 async function createPage(relayUrl, peerSeed) {
   const args = [
     '--no-sandbox', '--disable-dev-shm-usage',
+    // Host-only ICE on one runner: allow a native path independent of its external NICs.
+    '--allow-loopback-in-peer-connection',
     '--use-fake-device-for-media-stream',
     '--autoplay-policy=no-user-gesture-required',
     '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
@@ -441,18 +443,18 @@ async function installO6Seam(context, { roomTok, name, size }) {
 }
 
 // Native seam for the two reverse history/live orders: hold the genuine
-// incoming live file-meta (so no live receive exists yet), queue the
-// requester's genuine chat-sync-requests, forward only the non-live-sender
-// request after that peer has retained the attachment, and optionally hold
-// the genuine history file-lane chunks to keep history in flight. No app
-// internals are called and no MessageEvent is synthesized.
+// live meta (so no live receive exists yet) and defer R's chat-hello delivery
+// until L has the attachment. Queueing requests instead lets their offer
+// windows expire during D's real accept timeout and L's live transfer.
+// Once discovery starts, only L gets R's request. Optionally hold the
+// genuine history file-lane chunks to keep history in flight.
 async function installHistoryLiveSeam(context, { roomTok, name, size, holdHistory }) {
   await context.addInitScript(({ roomTok, name, size, holdHistory }) => {
     if (!location.hash.includes(roomTok)) return;
     if (window.__ordHL) return;
     const st = window.__ordHL = {
       dCh: null, liveEv: null, liveMeta: null, liveReleased: false,
-      queued: [], heldD: [], forwardedL: 0, dispStarted: false, dReleased: false,
+      hellos: [], releasedHellos: 0, heldD: [], forwardedL: 0, firstLRid: null, dReleased: false,
       histSeq: null, histMeta: null, histBatch: null, histChunks: [], histReleased: false,
       out: [], in: [],
     };
@@ -466,14 +468,14 @@ async function installHistoryLiveSeam(context, { roomTok, name, size, holdHistor
       return 1;
     };
     st.dispatch = () => {
-      if (st.dispStarted || !st.dCh) return 0;
-      st.dispStarted = true;
-      const q = st.queued.splice(0);
-      for (const h of q) {
-        if (h.ch === st.dCh) st.heldD.push(h);
-        else { try { origSend.call(h.ch, h.data); st.forwardedL++; } catch {} }
+      if (!st.releasedHellos) {
+        const ready = st.hellos.filter((h) => h.ch.readyState === 'open');
+        if (!ready.some((h) => h.ch === st.dCh) || !ready.some((h) => h.ch !== st.dCh)) return null;
+        st.hellos.length = 0;
+        st.releasedHellos = ready.length;
+        for (const h of ready) h.app.call(h.ch, h.ev);
       }
-      return q.length;
+      return st.forwardedL ? { hellos: st.releasedHellos, forwarded: st.forwardedL, rid: st.firstLRid } : null;
     };
     st.releaseD = () => {
       if (st.dReleased) return 0;
@@ -494,19 +496,24 @@ async function installHistoryLiveSeam(context, { roomTok, name, size, holdHistor
       return n;
     };
     RTCDataChannel.prototype.send = function (data) {
+      let requestRid = null;
       try {
         if (this.label === 'ctrl' && typeof data === 'string') {
           const m = JSON.parse(data);
-          st.out.push({ type: m && m.type, seq: m && m.seq, hist: m && m.hist, fromD: this === st.dCh });
+          const fromD = this === st.dCh;
+          st.out.push({ type: m && m.type, seq: m && m.seq, rid: m && m.rid, fromD, at: performance.now() });
           if (m && m.type === 'chat-sync-request') {
-            if (!st.dCh || !st.dispStarted) st.queued.push({ ch: this, data });
-            else if (this === st.dCh) st.heldD.push({ ch: this, data });
-            else { origSend.call(this, data); st.forwardedL++; }
-            return undefined;
+            if (fromD) { st.heldD.push({ ch: this, data }); return; }
+            requestRid = m.rid;
           }
         }
       } catch {}
-      return origSend.call(this, data);
+      const result = origSend.call(this, data);
+      if (requestRid) {
+        st.forwardedL++;
+        st.firstLRid ??= requestRid;
+      }
+      return result;
     };
     if (!desc || !desc.set) return;
     Object.defineProperty(RTCDataChannel.prototype, 'onmessage', {
@@ -519,7 +526,12 @@ async function installHistoryLiveSeam(context, { roomTok, name, size, holdHistor
           desc.set.call(ch, function (ev) {
             try {
               const m = JSON.parse(ev.data);
-              st.in.push({ type: m && m.type, seq: m && m.seq, hist: m && m.hist, aid: m && m.aid });
+              st.in.push({ type: m && m.type, seq: m && m.seq, rid: m && m.rid,
+                count: m && m.count, fromD: ch === st.dCh, at: performance.now() });
+              if (m && m.type === 'chat-hello' && !st.releasedHellos) {
+                st.hellos.push({ ch, ev, app: fn });
+                return;
+              }
               if (m && m.type === 'chat-history' && Array.isArray(m.batch)) {
                 for (const x of m.batch) {
                   if (x && x.kind === 'file' && x.file && x.file.name === name) st.histBatch = { aid: x.file.aid, rid: m.rid };
@@ -528,7 +540,7 @@ async function installHistoryLiveSeam(context, { roomTok, name, size, holdHistor
               if (m && m.type === 'file-meta' && m.chat === true && m.name === name && m.size === size) {
                 if (m.hist === true) {
                   st.histSeq = m.seq;
-                  st.histMeta = { seq: m.seq, aid: m.aid, fromD: ch === st.dCh };
+                  st.histMeta = { seq: m.seq, aid: m.aid, fromD: ch === st.dCh, totalChunks: m.totalChunks };
                   fn.call(ch, ev);
                   return;
                 }
@@ -977,7 +989,8 @@ try {
     await waitText(a, `${marker}-b`, 1, `${marker}: B chat reaches A`);
   }
 
-  if (!process.env.VDS_ONLY_O6) {
+  const onlyO16 = !!process.env.VDS_ONLY_O16;
+  if (!onlyO16 && !process.env.VDS_ONLY_O6) {
   // ---------- O1: history replay card/metadata BEFORE attachment bytes settle ----------
   {
     const room = `chatord-1-${TOK}`;
@@ -2648,6 +2661,9 @@ try {
     await installHistoryLiveSeam(r.context, { roomTok: room, name, size, holdHistory: false });
     await enter(d.page, url('push', room), `D15-${TOK}`);
     await enter(l.page, url('view', room), `L15-${TOK}`);
+    // Establish the donor link before R joins: the requester's live-meta
+    // gate must never intercept D→L traffic relayed through R.
+    await waitNumber(d.page, '#fileChannelStatus', 4, 'O15 sender connected to donor');
     await enter(r.page, url('file', room), `R15-${TOK}`);
     await waitNumber(d.page, '#peerCountLabel', 2, 'O15 sender sees two peers');
     await waitNumber(r.page, '#peerCountLabel', 2, 'O15 requester sees two peers');
@@ -2662,15 +2678,11 @@ try {
       const s = await cardState(l.page, name);
       return s && /Done|\u5b8c\u6210/.test(s.status) && s.dlVisible ? s : null;
     }, 'O15 third peer retained the same attachment', 40000);
-    const queuedL = await until(() => r.page.evaluate(() => {
-      const s = window.__ordHL;
-      return s && s.queued.some((h) => h.ch !== s.dCh) ? s.queued.length : null;
-    }), 'O15 requester request queued for the third peer', 20000);
-    const disp = await r.page.evaluate(() => window.__ordHL.dispatch());
-    assert(disp > 0, 'O15 no request dispatched');
-    const forwarded = await r.page.evaluate(() => window.__ordHL.forwardedL);
-    assert(forwarded > 0, 'O15 no request forwarded to the third peer');
-    log('O15-dispatch', `held live seq ${live.seq}; L retained ${JSON.stringify(lDone)}; dispatched=${disp}, forwardedL=${forwarded}, queuedL=${queuedL}`);
+    const disp = await until(() => r.page.evaluate(() => window.__ordHL.dispatch()),
+      'O15 requester dispatched a fresh request to the third peer', 20000);
+    assert(disp.hellos > 0, 'O15 did not release chat hellos');
+    assert(disp.forwarded > 0, 'O15 no request forwarded to the third peer');
+    log('O15-dispatch', `held live seq ${live.seq}; L retained ${JSON.stringify(lDone)}; ${JSON.stringify(disp)}`);
     try {
     const hist = await until(() => r.page.evaluate(() => {
       const s = window.__ordHL;
@@ -2679,6 +2691,7 @@ try {
     assert(hist.histBatch && hist.histBatch.aid === live.aid && hist.histMeta.aid === live.aid,
       `O15 history aid mismatch: ${JSON.stringify({ live, hist })}`);
     assert(hist.histMeta.fromD === false, `O15 history was not from the third peer: ${JSON.stringify(hist.histMeta)}`);
+    assert(hist.histBatch.rid === disp.rid, `O15 history came from a later request: ${JSON.stringify({ disp, hist })}`);
     const histDone = await until(async () => {
       const s = await cardState(r.page, name);
       return s && /Done|\u5b8c\u6210/.test(s.status) && s.dlVisible ? s : null;
@@ -2720,6 +2733,8 @@ try {
     }
   }
 
+  }
+  if (onlyO16 || !process.env.VDS_ONLY_O6) {
   // ---------- O16: same-aid history IN-FLIGHT before live meta ----------
   // Same seam, but the history file-lane chunks are held at R's native file
   // boundary after the history meta so the history transfer is in flight.
@@ -2740,6 +2755,7 @@ try {
     await installHistoryLiveSeam(r.context, { roomTok: room, name, size, holdHistory: true });
     await enter(d.page, url('push', room), `D16-${TOK}`);
     await enter(l.page, url('view', room), `L16-${TOK}`);
+    await waitNumber(d.page, '#fileChannelStatus', 4, 'O16 sender connected to donor');
     await enter(r.page, url('file', room), `R16-${TOK}`);
     await waitNumber(d.page, '#peerCountLabel', 2, 'O16 sender sees two peers');
     await waitNumber(r.page, '#peerCountLabel', 2, 'O16 requester sees two peers');
@@ -2748,19 +2764,16 @@ try {
     await d.page.setInputFiles('#chatFileInput', { name, mimeType: 'application/octet-stream', buffer: fixture });
     const live = await until(() => r.page.evaluate(() => (window.__ordHL && window.__ordHL.liveMeta) || null),
       'O16 live meta held before history', 20000);
-    const lDone = await until(async () => {
-      const s = await cardState(l.page, name);
-      return s && /Done|\u5b8c\u6210/.test(s.status) && s.dlVisible ? s : null;
-    }, 'O16 third peer retained the same attachment', 40000);
-    await until(() => r.page.evaluate(() => {
-      const s = window.__ordHL;
-      return s && s.queued.some((h) => h.ch !== s.dCh) ? true : null;
-    }), 'O16 requester request queued for the third peer', 20000);
-    const disp = await r.page.evaluate(() => window.__ordHL.dispatch());
-    assert(disp > 0, 'O16 no request dispatched');
-    const forwarded = await r.page.evaluate(() => window.__ordHL.forwardedL);
-    assert(forwarded > 0, 'O16 no request forwarded to the third peer');
-    log('O16-dispatch', `held live seq ${live.seq}; L retained ${JSON.stringify(lDone)}; dispatched=${disp}, forwardedL=${forwarded}`);
+    const first = await until(async () => {
+      const [lCard, dRow] = await Promise.all([cardState(l.page, name), txRow(d.page, name)]);
+      return lCard && /Done|\u5b8c\u6210/.test(lCard.status) && lCard.dlVisible
+        && dRow && /Failed|\u4f20\u8f93\u5931\u8d25/.test(dRow.speed) ? { lCard, dRow } : null;
+    }, 'O16 third peer retained the attachment and the initial live send failed at the requester', 40000);
+    const disp = await until(() => r.page.evaluate(() => window.__ordHL.dispatch()),
+      'O16 requester dispatched a fresh request to the third peer', 20000);
+    assert(disp.hellos > 0, 'O16 did not release chat hellos');
+    assert(disp.forwarded > 0, 'O16 no request forwarded to the third peer');
+    log('O16-dispatch', `held live seq ${live.seq}; live result ${JSON.stringify(first)}; ${JSON.stringify(disp)}`);
     try {
     const hist = await until(() => r.page.evaluate(() => {
       const s = window.__ordHL;
@@ -2769,17 +2782,22 @@ try {
     assert(hist.histBatch && hist.histBatch.aid === live.aid && hist.histMeta.aid === live.aid,
       `O16 history aid mismatch: ${JSON.stringify({ live, hist })}`);
     assert(hist.histMeta.fromD === false, `O16 history was not from the third peer: ${JSON.stringify(hist.histMeta)}`);
+    assert(hist.histBatch.rid === disp.rid, `O16 history came from a later request: ${JSON.stringify({ disp, hist })}`);
     const inFlight = await until(() => r.page.evaluate(() => {
       const s = window.__ordHL;
-      return s && s.histChunks.length ? s.histChunks.length : null;
+      return s && s.histChunks.length > 0 && s.histChunks.length === s.histMeta.totalChunks
+        ? s.histChunks.length : null;
     }), 'O16 history chunks held in flight', 30000);
-    const relLive = await r.page.evaluate(() => window.__ordHL.releaseLive());
-    assert(relLive === 1, `O16 live meta release failed: ${relLive}`);
-    await sleep(700);
-    const out = await r.page.evaluate(() => ({
-      accepts: window.__ordHL.out.filter((m) => m.type === 'file-accept' && m.fromD).map((m) => m.seq),
-      rejects: window.__ordHL.out.filter((m) => m.type === 'file-reject' && m.fromD).map((m) => m.seq),
-    }));
+    const out = await r.page.evaluate(() => {
+      const s = window.__ordHL;
+      const released = s.releaseLive();
+      return {
+        released,
+        accepts: s.out.filter((m) => m.type === 'file-accept' && m.fromD).map((m) => m.seq),
+        rejects: s.out.filter((m) => m.type === 'file-reject' && m.fromD).map((m) => m.seq),
+      };
+    });
+    assert(out.released === 1, `O16 live meta release failed: ${out.released}`);
     assert(out.rejects.includes(live.seq), `O16 in-flight history did not reject same-aid live on D's channel: ${JSON.stringify(out)}`);
     assert(!out.accepts.includes(live.seq), `O16 accepted same-aid live on D's channel: ${JSON.stringify(out)}`);
     const relHist = await r.page.evaluate(() => window.__ordHL.releaseHist());
@@ -2810,6 +2828,9 @@ try {
     }
   }
 
+  }
+  if (!onlyO16) {
+  if (!process.env.VDS_ONLY_O6) {
   // ---------- O17: current legacy/no-fa1 branch (not old-build interop) ----------
   // The real outbound file-pc-answer frame is rewritten to omit sup:'fa1' so
   // the sender takes its current no-accept/no-done-ack branch. The receiver's
@@ -4345,8 +4366,9 @@ try {
 
   }
   }
+  }
   ok = true;
-  log('result', process.env.VDS_ONLY_O6
+  log('result', onlyO16 ? 'PASS O16-only in-flight history before live meta' : process.env.VDS_ONLY_O6
     ? 'PASS O6-only replay lane-close abort'
     : 'PASS ordering corner-case regressions (O1 card-before-bytes, O2 done-before-tail-chunk, O3 cross-room detach, O4 same-aid handoff, O5 early ACK + next attachment, O6 replay lane-close abort, O7 ack-before-done-dispatch, O8 late-abort-after-finalize, O9 zero-byte replay, O10 done-before-non-tail-chunk, O11 reverse live-before-history, O12 live-partial/history-before-live-tail, O13 accept-stage abort, O14 finalize-abort-ack, O15 history-complete-before-live, O16 history-in-flight-before-live, O17 current legacy/no-fa1 branch, O18 donor overlap failover, O19 capability-unknown replay wait, O19b late answer after replay end, O20 in-flight old replay overlap)');
 } catch (e) {
@@ -4404,6 +4426,17 @@ try {
             ackTime: window.__ordTailHold.ackTime || null,
           } : null,
           doneSeen: window.__ordDoneSeen || null,
+          historyLive: window.__ordHL ? {
+            hellosReleased: window.__ordHL.releasedHellos,
+            forwardedL: window.__ordHL.forwardedL,
+            firstLRid: window.__ordHL.firstLRid,
+            liveMeta: window.__ordHL.liveMeta,
+            histMeta: window.__ordHL.histMeta,
+            heldChunks: window.__ordHL.histChunks.length,
+            out: window.__ordHL.out.filter((m) => m.type?.startsWith('chat-sync-') || m.type?.startsWith('file-')),
+            in: window.__ordHL.in.filter((m) => m.type === 'chat-hello' || m.type === 'chat-history'
+              || m.type?.startsWith('chat-sync-') || m.type?.startsWith('file-')),
+          } : null,
         }));
       } catch (err) {
         return { label, error: String(err && err.message || err) };
