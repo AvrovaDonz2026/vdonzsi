@@ -295,14 +295,14 @@ sequenceDiagram
 ## 5. Peer 与会话模型
 
 - **一对端一会话**。`mediaPc` 承载音视频与一条 `ctrl` JSON 控制通道。设备自报、画质请求、文件元信息、文件通道协商、聊天和语音协商都走这条通道。`filePc` 独立承载文件。语音按需在每个成员对上建立独立的音频连接。这些连接的 ICE 服务器相同。
-- **ICE 服务器（全部路径共用）**。三条公共 STUN：`stun.l.google.com:19302`、`stun1.l.google.com:19302`、`stun.cloudflare.com:3478`。**没有 TURN**。常规信令的媒体 PC 使用 `iceCandidatePoolSize: 4` 加快冷启动；手动码的邀请与应答按本次交换收集，不预分配候选。`filePc` 与语音 PC 的池大小同为 0。`filePc` 在设置远端描述前经 ctrl 逐条转发候选；语音连接同样经对应成员的 `ctrl` 通道交换协商信息。
+- **ICE 服务器（全部路径共用）**。三条公共 STUN：`stun.l.google.com:19302`、`stun1.l.google.com:19302`、`stun.cloudflare.com:3478`。**没有 TURN**。所有连接按本次 SDP 交换收集 ICE 候选，不预分配候选池。Tracker 仍可预先准备两个独立的邀请。`filePc` 在设置远端描述前经 ctrl 逐条转发候选；语音连接同样经对应成员的 `ctrl` 通道交换协商信息。
 - **传输加密**。媒体 PC、每对端的文件 PC 与语音 PC 都使用 `PC_SECURITY_OPTIONS` 构造，选项包含最大捆绑与严格复用策略。应用不限制候选类型。WebRTC 没有明文模式。媒体恒为 DTLS-SRTP。数据通道恒为建立在 DTLS 之上的 SCTP。DTLS 握手不成功就没有任何媒体、聊天、语音或文件字节流动。这只保证被动窃听下的机密性。它不保证对端身份。身份边界见第 9 节。
 
 ### 5.1 连接构成
 
 | 连接 | 建立者 | 承载 | 候选池 | 备注 |
 | --- | --- | --- | --- | --- |
-| `mediaPc` | 信令 offer 的发起方；手动码由邀请方 | 音视频 + 一条 `ctrl` DataChannel | 常规 4，手动 0 | 加密路径预建 sendrecv 槽位；旧 Tracker SDP 在 ctrl 打开后按需 `renegotiate-*`。 |
+| `mediaPc` | 信令 offer 的发起方；手动码由邀请方 | 音视频 + 一条 `ctrl` DataChannel | 0 | 加密路径预建 sendrecv 槽位；旧 Tracker SDP 在 ctrl 打开后按需 `renegotiate-*`。 |
 | `filePc` | ctrl 就绪后 peerId 较大的一方 | 4 条有序二进制 DataChannel（`file-0`…`file-3`） | 0 | 协商经 ctrl 的 `file-pc-offer` / `file-pc-answer` / `file-pc-ice`；候选排队上限 64。 |
 | `voicePc` | 双方都加入语音后由 peerId 较小的一方 | 单向/双向音频 | 0 | 协商经 ctrl 的 `voice-offer` / `voice-answer`；使用完整 SDP。 |
 

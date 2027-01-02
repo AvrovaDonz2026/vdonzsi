@@ -1325,13 +1325,14 @@ import {
         rtcpMuxPolicy: 'require'
       };
 
-      function createPeerConnection(remotePeerId = null, { manual = false, pooled = !manual } = {}) {
+      function createPeerConnection(remotePeerId = null) {
         const pc = new RTCPeerConnection({
           ...PC_SECURITY_OPTIONS,
           iceServers: ICE_SERVERS,
-          // Manual PCs set their description immediately. Gather for the actual
-          // SDP transport instead of opening four speculative ICE sessions.
-          iceCandidatePoolSize: pooled ? 4 : 0
+          // Each PC immediately negotiates its own bundled transport. On cold
+          // Chromium starts a pre-gathered pool can strand the answer in
+          // 'gathering' with zero local candidates despite a complete remote set.
+          iceCandidatePoolSize: 0
         });
 
         const gatheredTypes = new Set();
@@ -1784,8 +1785,8 @@ import {
           watch(dc);
         }
         async function negotiate() {
-          pc = createPeerConnection(id, { pooled: false });
-          filePc = createPeerConnection(id, { pooled: false });
+          pc = createPeerConnection(id);
+          filePc = createPeerConnection(id);
           for (const transport of [pc, filePc]) {
             transport.onconnectionstatechange = () => {
               if (['failed', 'closed'].includes(transport.connectionState)) cancel();
@@ -12210,7 +12211,7 @@ import {
         try {
           manualDiscardInvite(); // Replace any old outstanding invite
           if (!hasBaseSlot()) { manualShowHint(els.manualOfferHint, t('manual.error.gen', { msg: 'peer limit' }), 'err'); return; }
-          pc = createPeerConnection(null, { manual: true });
+          pc = createPeerConnection();
           const dcCtrl = pc.createDataChannel('ctrl', { ordered: true });
           addAlternateSendrecvTransceivers(pc);
           if (state.localStream) attachStreamToPc(pc, state.localStream);
@@ -12296,7 +12297,7 @@ import {
           discardManualAnswer();
           clearManualAnswerCode();
           if (!hasBaseSlot()) throw new Error('peer limit');
-          const pc = createPeerConnection(obj.from, { manual: true });
+          const pc = createPeerConnection(obj.from);
           // The manual offer's SDP pre-negotiates sendrecv audio/video slots
           // (same shape as envelope offers): primeAnswererTransceivers tunes
           // them, so this session must use existing-slot replacement, never

@@ -37,7 +37,25 @@ const installTap = (context, holdFirstReadAck) => context.addInitScript(({ holdF
   };
   const proto = RTCPeerConnection.prototype, create = proto.createDataChannel, add = proto.addEventListener;
   proto.createDataChannel = function (label, opts) { const dc = create.call(this, label, opts); if (label === 'ctrl') tapCtrl(dc); return dc; };
-  proto.addEventListener = function (type, fn, opts) { if (type === 'datachannel') add.call(this, type, (ev) => ev.channel?.label === 'ctrl' && tapCtrl(ev.channel)); return add.call(this, type, fn, opts); };
+  const pcs = new Set();
+  proto.addEventListener = function (type, fn, opts) {
+    if (type === 'datachannel' && !pcs.has(this)) {
+      pcs.add(this);
+      add.call(this, type, (ev) => ev.channel?.label === 'ctrl' && tapCtrl(ev.channel));
+    }
+    return add.call(this, type, fn, opts);
+  };
+  // Peer count includes provisional sessions. Keep the last ICE counts even
+  // after the 15 s connection watchdog closes a failed PC. Never log SDP.
+  window.__rrHandshake = () => ({
+    sent: st.sent.filter(({ m }) => m.type === 'chat-hello' && m.readSync === 1).length,
+    received: st.recv.filter(({ m }) => m.type === 'chat-hello' && m.readSync === 1).length,
+    transports: Array.from(pcs, (pc) => ({
+      role: pc.localDescription?.type, ice: pc.iceConnectionState, gathering: pc.iceGatheringState,
+      local: pc.localDescription?.sdp.match(/^a=candidate:/gm)?.length ?? 0,
+      remote: pc.remoteDescription?.sdp.match(/^a=candidate:/gm)?.length ?? 0,
+    })),
+  });
 }, { holdFirst: holdFirstReadAck, roomToken: room });
 
 const rr = (page) => page.evaluate(() => window.__rr || null);
@@ -65,9 +83,16 @@ try {
   await waitPeers(a.page, 1, 'A sees B'); await waitPeers(b.page, 1, 'B sees A');
   // A bound peer can still have a connecting ctrl channel. A marker sent
   // then is offline history, not live traffic eligible for a delivery ACK.
-  await Promise.all([a, b].map(({ page }) => page.waitForFunction(() =>
-    window.__rr.recv.some(({ m }) => m.type === 'chat-hello' && m.readSync === 1),
-  null, { timeout: 15000 })));
+  try {
+    await Promise.all([a, b].map(({ page }) => page.waitForFunction(() =>
+      window.__rr.recv.some(({ m }) => m.type === 'chat-hello' && m.readSync === 1),
+    null, { timeout: 15000 })));
+  } catch (error) {
+    const states = await Promise.all([a, b].map(({ page }) =>
+      page.evaluate(() => window.__rrHandshake()).catch(() => null)));
+    console.error('READ-SYNC-HANDSHAKE', JSON.stringify({ A: states[0], B: states[1] }));
+    throw error;
+  }
 
   const langA = await getLang(a.page), uuidA = await uuidOf(a.page), uuidB = await uuidOf(b.page);
   assert(uuidA.length >= 8 && uuidB.length >= 8, `identity UUIDs missing: ${uuidA} ${uuidB}`);
