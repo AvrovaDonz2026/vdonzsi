@@ -63,6 +63,11 @@ try {
   await enter(a.page, url('push'), nameA); await enter(b.page, url('view'), nameB);
   await closeRoomDetails(a.page); await closeRoomDetails(b.page);
   await waitPeers(a.page, 1, 'A sees B'); await waitPeers(b.page, 1, 'B sees A');
+  // A bound peer can still have a connecting ctrl channel. A marker sent
+  // then is offline history, not live traffic eligible for a delivery ACK.
+  await Promise.all([a, b].map(({ page }) => page.waitForFunction(() =>
+    window.__rr.recv.some(({ m }) => m.type === 'chat-hello' && m.readSync === 1),
+  null, { timeout: 15000 })));
 
   const langA = await getLang(a.page), uuidA = await uuidOf(a.page), uuidB = await uuidOf(b.page);
   assert(uuidA.length >= 8 && uuidB.length >= 8, `identity UUIDs missing: ${uuidA} ${uuidB}`);
