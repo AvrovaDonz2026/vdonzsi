@@ -575,7 +575,13 @@ async function createParticipant(idx, targetKey) {
     '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
     '--window-size=1280,900'
   ];
-  if (!LIVE) args.push('--allow-loopback-in-peer-connection');
+  if (!LIVE) {
+    // Four browsers and twelve encoders each size their worker pools for
+    // the whole runner. Bound both raster and encoder parallelism so UI
+    // actions and media keep progressing. Live smoke keeps browser defaults.
+    args.push('--allow-loopback-in-peer-connection', '--num-raster-threads=1',
+      '--force-fieldtrials=WebRTC-VideoEncoderSettings/encoder_thread_limit:1/');
+  }
   if (targetKey) {
     const title = TARGETS[targetKey].title;
     args.push('--auto-select-tab-capture-source-by-title=' + title);
