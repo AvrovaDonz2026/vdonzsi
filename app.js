@@ -522,7 +522,9 @@ import {
         return typeof id === 'string' && id.length === 20 && /^[A-HJ-NP-Za-km-z2-9]{20}$/.test(id);
       }
       function hasBaseSlot() {
-        return state.peers.size + state.pendingSignalOffers.size + state.pendingOffers.size + Number(!!state.manualPending) < MAX_BASE_PCS;
+        let used = state.peers.size + state.pendingSignalOffers.size + state.pendingOffers.size + Number(!!state.manualPending);
+        for (const peer of state.peers.values()) if (peer.directProbe) used++;
+        return used < MAX_BASE_PCS;
       }
       // Browser-fingerprint signals seed local identity generation only. They
       // are combined with crypto entropy so identical hardware/UA profiles get
@@ -1323,13 +1325,13 @@ import {
         rtcpMuxPolicy: 'require'
       };
 
-      function createPeerConnection(remotePeerId = null, { manual = false } = {}) {
+      function createPeerConnection(remotePeerId = null, { manual = false, pooled = !manual } = {}) {
         const pc = new RTCPeerConnection({
           ...PC_SECURITY_OPTIONS,
           iceServers: ICE_SERVERS,
           // Manual PCs set their description immediately. Gather for the actual
           // SDP transport instead of opening four speculative ICE sessions.
-          iceCandidatePoolSize: manual ? 0 : 4
+          iceCandidatePoolSize: pooled ? 4 : 0
         });
 
         const gatheredTypes = new Set();
@@ -1689,7 +1691,142 @@ import {
         };
       }
 
-      function bindPeerSession(remotePeerId, pc, dcCtrl, direction, negotiated = false, bridge = null) {
+      // A bridge owns the logical peer slot, so ordinary discovery correctly
+      // ignores it. Negotiate a replacement on that exact bridge instead. No
+      // media, chat or file payload is sent on a speculative connection.
+      function directProbeIdle(session) {
+        return !state.activeFileSends && !session.fileReceipts.size && !session.incomingFiles.size &&
+          !state.chatSyncOut.has(session.remotePeerId) && state.chatSyncIn?.donorPeerId !== session.remotePeerId &&
+          !session.dcCtrl.bufferedAmount;
+      }
+
+      function startDirectProbe(session, offer = null) {
+        const id = session.remotePeerId;
+        // Same deterministic offerer as the dedicated file transport.
+        const outgoing = state.peerId > id;
+        if (outgoing === !!offer || session.directProbe || !session.directProbeCapable ||
+            !session.bridge || session.dcCtrl?.readyState !== 'open' || !isCurrentPeerSession(session) ||
+            Date.now() < (session.nextProbeAt || 0) || !hasBaseSlot() || !directProbeIdle(session)) return;
+        const attemptId = offer ? offer.attemptId : randomString(20);
+        const probe = session.directProbe = { committing: false };
+        const owns = () => session.directProbe === probe && isCurrentPeerSession(session);
+        const lanes = new Map();
+        let pc, filePc, ctrl, readySent = false, remoteReady = false;
+        const timer = setTimeout(cancel, P2P_CONNECT_TIMEOUT_MS);
+        function release() {
+          clearTimeout(timer);
+          session.directProbe = null;
+          if (probe.committing && state.sendQueue.length) queueMicrotask(processFileSendQueue);
+        }
+        function cancel() {
+          if (session.directProbe !== probe) return;
+          release();
+          pc?.close();
+          filePc?.close();
+          // Only the offerer drives retries. Limit allocation on both sides,
+          // including a remote sending repeated offers on a blocked path.
+          session.probeDelay = outgoing ? Math.min((session.probeDelay || 2000) * 2, 60000) : 2000;
+          session.nextProbeAt = Date.now() + session.probeDelay;
+        }
+        probe.cancel = cancel;
+        const open = () => ctrl?.readyState === 'open' && lanes.size === FILE_CHANNEL_COUNT &&
+          [...lanes.values()].every(dc => dc.readyState === 'open');
+        function signal(value) {
+          try { ctrl.send(value); return true; } catch (_) { cancel(); return false; }
+        }
+        function checkReady() {
+          if (!owns() || readySent || !open() || (outgoing && !remoteReady)) return;
+          if (!directProbeIdle(session)) return cancel();
+          readySent = true;
+          probe.committing = outgoing;
+          signal(outgoing ? 'switch' : 'ready');
+        }
+        function onHandshake({ data }) {
+          if (!owns()) return;
+          if (outgoing && data === 'ready' && !remoteReady) {
+            remoteReady = true;
+            checkReady();
+            return;
+          }
+          if (!readySent || !open() || data !== (outgoing ? 'accepted' : 'switch')) return cancel();
+          if (!outgoing && (!directProbeIdle(session) || !signal('accepted'))) return cancel();
+          // The ACK precedes every app frame on this same ordered channel.
+          // Leave the responder's old ctrl PC to PeerBridge until the offerer
+          // commits. Closing it here can race the ACK on the other transport.
+          session.retiringBridge = !outgoing;
+          release();
+          pc.ondatachannel = filePc.ondatachannel = null;
+          pc.onconnectionstatechange = filePc.onconnectionstatechange = null;
+          ctrl.onopen = ctrl.onclose = ctrl.onmessage = null;
+          for (const dc of lanes.values()) dc.onopen = dc.onclose = null;
+          const next = bindPeerSession(id, pc, ctrl, outgoing ? 'outbound' : 'inbound', true, null, { filePc, lanes });
+          pc.dispatchEvent(new Event('iceconnectionstatechange'));
+          for (const { track } of pc.getReceivers()) {
+            if (track?.readyState === 'live' && isCurrentPeerSession(next)) handlePeerRemoteTrack(next, { track });
+          }
+        }
+        function watch(dc) {
+          dc.onopen = checkReady;
+          dc.onclose = cancel;
+          if (dc.readyState === 'open') checkReady();
+        }
+        function mainChannel(dc) {
+          if (!owns() || ctrl || dc.label !== 'ctrl' || !dc.ordered) return dc.close();
+          ctrl = dc;
+          ctrl.onmessage = onHandshake;
+          watch(dc);
+        }
+        function fileChannel(dc) {
+          const match = /^file-(\d)$/.exec(dc.label);
+          const lane = match ? Number(match[1]) : -1;
+          if (!owns() || lane < 0 || lane >= FILE_CHANNEL_COUNT || lanes.has(lane) || !dc.ordered) return dc.close();
+          lanes.set(lane, dc);
+          watch(dc);
+        }
+        async function negotiate() {
+          pc = createPeerConnection(id, { pooled: false });
+          filePc = createPeerConnection(id, { pooled: false });
+          for (const transport of [pc, filePc]) {
+            transport.onconnectionstatechange = () => {
+              if (['failed', 'closed'].includes(transport.connectionState)) cancel();
+            };
+          }
+          if (outgoing) {
+            addAlternateSendrecvTransceivers(pc);
+            mainChannel(pc.createDataChannel('ctrl'));
+            for (let i = 0; i < FILE_CHANNEL_COUNT; i++) fileChannel(filePc.createDataChannel(`file-${i}`));
+          } else {
+            pc.ondatachannel = e => mainChannel(e.channel);
+            filePc.ondatachannel = e => fileChannel(e.channel);
+            await apply(offer);
+            if (!owns()) return;
+            primeAnswererTransceivers(pc, null);
+          }
+          await Promise.all([pc, filePc].map(async transport => {
+            const desc = outgoing ? await transport.createOffer() : await transport.createAnswer();
+            if (!owns()) return;
+            if (transport === pc) desc.sdp = mungeSdpForHighBitrate(desc.sdp, 0, els.chkProAudio.checked);
+            await transport.setLocalDescription(desc);
+            if (owns()) await waitForIceGathering(transport);
+          }));
+          if (!owns()) return;
+          if (outgoing) probe.answer = msg => {
+            if (msg.attemptId !== attemptId) return;
+            probe.answer = null;
+            apply(msg).catch(cancel);
+          };
+          session.dcCtrl.send(encodeCtrlFrame({ type: 'direct-probe', v: 1, attemptId,
+            phase: outgoing ? 'offer' : 'answer', sdp: finalOutboundSdp(pc.localDescription.sdp),
+            fileSdp: filePc.localDescription.sdp }));
+        }
+        function apply(msg) {
+          return Promise.all([pc.setRemoteDescription({ type: msg.phase, sdp: msg.sdp }),
+            filePc.setRemoteDescription({ type: msg.phase, sdp: msg.fileSdp })]);
+        }
+        negotiate().catch(cancel);
+      }
+
+      function bindPeerSession(remotePeerId, pc, dcCtrl, direction, negotiated = false, bridge = null, upgrade = null) {
         // Close existing session if replacing
         const previousSession = state.peers.get(remotePeerId) || null;
         if (state.peers.has(remotePeerId)) {
@@ -1763,6 +1900,13 @@ import {
         };
 
         state.peers.set(remotePeerId, session);
+        if (upgrade) {
+          session.chatCapable = previousSession.chatCapable;
+          session.fileAckCapable = true;
+          session.fileChannels = upgrade.lanes;
+          bindFileTransport(session, upgrade.filePc);
+          for (const dc of session.fileChannels.values()) setupFileLane(session, dc, upgrade.filePc);
+        }
         updatePeerCount();
         if (state.mode === 'view') {
           getViewQualityPreference(remotePeerId).status = 'waiting';
@@ -2010,6 +2154,7 @@ import {
         const session = state.peers.get(remotePeerId);
         if (!session || (expectedSession && session !== expectedSession)) return;
         session.detached = true;
+        session.directProbe?.cancel();
         state.peers.delete(remotePeerId);
         syncPeerBridge();
         updateAutoFallback(state.runId);
@@ -2053,7 +2198,7 @@ import {
         settleAllFileReceipts(session);
         failIncomingFiles(session); // Unfinished receives die with the session; finalized rows keep their blob/download.
         if (drainLeave) setTimeout(closeTransport, 150);
-        else closeTransport();
+        else if (!session.retiringBridge) closeTransport();
         clearChatTypingPeer(remotePeerId);
         removeVideoTile('peer_' + remotePeerId);
         updatePeerCount();
@@ -2460,6 +2605,12 @@ import {
           const msg = decodeCtrlFrame(ev.data, { direct: !session.bridge });
           if (!msg) return;
           if (!session.bridge && state.peerBridge?.handle(session.remotePeerId, msg)) return;
+          if (msg.type === 'direct-probe') {
+            if (!session.bridge) return;
+            if (msg.phase === 'offer') startDirectProbe(session, msg);
+            else session.directProbe?.answer?.(msg);
+            return;
+          }
           if (msg.type === 'dc-ping') {
             // Heartbeat reply ONLY (nothing else): the requester's liveness
             // is proven by THIS exact response shape.
@@ -2527,6 +2678,7 @@ import {
             handleDeviceInfoReceived(session, msg);
           } else if (msg.type === 'chat-hello') {
             session.chatCapable = true;
+            if (session.bridge && msg.directProbe === 1) session.directProbeCapable = true;
             if (msg.readSync === 1) {
               session.readSyncReady = true;
               if (msg.resumed === true) resetReadSync(session);
@@ -2777,6 +2929,7 @@ import {
             const baseline = session.lastPong ? Math.max(session.lastPong, now - CTRL_PING_INTERVAL_MS) : now;
             session.pongDeadline = baseline + PING_GRACE_MS;
           }
+          if (session.directProbeCapable) startDirectProbe(session);
           try { session.dcCtrl.send(encodeCtrlFrame({ type: 'dc-ping' })); } catch (_) {}
         }, CTRL_PING_INTERVAL_MS);
       }
@@ -3314,24 +3467,7 @@ import {
         }, FILE_PC_REINIT_GRACE_MS);
       }
 
-      async function initFilePeerConnection(session, isInitiator, negotiatedAccept = false) {
-        if (!isCurrentPeerSession(session)) return;
-        if (session.filePc) {
-          const oldFilePc = session.filePc;
-          session.filePc = null;
-          session.fileChannels.clear();
-          session.fileIceQueue = null;
-          session.filePcDeferredOffer = null;
-          settleAllFileReceipts(session);
-          failIncomingFiles(session);
-          try { oldFilePc.close(); } catch (_) {}
-        }
-        // Capability is per filePc negotiation. The answerer installs it
-        // through this argument so the reset below cannot erase a capability
-        // the peer already offered; the initiator leaves it false until the
-        // file-pc-answer echoes sup back (handled on ctrl, before SRD).
-        session.fileAckCapable = negotiatedAccept === true;
-        const fpc = new RTCPeerConnection({ ...PC_SECURITY_OPTIONS, iceServers: ICE_SERVERS, iceCandidatePoolSize: 0 });
+      function bindFileTransport(session, fpc) {
         session.filePc = fpc;
         if (session.filePcRecovery && session.filePcRecovery.attempted) session.filePcRecovery.fpc = fpc;
 
@@ -3362,6 +3498,27 @@ import {
           session.fileChannels.set(lane, ev.channel);
           setupFileLane(session, ev.channel, fpc);
         });
+      }
+
+      async function initFilePeerConnection(session, isInitiator, negotiatedAccept = false) {
+        if (!isCurrentPeerSession(session)) return;
+        if (session.filePc) {
+          const oldFilePc = session.filePc;
+          session.filePc = null;
+          session.fileChannels.clear();
+          session.fileIceQueue = null;
+          session.filePcDeferredOffer = null;
+          settleAllFileReceipts(session);
+          failIncomingFiles(session);
+          try { oldFilePc.close(); } catch (_) {}
+        }
+        // Capability is per filePc negotiation. The answerer installs it
+        // through this argument so the reset below cannot erase a capability
+        // the peer already offered; the initiator leaves it false until the
+        // file-pc-answer echoes sup back (handled on ctrl, before SRD).
+        session.fileAckCapable = negotiatedAccept === true;
+        const fpc = new RTCPeerConnection({ ...PC_SECURITY_OPTIONS, iceServers: ICE_SERVERS, iceCandidatePoolSize: 0 });
+        bindFileTransport(session, fpc);
 
         if (isInitiator) {
           for (let lane = 0; lane < FILE_CHANNEL_COUNT; lane++) {
@@ -3923,6 +4080,11 @@ import {
           && !tObj.failed && !tObj.done && !!tObj.file;
       }
       function processFileSendQueue() {
+        // Do not start a transfer on the old lanes between switch and ACK.
+        // Both commit and cancellation resume the queue on the live binding.
+        if (state.sendQueue.length) {
+          for (const peer of state.peers.values()) if (peer.directProbe?.committing) return;
+        }
         while (state.activeFileSends < MAX_CONCURRENT_FILES && state.sendQueue.length > 0) {
           const tObj = state.sendQueue.shift();
           if (!isCurrentFileSend(tObj)) continue;
@@ -4323,6 +4485,7 @@ import {
         try {
           session.dcCtrl.send(encodeCtrlFrame({
             type: 'chat-hello', voice: true,
+            ...(session.bridge ? { directProbe: 1 } : {}),
             ...(!state.chatLoadStatusId && session.everOpenedCtrl ? { readSync: 1 } : {}),
             ...(resumed ? { resumed: true } : {}),
             voiceState: voiceStateValue(),

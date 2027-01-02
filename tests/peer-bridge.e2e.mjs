@@ -6,7 +6,7 @@
 // PCs stay healthy). No app hooks, no closure state, no mocked success.
 //
 // Run all groups:   npm run test:bridge      (node peer-bridge.e2e.mjs)
-// One small group:  node peer-bridge.e2e.mjs core|recovery|isolation|direct
+// Focused example: node peer-bridge.e2e.mjs promotion
 import { createHash, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
@@ -33,7 +33,7 @@ const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
 // by SDP fingerprint while leaving all other pairs and relay PCs untouched.
 // ---------------------------------------------------------------------------
 function bridgeInitScript(cfg) {
-  const { selfUuid, blockUuids, knownUuids } = cfg;
+  const { selfUuid, blockUuids, knownUuids, traceRoutes } = cfg;
   try { localStorage.setItem('v_donz_si_identity_uuid_v1', selfUuid); } catch (_) {}
   const BT = window.__bridgeTest = {
     self: selfUuid,
@@ -43,6 +43,8 @@ function bridgeInitScript(cfg) {
     bridgeFrameCount: 0,
     fps: [],
     blockedDirectPcs: 0,
+    blockDirect: blockUuids.length > 0,
+    trace: traceRoutes ? { chat: [], fileCtrls: new Map() } : null,
   };
   const parseLimit = 400000;
   const bytesOf = (data) => {
@@ -52,11 +54,21 @@ function bridgeInitScript(cfg) {
     if (typeof Blob !== 'undefined' && data instanceof Blob) return data.size;
     return null;
   };
-  const recordBridgeFrame = (dir, rec, data) => {
+  const recordCtrlFrame = (dir, rec, data) => {
     if (typeof data !== 'string' || data.length > parseLimit) return;
     let msg;
     try { msg = JSON.parse(data); } catch (_) { return; }
-    if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string' || !msg.type.startsWith('bridge-')) return;
+    if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
+    if (BT.trace && rec.label === 'ctrl' && rec.pc) {
+      if (['chat-message', 'chat-delivery-ack', 'chat-read-ack'].includes(msg.type)) {
+        BT.trace.chat.push({ dir, type: msg.type, id: msg.id, pcId: rec.pc.__btId });
+      } else if (dir === 'out' && typeof msg.sdp === 'string' &&
+        (msg.type === 'file-pc-offer' || msg.type === 'file-pc-answer')) {
+        const fp = fpFromSdp(msg.sdp);
+        if (fp) BT.trace.fileCtrls.set(fp, rec.pc.__btId);
+      }
+    }
+    if (!msg.type.startsWith('bridge-')) return;
     BT.bridgeFrameCount++;
     if (BT.bridgeFrames.length < 120) {
       BT.bridgeFrames.push({
@@ -85,7 +97,7 @@ function bridgeInitScript(cfg) {
         const b = bytesOf(ev.data);
         if (b === null) rec.textIn += typeof ev.data === 'string' ? ev.data.length : 0;
         else { rec.binIn += b; rec.binInMsgs++; }
-        recordBridgeFrame('in', rec, ev.data);
+        recordCtrlFrame('in', rec, ev.data);
       });
     } catch (_) {}
     return rec;
@@ -151,7 +163,7 @@ function bridgeInitScript(cfg) {
       if (rec) {
         if (b === null) rec.textOut += typeof data === 'string' ? data.length : 0;
         else { rec.binOut += b; rec.binOutMsgs++; }
-        recordBridgeFrame('out', rec, data);
+        recordCtrlFrame('out', rec, data);
       }
       return origSend.call(this, data);
     };
@@ -164,28 +176,26 @@ function bridgeInitScript(cfg) {
     return res;
   };
 
+  const blockedPairReason = (pc) => {
+    if (!pc._bridgeVia && blockUuids.includes(pc._remotePeerId)) return 'direct-peer-id';
+    return blockUuids.includes(pc.__btRemotePage) ? 'sdp-fingerprint' : null;
+  };
   const origSRD = proto.setRemoteDescription;
   proto.setRemoteDescription = function (desc) {
     const pc = this;
-    if (!blockUuids.length) return origSRD.call(pc, desc);
+    if (!blockUuids.length && !traceRoutes) return origSRD.call(pc, desc);
     const decision = (async () => {
-      let blocked = !!pc.__btBlocked;
-      const fp = desc && typeof desc.sdp === 'string' ? fpFromSdp(desc.sdp) : null;
-      let remotePage = null;
-      if (fp) remotePage = await lookupPeer(fp);
+      const fp = typeof desc?.sdp === 'string' ? fpFromSdp(desc.sdp) : null;
+      const remotePage = fp && await lookupPeer(fp);
       if (remotePage) pc.__btRemotePage = remotePage;
-      const directBlocked = !!(pc._remotePeerId && blockUuids.includes(pc._remotePeerId) && !pc._bridgeVia);
-      const fpBlocked = !!(remotePage && blockUuids.includes(remotePage));
-      if (directBlocked || fpBlocked) blocked = true;
-      if (blocked) {
-        pc.__btBlocked = true;
-        pc.__btBlockReason = directBlocked ? 'direct-peer-id' : (fpBlocked ? 'sdp-fingerprint' : 'prior');
-      }
-      return blocked;
+      return blockedPairReason(pc);
     })();
     pc.__btBlockDecision = decision;
-    return decision.then((blocked) => {
-      if (blocked && desc && typeof desc.sdp === 'string') {
+    return decision.then((reason) => {
+      if (BT.blockDirect && reason && typeof desc?.sdp === 'string') {
+        if (!pc.__btBlocked) BT.blockedDirectPcs++;
+        pc.__btBlocked = true;
+        pc.__btBlockReason = reason;
         return origSRD.call(pc, { type: desc.type, sdp: stripCandidates(desc.sdp) });
       }
       return origSRD.call(pc, desc);
@@ -193,14 +203,13 @@ function bridgeInitScript(cfg) {
   };
 
   const origAddIce = proto.addIceCandidate;
-  proto.addIceCandidate = function (candidate) {
+  proto.addIceCandidate = function (...args) {
     const pc = this;
-    if (!blockUuids.length) return origAddIce.apply(pc, arguments);
-    const decide = pc.__btBlockDecision || Promise.resolve(!!pc.__btBlocked);
-    return decide.catch(() => false).then((decided) => {
-      const directBlocked = !!(pc._remotePeerId && blockUuids.includes(pc._remotePeerId) && !pc._bridgeVia);
-      if (decided || directBlocked || pc.__btBlocked) return undefined;
-      return origAddIce.apply(pc, arguments);
+    if (!BT.blockDirect) return origAddIce.apply(pc, args);
+    const decide = pc.__btBlockDecision || Promise.resolve(null);
+    return decide.catch(() => null).then((reason) => {
+      if (BT.blockDirect && (reason || blockedPairReason(pc))) return undefined;
+      return origAddIce.apply(pc, args);
     });
   };
 
@@ -291,6 +300,7 @@ async function bridgeState(page) {
         pcId: r.pc ? r.pc.__btId : null,
         remotePeerId: r.pc ? (r.pc._remotePeerId || null) : null,
         bridgeVia: r.pc ? (r.pc._bridgeVia || null) : null,
+        fileCtrlPcId: bt.trace?.fileCtrls.get(r.pc?.__btLocalFp) ?? null,
         state: r.dc.readyState,
         binIn: r.binIn, binOut: r.binOut, binInMsgs: r.binInMsgs, binOutMsgs: r.binOutMsgs,
       })),
@@ -298,6 +308,7 @@ async function bridgeState(page) {
       bridgeFrameTypes: Array.from(new Set(bt.bridgeFrames.map((f) => f.type))),
       bridgeFrames: bt.bridgeFrames.map((f) => ({ dir: f.dir, type: f.type, label: f.label, pcId: f.pcId, msg: f.msg })),
       blockedDirectPcs: bt.blockedDirectPcs,
+      chatFrames: bt.trace?.chat ?? [],
       domCount: document.getElementsByTagName('*').length,
     };
   });
@@ -680,38 +691,47 @@ async function runScreenShareThroughBridge(a, b, c, viaUuid, log) {
   await target.close();
 }
 
-async function runFileThroughBridge(a, b, c, size, log) {
-  const fileName = `bridge-multi-${TOK}.bin`;
+async function sendAndDownloadFile(from, to, fileName, size) {
   const buf = Buffer.alloc(size);
   for (let i = 0; i < size; i++) buf[i] = (i * 41 + 23 + ((i >> 10) & 127)) & 255;
   const hash = sha256(buf);
+  let downloads = 0;
+  const onDl = () => { downloads++; };
+  to.page.on('download', onDl);
+  try {
+    await from.page.setInputFiles('#chatFileInput', { name: fileName, mimeType: 'application/octet-stream', buffer: buf });
+    const card = to.page.locator('#chatList .chat-msg').filter({ hasText: fileName }).last();
+    await card.waitFor({ state: 'visible', timeout: 30000 });
+    const dlBtn = card.locator('[data-chat-dl]');
+    await dlBtn.waitFor({ state: 'visible', timeout: 35000 });
+    assert(downloads === 0, `${to.role} auto-downloaded before explicit click`);
+    const [download] = await Promise.all([
+      to.page.waitForEvent('download', { timeout: 25000, predicate: (d) => d.suggestedFilename() === fileName }),
+      dlBtn.click(),
+    ]);
+    const actual = createHash('sha256');
+    let received = 0;
+    for await (const chunk of await download.createReadStream()) {
+      received += chunk.length;
+      actual.update(chunk);
+    }
+    const digest = actual.digest('hex');
+    assert(received === size && digest === hash,
+      `${to.role} ${fileName} mismatch: got ${received}B/${digest}, want ${size}B/${hash}`);
+    return hash;
+  } finally {
+    to.page.off('download', onDl);
+  }
+}
+
+async function runFileThroughBridge(a, b, c, size, log) {
+  const fileName = `bridge-multi-${TOK}.bin`;
   const chunks = Math.ceil(size / FILE_CHUNK_SIZE);
   assert(chunks >= 4, `fixture must be multi-chunk, got ${chunks} chunks for ${size}B`);
 
   const baseB = await bridgeState(b.page);
   const baseC = await bridgeState(c.page);
-  let cDownloads = 0;
-  const onDl = () => { cDownloads++; };
-  c.page.on('download', onDl);
-  await a.page.setInputFiles('#chatFileInput', { name: fileName, mimeType: 'application/octet-stream', buffer: buf });
-
-  const card = c.page.locator('#chatList .chat-msg').filter({ hasText: fileName }).last();
-  await card.waitFor({ state: 'visible', timeout: 30000 });
-  const dlBtn = card.locator('[data-chat-dl]');
-  await dlBtn.waitFor({ state: 'visible', timeout: 35000 });
-  assert(cDownloads === 0, 'C auto-downloaded before explicit click');
-  const dlPromise = c.page.waitForEvent('download', { timeout: 25000, predicate: (d) => d.suggestedFilename() === fileName });
-  await dlBtn.click();
-  const download = await dlPromise;
-  c.page.off('download', onDl);
-  assert(download.suggestedFilename() === fileName, `download filename mismatch: ${download.suggestedFilename()}`);
-  const stream = await download.createReadStream();
-  const parts = [];
-  for await (const chunk of stream) parts.push(Buffer.from(chunk));
-  const got = Buffer.concat(parts);
-  assert(got.length === size && sha256(got) === hash,
-    `C file bytes mismatch: got ${got.length}B/${sha256(got)}, want ${size}B/${hash}`);
-
+  const hash = await sendAndDownloadFile(a, c, fileName, size);
   const afterB = await waitFor(async () => {
     const bt = await bridgeState(b.page);
     const outDelta = (bt.dcTotals.binOut + bt.dcTotals.textOut) - (baseB.dcTotals.binOut + baseB.dcTotals.textOut);
@@ -860,8 +880,13 @@ async function runInvalidBridgeFrames(a, b, c, log) {
       `${p.role}: member rows changed after invalid bridge frames: ${JSON.stringify(beforeRows[p.role])} -> ${JSON.stringify(ids)}`);
     assert(!rows.some((r) => r.id === UUID.UNKNOWN || (r.bridgeVia && r.bridgeVia === UUID.UNKNOWN)),
       `${p.role}: invalid frame created an unknown member/route: ${JSON.stringify(rows)}`);
-    assert(after.pcsCreated === before[p.role].pcsCreated,
-      `${p.role}: invalid frames created PCs (${before[p.role].pcsCreated} -> ${after.pcsCreated})`);
+    // Native A/C direct retries may allocate independently of bridge control.
+    // Still reject new relay PCs, unclassified endpoint PCs and all other peers.
+    const retriedPeer = p.role === 'A' ? UUID.C : p.role === 'C' ? UUID.A : null;
+    const unexpectedPcs = after.pcs.slice(before[p.role].pcsCreated).filter((pc) =>
+      !retriedPeer || pc.remotePeerId !== retriedPeer || pc.bridgeVia ||
+      (pc.remotePage && pc.remotePage !== retriedPeer));
+    assert(!unexpectedPcs.length, `${p.role}: invalid frames created unexpected PCs: ${JSON.stringify(unexpectedPcs)}`);
     assert(after.domCount <= before[p.role].domCount + 25,
       `${p.role}: DOM grew unexpectedly after invalid frames (${before[p.role].domCount} -> ${after.domCount})`);
     assert(after.openCtrlDcs >= 1, `${p.role}: direct ctrl no longer open after invalid frames`);
@@ -911,7 +936,7 @@ async function takeBridgeScreenshots(a, log) {
 // ---------------------------------------------------------------------------
 // Group setup
 // ---------------------------------------------------------------------------
-async function setupGroup(name, roles) {
+async function setupGroup(name, roles, { traceRoutes = false } = {}) {
   const t0 = Date.now();
   const log = (stage, msg) => console.log(`[${name} +${((Date.now() - t0) / 1000).toFixed(1)}s] ${stage}: ${msg}`);
   const harness = createChatHarness(log);
@@ -934,7 +959,7 @@ async function setupGroup(name, roles) {
     await pageObj.context.exposeBinding('__btFpLookup', async (_source, fp) =>
       fpOwners.get(String(fp).toUpperCase()) || null);
     await pageObj.context.addInitScript(bridgeInitScript, {
-      selfUuid, blockUuids,
+      selfUuid, blockUuids, traceRoutes,
       knownUuids: [UUID.A, UUID.B, UUID.C, UUID.D, UUID.UNKNOWN],
     });
     peers[role] = { ...pageObj, role, uuid: selfUuid };
@@ -1304,6 +1329,130 @@ async function groupDirect() {
   }
 }
 
+// A logical endpoint ID alone could still describe a bridge. Require the
+// native connection and the page that owns the remote DTLS SDP fingerprint.
+function openRouteCtrl(state, remoteId, physicalId = remoteId, via = null) {
+  return state.dcRecords.find((dc) => dc.label === 'ctrl' && dc.state === 'open' &&
+    dc.remotePeerId === remoteId && dc.bridgeVia === via && state.pcs.some((pc) =>
+      pc.id === dc.pcId && pc.connection === 'connected' && pc.remotePage === physicalId));
+}
+
+const isFileLane = (dc) => /^file-\d+$/.test(dc.label);
+const signaledFileLanes = (state, ctrl) => state.dcRecords.filter((dc) =>
+  isFileLane(dc) && dc.fileCtrlPcId === ctrl.pcId);
+const nativeFileLanes = (state, physicalId) => state.dcRecords.filter((dc) =>
+  isFileLane(dc) && state.pcs.some((pc) => pc.id === dc.pcId && pc.remotePage === physicalId));
+const fileBytes = (lanes, field) => lanes.reduce((sum, dc) => sum + dc[field], 0);
+const hasFourOpenLanes = (lanes) => lanes.filter((dc) => dc.state === 'open')
+  .map((dc) => dc.label).sort().join(',') === 'file-0,file-1,file-2,file-3';
+
+function assertChatPath(state, ctrl, id, sending, label) {
+  for (const [type, dir] of [
+    ['chat-message', sending ? 'out' : 'in'],
+    ['chat-delivery-ack', sending ? 'in' : 'out'],
+    ['chat-read-ack', sending ? 'in' : 'out'],
+  ]) {
+    assert(state.chatFrames.some((f) => f.pcId === ctrl.pcId && f.id === id && f.type === type && f.dir === dir),
+      `${label}: missing ${dir} ${type} on ctrl PC ${ctrl.pcId}`);
+  }
+}
+
+async function groupPromotion() {
+  const room = `bridge-promotion-${TOK}`;
+  const { harness, peers, urlFor, log } = await setupGroup('promotion', ['A', 'B', 'C'], { traceRoutes: true });
+  const { A: a, B: b, C: c } = peers;
+  const members = [a, b, c];
+  const memberIds = members.map((p) => p.uuid).sort().join(',');
+  async function directMesh() {
+    const snapshots = await Promise.all(members.map(async (p) => {
+      const [state, rows, count] = await Promise.all([bridgeState(p.page), memberRows(p.page), peerNum(p.page)]);
+      return { p, state, rows, count, routes: {} };
+    }));
+    for (const { p, state, rows, count, routes } of snapshots) {
+      if (count !== 2 || rows.map((row) => row.id).sort().join(',') !== memberIds ||
+        rows.some((row) => row.bridgeVia || row.connection !== (row.id === p.uuid ? 'self' : 'direct')) ||
+        state.openCtrlDcs !== 2 || state.dcRecords.filter((dc) => isFileLane(dc) && dc.state === 'open').length !== 8) return null;
+      for (const other of members) {
+        if (other === p) continue;
+        const ctrl = openRouteCtrl(state, other.uuid);
+        if (!ctrl || !hasFourOpenLanes(nativeFileLanes(state, other.uuid))) return null;
+        // B previously had *two* file connections to each remote page. Its
+        // remaining lanes must belong to the direct ctrl, not a relay leg.
+        if (p === b && !hasFourOpenLanes(signaledFileLanes(state, ctrl))) return null;
+        routes[other.role] = ctrl;
+      }
+    }
+    return Object.fromEntries(snapshots.map(({ p, state, routes }) => [p.role, { state, routes }]));
+  }
+
+  try {
+    await joinPeer(a, urlFor('push', room), `A-promote-${TOK}`);
+    await joinPeer(b, urlFor('view', room), `B-promote-${TOK}`);
+    await waitPeers(b.page, 1, 'B initially connected to A');
+    await joinPeer(c, urlFor('view', room), `C-promote-${TOK}`);
+    await Promise.all([
+      waitBridgeRoute(a, c.uuid, b.uuid, 'A uses B to reach C'),
+      waitBridgeRoute(c, a.uuid, b.uuid, 'C uses B to reach A'),
+      ...members.map((p) => waitFileLanes(p.page, 8, `${p.role} file lanes before unblock`)),
+    ]);
+    const middle = await waitFor(async () => {
+      const state = await bridgeState(b.page);
+      const ingress = openRouteCtrl(state, null, a.uuid);
+      const egress = openRouteCtrl(state, null, c.uuid);
+      return ingress && egress && hasFourOpenLanes(signaledFileLanes(state, ingress)) &&
+        hasFourOpenLanes(signaledFileLanes(state, egress)) ? { ingress, egress } : null;
+    }, 'B has two native middle ctrl legs and their file lanes');
+    const blockedChat = await expectMessage({ from: a, text: `promotion-bridged-${TOK}`, allPages: members, readers: 2, label: 'blocked A->C' });
+    const beforeFile = await bridgeState(b.page);
+    assertChatPath(beforeFile, middle.ingress, blockedChat.id, false, 'A-facing relay leg');
+    assertChatPath(beforeFile, middle.egress, blockedChat.id, true, 'C-facing relay leg');
+    const size = 4 * FILE_CHUNK_SIZE + 123;
+    await sendAndDownloadFile(a, c, `promotion-bridged-${TOK}.bin`, size);
+    const afterFile = await bridgeState(b.page);
+    assert(fileBytes(signaledFileLanes(afterFile, middle.ingress), 'binIn') - fileBytes(signaledFileLanes(beforeFile, middle.ingress), 'binIn') >= size &&
+      fileBytes(signaledFileLanes(afterFile, middle.egress), 'binOut') - fileBytes(signaledFileLanes(beforeFile, middle.egress), 'binOut') >= size,
+    'blocked A->C download did not traverse both relay file legs');
+    await Promise.all([assertNoDirectConnected(a, c.uuid, 'still blocked'), assertNoDirectConnected(c, a.uuid, 'still blocked')]);
+    log('bridge', 'native B relay carried the chat, both receipts, and verified file bytes');
+
+    // No reload, rejoin, or application signal: only allow real native ICE.
+    const started = Date.now();
+    const deadline = started + 70000;
+    await Promise.all([a, c].map((p) => p.page.evaluate(() => { window.__bridgeTest.blockDirect = false; })));
+    const promoted = await waitFor(directMesh, 'direct native mesh and relay teardown within 70s', deadline - Date.now());
+    const elapsed = Date.now() - started;
+    assert(elapsed <= 70000, `direct promotion took ${elapsed}ms`);
+    log('direct', `promoted and closed middle ctrl/file lanes in ${elapsed}ms`);
+
+    for (const [from, to] of [[a, c], [c, a]]) {
+      const label = `direct ${from.role}->${to.role}`;
+      const bubble = await expectMessage({ from, allPages: members, readers: 2, label, text: `promotion-${from.role}-${to.role}-${TOK}` });
+      const [tx, rx] = await Promise.all([bridgeState(from.page), bridgeState(to.page)]);
+      assertChatPath(tx, promoted[from.role].routes[to.role], bubble.id, true, label);
+      assertChatPath(rx, promoted[to.role].routes[from.role], bubble.id, false, label);
+    }
+    const beforeDirect = await bridgeState(a.page);
+    const name = `promotion-direct-${TOK}.bin`;
+    const hash = await sendAndDownloadFile(c, a, name, size);
+    const mesh = await directMesh();
+    assert(mesh, 'mesh lost direct connectivity or regained relay/duplicate state after traffic');
+    assert(fileBytes(nativeFileLanes(mesh.A.state, c.uuid), 'binIn') - fileBytes(nativeFileLanes(beforeDirect, c.uuid), 'binIn') >= size,
+      'recovered C->A file bytes did not arrive on the direct file PC');
+    await assertAllPageErrors(peers, 'promotion');
+    log('PASS', `bidirectional direct chat and receipts; ${name} downloaded with SHA-256 ${hash}`);
+  } catch (error) {
+    for (const p of members) {
+      const [rows, state] = await Promise.all([memberRows(p.page), bridgeState(p.page)]);
+      console.error('PROMOTION_FAILURE', p.role, JSON.stringify({
+        rows, pcs: state?.pcs, openChannels: state?.dcRecords.filter((dc) => dc.state === 'open'), errors: p.pageErrors,
+      }));
+    }
+    throw error;
+  } finally {
+    await harness.teardown();
+  }
+}
+
 // A real bridge handshake can race direct DTLS becoming connected before SCTP
 // exposes ctrl. Exercise both endpoints' arbitration with the app's callbacks.
 async function groupDirectRace() {
@@ -1592,7 +1741,7 @@ async function groupFileIsolation() {
   console.log('PASS R14 file-only queue isolation: frame/byte boundaries, drain, explicit failure, rebuild, stale work and whole-route fallback');
 }
 
-const GROUPS = { core: groupCore, recovery: groupRecovery, isolation: groupIsolation, direct: groupDirect, 'direct-race': groupDirectRace, retry: groupRetry, 'file-isolation': groupFileIsolation };
+const GROUPS = { core: groupCore, recovery: groupRecovery, isolation: groupIsolation, direct: groupDirect, promotion: groupPromotion, 'direct-race': groupDirectRace, retry: groupRetry, 'file-isolation': groupFileIsolation };
 const argv = process.argv.slice(2).map((x) => x.replace(/^--group=/, '')).filter((x) => x !== '--all');
 const selected = argv.length ? argv : Object.keys(GROUPS);
 for (const name of selected) {

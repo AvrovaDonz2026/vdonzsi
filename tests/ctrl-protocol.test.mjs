@@ -54,6 +54,18 @@ test('control frame, SDP and Unicode message limits use distinct units', () => {
   assert.equal(parse({ ...message, text: text + 'x' }), null);
 });
 
+test('direct recovery requires a versioned exchange for both native transports', () => {
+  const offer = { type: 'direct-probe', v: 1, phase: 'offer', attemptId: 'p1', sdp: 'main', fileSdp: 'lanes' };
+  for (const phase of ['offer', 'answer']) {
+    const frame = { ...offer, phase };
+    assert.deepEqual(decodeCtrlFrame(encodeCtrlFrame(frame)), frame);
+  }
+  for (const invalid of [{ v: undefined }, { phase: 'commit' }, { attemptId: '' },
+    { attemptId: 'x'.repeat(33) }, { sdp: '' }, { fileSdp: null }, { fileSdp: 's'.repeat(131073) }]) {
+    assert.equal(parse({ ...offer, ...invalid }), null);
+  }
+});
+
 test('one-hop management is direct-only, with nested SDP or ICE, never both', () => {
   const signal = { type: 'bridge-route-signal', routeId: 'br_test123', v: 1, from };
   const sdp = { type: 'answer', sdp: 'v=0\r\n' };

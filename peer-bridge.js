@@ -128,11 +128,16 @@ export class PeerBridge {
           this._failEndpointRoute(route, 'direct-gone', {
             notifyVia: false, callOnClose: true, rediscover: true
           });
-        } else if (added.includes(route.remoteId) && route.state !== 'active') {
-          // Direct opened while a bridge was only handshaking: stay direct.
-          this._failEndpointRoute(route, 'direct-up', {
-            notifyVia: true, callOnClose: true, rediscover: false
+        } else if (added.includes(route.remoteId)) {
+          const retire = () => this._failEndpointRoute(route, 'direct-up', {
+            notifyVia: true, callOnClose: false, rediscover: false
           });
+          // In a live upgrade the low endpoint acknowledges first. Keep its
+          // old leg until the high endpoint receives that ACK and retires the
+          // route via the relay. Bound cleanup even if that notice is lost.
+          if (route.state === 'active' && route.initiator) {
+            this._setTimer(route.timers, retire, CONNECT_TIMEOUT_MS);
+          } else retire();
         }
       } else if (route.kind === 'bridge') {
         if (removed.includes(route.lowId) || removed.includes(route.highId)) {

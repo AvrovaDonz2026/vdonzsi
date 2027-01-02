@@ -76,6 +76,8 @@ const frames = {
   'media-state': m => typeof m.active === 'boolean',
   'renegotiate-offer': sdp,
   'renegotiate-answer': sdp,
+  'direct-probe': m => m.v === CTRL_VERSION && (m.phase === 'offer' || m.phase === 'answer')
+    && token(m.attemptId, 32) && validSdp(m.sdp) && validSdp(m.fileSdp),
   'viewer-quality-request': m => positive(m.requestId) && resolutions.has(m.resolution) && bitrates.has(m.bitrateKbps),
   'viewer-quality-result': m => positive(m.requestId) && results.has(m.status),
   'voice-state': m => voiceState(m.state),
