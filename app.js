@@ -231,8 +231,8 @@ import {
         autoRun: null, // {id, timer}; null outside active auto discovery
         trackerRoute: null, // identity also invalidates builds inside the same auto run
         helloTimer: null, // 25s presence keepalive in auto/mqtt/nostr rooms
-        manualPending: null, // Single pending manual invite: { offerId, pc, dcCtrl }
-        manualAnswer: null, // Answer generation owner: { session, offerId }
+        manualPending: null, // Single pending manual invite (including ICE collection)
+        manualAnswer: null, // Current manual answer owner (including ICE collection)
         manualPublishedAnswer: null, // Last published answer: { session, code }
         manualInviteRev: 0, // Reset/new invite invalidates an in-flight answer.
         manualAppliedOffers: new Set(), // Offer IDs already consumed
@@ -1323,11 +1323,13 @@ import {
         rtcpMuxPolicy: 'require'
       };
 
-      function createPeerConnection(remotePeerId = null) {
+      function createPeerConnection(remotePeerId = null, { manual = false } = {}) {
         const pc = new RTCPeerConnection({
           ...PC_SECURITY_OPTIONS,
           iceServers: ICE_SERVERS,
-          iceCandidatePoolSize: 4
+          // Manual PCs set their description immediately. Gather for the actual
+          // SDP transport instead of opening four speculative ICE sessions.
+          iceCandidatePoolSize: manual ? 0 : 4
         });
 
         const gatheredTypes = new Set();
@@ -1367,28 +1369,42 @@ import {
         });
       }
 
-      // Out-of-band (manual codes) ICE gathering: candidates either gather fully,
-      // or a clearly bounded long wait yields a marked PARTIAL set — a timeout is
-      // never labelled "complete".
       const MANUAL_ICE_GATHER_TIMEOUT_MS = 12000;
 
-      function waitForIceGatheringManual(pc) {
-        if (pc.iceGatheringState === 'complete') return Promise.resolve(true);
-        return new Promise((resolve) => {
-          let done = false;
-          const finish = (complete) => {
-            if (done) return;
-            done = true;
-            pc.removeEventListener('icegatheringstatechange', onState);
-            clearTimeout(timer);
-            resolve(complete);
-          };
-          const onState = () => {
-            if (pc.iceGatheringState === 'complete') finish(true);
-          };
-          const timer = setTimeout(() => finish(false), MANUAL_ICE_GATHER_TIMEOUT_MS);
-          pc.addEventListener('icegatheringstatechange', onState);
-        });
+      function hasManualIceDestination(sdp) {
+        // One-shot codes need an actual destination on the bundled/muxed ICE
+        // component, not just a candidate event or a final gathering state.
+        // mDNS hostnames are valid; TCP active-only entries cannot accept checks.
+        const pattern = /^a=candidate:\S+[ \t]+1[ \t]+(udp|tcp)[ \t]+\d+[ \t]+(\S+)[ \t]+(\d{1,5})[ \t]+typ[ \t]+(?:host|srflx|prflx|relay)(?=[ \t\r\n]|$)([^\r\n]*)/gim;
+        for (const [, protocol, address, port, extensions] of sdp.matchAll(pattern)) {
+          if (+port === 0 || +port > 65535 || address === '0.0.0.0' || address === '::') continue;
+          if (protocol.toLowerCase() === 'udp' || /[ \t]tcptype[ \t]+(?:passive|so)(?:[ \t]|$)/i.test(extensions)) return true;
+        }
+        return false;
+      }
+
+      async function gatherManualLocalSdp(pc, signal) {
+        if (!signal.aborted && pc.iceGatheringState !== 'complete') {
+          await new Promise((resolve) => {
+            const finish = () => {
+              clearTimeout(timer);
+              pc.removeEventListener('icegatheringstatechange', onState);
+              signal.removeEventListener('abort', finish);
+              resolve();
+            };
+            const onState = () => { if (pc.iceGatheringState === 'complete') finish(); };
+            const timer = setTimeout(finish, MANUAL_ICE_GATHER_TIMEOUT_MS);
+            pc.addEventListener('icegatheringstatechange', onState);
+            signal.addEventListener('abort', finish);
+          });
+        }
+        if (signal.aborted) return null;
+        // The serialized SDP is what reaches the peer, even if gathering
+        // continues after the deadline. A usable partial snapshot is allowed.
+        const snapshot = pc.localDescription?.sdp;
+        const sdp = snapshot && finalOutboundSdp(snapshot);
+        if (!sdp || !hasManualIceDestination(sdp)) throw new Error('manual-no-local-candidates');
+        return { sdp, complete: pc.iceGatheringState === 'complete' };
       }
 
       // ============================================================
@@ -1713,7 +1729,8 @@ import {
           watchdog: null,
           disconnectTimer: null, // Sustained-ICE-disconnected grace timer; armed on 'disconnected', cancelled on recovery/cleanup
           pingTimer: null, // Ctrl heartbeat interval; started at ctrl open, cleared on close/cleanup
-          lastPong: 0, // Timestamp of the last dc-pong reply (0 = no roundtrip yet; first tick baseline)
+          lastPong: 0, // Timestamp of the last dc-pong reply (0 = no roundtrip yet)
+          pongDeadline: 0, // Only armed while a probe is outstanding
           boundAt: Date.now(), // Original bind age: heartbeat's never-opened-channel deadline anchor (NOT reset by handover/adoption)
           everOpenedCtrl: false, // Set once the ctrl channel first opens; absence branch only applies while false
           device: null, // Self-reported coarse receiver device: { os, browser, app }
@@ -1990,8 +2007,14 @@ import {
         state.peers.delete(remotePeerId);
         syncPeerBridge();
         updateAutoFallback(state.runId);
-        if (state.manualAnswer?.session === session) state.manualAnswer = null;
-        if (state.manualPublishedAnswer?.session === session) state.manualPublishedAnswer = null;
+        if (state.manualAnswer?.session === session) {
+          state.manualAnswer.gathering.abort();
+          state.manualAnswer = null;
+        }
+        if (state.manualPublishedAnswer?.session === session) {
+          if (els.manualAnswerCode.value === state.manualPublishedAnswer.code) clearManualAnswerCode();
+          else state.manualPublishedAnswer = null;
+        }
         clearPeerConnectWatchdog(session);
         clearTimeout(session.viewQualityTimer);
         clearTimeout(session.disconnectTimer);
@@ -2324,8 +2347,8 @@ import {
         // never notice; consent expiry can lag far beyond the room's
         // bounded windows), so liveness is tracked HERE. Every 4s a tiny
         // {dc-ping} goes out and the peer replies {dc-pong} (nothing else).
-        // lastPong is initialized on the first heartbeat tick and refreshed ONLY on
-        // dc-pong replies; two missed rounds (~12s, the ICE grace) without
+        // Only a dc-pong clears the outstanding probe deadline.
+        // Two missed rounds (~12s, the ICE grace) without
         // one promote the session to failure through the SAME
         // triggerP2pFailure path — peer drop + chat failover follow.
         // Arming ALSO happens at the end of bindPeerSession (final-bound
@@ -2439,6 +2462,7 @@ import {
           }
           if (msg.type === 'dc-pong') {
             session.lastPong = Date.now();
+            session.pongDeadline = 0;
             return;
           }
           if (msg.type === 'media-state') {
@@ -2673,7 +2697,7 @@ import {
       // ICE connectivity alone does not prove that the ctrl channel works.
       function isPeerCtrlTimedOut(session, now) {
         if (session.dcCtrl?.readyState === 'open') {
-          return !!session.lastPong && now - session.lastPong > PING_GRACE_MS;
+          return !!session.pongDeadline && now > session.pongDeadline;
         }
         return !session.manual && now - session.boundAt >= P2P_CONNECT_TIMEOUT_MS;
       }
@@ -2703,6 +2727,7 @@ import {
         if (!session.boundAt) session.boundAt = Date.now();
         if (session.pingTimer) { clearInterval(session.pingTimer); session.pingTimer = null; }
         session.lastPong = 0;
+        session.pongDeadline = 0;
         session.pingTimer = setInterval(() => {
           if (!isCurrentPeerSession(session)) {
             // Stale-object tick: do NOT just self-clear — hand the heartbeat
@@ -2739,7 +2764,13 @@ import {
             return;
           }
           if (session.dcCtrl?.readyState !== 'open') return;
-          if (!session.lastPong) session.lastPong = now; // first tick: baseline before any pong
+          if (!session.pongDeadline) {
+            // A suspended page can miss the entire next probe interval. Count
+            // at most one normal interval since the last reply, not the time
+            // we couldn't send. Further probes (including throws) never extend it.
+            const baseline = session.lastPong ? Math.max(session.lastPong, now - CTRL_PING_INTERVAL_MS) : now;
+            session.pongDeadline = baseline + PING_GRACE_MS;
+          }
           try { session.dcCtrl.send(encodeCtrlFrame({ type: 'dc-ping' })); } catch (_) {}
         }, CTRL_PING_INTERVAL_MS);
       }
@@ -11945,31 +11976,50 @@ import {
         el.style.color = tone === 'err' ? 'var(--danger)' : 'var(--text-muted)';
       }
 
+      function manualCodeErrorHint(msg) {
+        return msg === 'manual-no-local-candidates' ? t('manual.error.ice.local')
+          : msg === 'manual-no-remote-candidates' ? t('manual.error.ice.remote')
+          : msg === 'corrupted' ? t('manual.error.corrupted')
+          : msg === 'unsupported-version' ? t('manual.error.version')
+          : msg === 'code-too-large' || msg === 'decompressed-too-large' ? t('manual.error.toolarge')
+          : msg === 'bad-envelope' || msg === 'bad-kind' ? t('manual.error.invalid')
+          : t('manual.error.parse', { msg });
+      }
+
+      function clearManualAnswerCode() {
+        state.manualPublishedAnswer = null;
+        els.manualAnswerCode.value = '';
+        els.manualAnswerQr.classList.add('hidden');
+        els.manualAnswerQr.removeAttribute('src');
+        manualShowHint(els.manualAnswerHint, '');
+      }
+
       function discardManualAnswer() {
         const answer = state.manualAnswer;
         if (!answer) return;
         state.manualAnswer = null;
+        answer.gathering.abort();
         if (!answer.session.everOpenedCtrl) cleanupPeer(answer.session.remotePeerId, answer.session);
+      }
+
+      function discardManualPendingOffer() {
+        const pending = state.manualPending;
+        if (!pending) return;
+        state.manualPending = null;
+        pending.gathering.abort();
+        try { pending.pc.close(); } catch (_) {}
       }
 
       function manualDiscardInvite() {
         state.manualInviteRev++;
         discardManualAnswer();
-        const pending = state.manualPending;
-        if (pending) {
-          clearTimeout(pending.timer);
-          try { pending.pc.close(); } catch (_) {}
-        }
-        state.manualPending = null;
+        discardManualPendingOffer();
         state.manualAppliedOffers.clear();
         els.manualOfferCode.value = '';
-        els.manualAnswerCode.value = '';
         els.manualOfferQr.classList.add('hidden');
-        els.manualAnswerQr.classList.add('hidden');
         els.manualOfferQr.removeAttribute('src');
-        els.manualAnswerQr.removeAttribute('src');
         manualShowHint(els.manualOfferHint, '');
-        manualShowHint(els.manualAnswerHint, '');
+        clearManualAnswerCode();
       }
 
       async function manualGenerateOfferCode() {
@@ -11978,7 +12028,7 @@ import {
         const opRunId = state.runId;
         const opRoomId = state.roomId;
         // Ownership: after the pending invite is registered, ONLY the lifecycle
-        // owner (manualDiscardInvite via cancel/reset/new invite/leave) or
+        // owner (discardManualPendingOffer via cancel/reset/new invite/leave) or
         // cleanupPeer (bound session) may close the PC. A late generator that
         // lost ownership simply returns — closing would kill an established
         // session another op already bound (root cause of the frozen-video
@@ -11991,33 +12041,36 @@ import {
         try {
           manualDiscardInvite(); // Replace any old outstanding invite
           if (!hasBaseSlot()) { manualShowHint(els.manualOfferHint, t('manual.error.gen', { msg: 'peer limit' }), 'err'); return; }
-          pc = createPeerConnection(null);
+          pc = createPeerConnection(null, { manual: true });
           const dcCtrl = pc.createDataChannel('ctrl', { ordered: true });
           addAlternateSendrecvTransceivers(pc);
           if (state.localStream) attachStreamToPc(pc, state.localStream);
           // Publish synchronously BEFORE the first await: any reset/leave/room
           // switch from here on closes this PC through the lifecycle owner.
-          pending = { offerId: null, pc, dcCtrl };
+          pending = { offerId: null, pc, dcCtrl, gathering: new AbortController() };
           state.manualPending = pending;
           const fingerprint = await roomFingerprint(opRoomId);
-          if (!stillOwns()) return; // Lost ownership during this await
+          if (!stillOwns()) return;
           const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
+          if (!stillOwns()) return;
           offer.sdp = mungeSdpForHighBitrate(offer.sdp, 0, els.chkProAudio.checked);
           await pc.setLocalDescription(offer);
-          const gatheredAll = await waitForIceGatheringManual(pc);
+          if (!stillOwns()) return;
+          const local = await gatherManualLocalSdp(pc, pending.gathering.signal);
           if (!stillOwns()) return; // Lost ownership: do NOT close; it may be bound
           const offerId = randomString(20);
-          pending.offerId = offerId;
           const code = await encodeManualCode({
             v: 1, kind: 'offer', room: fingerprint,
             from: state.peerId, offerId,
-            offer: { type: 'offer', sdp: finalOutboundSdp(pc.localDescription.sdp) }
+            offer: { type: 'offer', sdp: local.sdp }
           });
           if (!stillOwns()) return;
+          pending.offerId = offerId;
           els.manualOfferCode.value = code;
-          const fits = await manualCodeQr(els.manualOfferQr, code, stillOwns);
-          if (!stillOwns()) return;
-          const partial = gatheredAll ? '' : t('manual.partial.ice');
+          const stillDisplayed = () => stillOwns() && els.manualOfferCode.value === code;
+          const fits = await manualCodeQr(els.manualOfferQr, code, stillDisplayed);
+          if (!stillDisplayed()) return;
+          const partial = local.complete ? '' : t('manual.partial.ice');
           manualShowHint(els.manualOfferHint,
             (fits ? t('manual.offer.qr.ok') : t('manual.offer.qr.big')) + partial);
           // Already-connected peers keep their 'P2P 已直连' status; the invite
@@ -12025,12 +12078,15 @@ import {
           if (!hasConnectedPeer()) setGlobalStatus('manual.offer.generated', 'warn');
         } catch (err) {
           if (stillOwns()) {
-            console.warn('manualGenerateOfferCode error:', err);
-            showToast(t('manual.error.gen', { msg: err.message || err }), 'err');
-            // Failed but still-owned invite: release through the lifecycle owner
-            // (clears the slot and UI together).
-            manualDiscardInvite();
-          } else if (pc && state.manualPending !== pending) {
+            discardManualPendingOffer();
+            if (err?.message === 'manual-no-local-candidates') {
+              manualShowHint(els.manualOfferHint, t('manual.error.ice.local'), 'err');
+              if (!hasConnectedPeer() && !state.manualPublishedAnswer) setGlobalStatus('manual.wait.codes', 'warn');
+            } else {
+              console.warn('manualGenerateOfferCode error:', err);
+              showToast(t('manual.error.gen', { msg: err.message || err }), 'err');
+            }
+          } else if (pc && !pending) {
             // Exception before/without registration: only the locally-owned
             // pre-registration PC is closed here.
             try { pc.close(); } catch (_) {}
@@ -12067,15 +12123,17 @@ import {
             manualShowHint(els.manualAnswerHint, t('manual.error.applied'), 'err');
             return;
           }
+          if (!hasManualIceDestination(obj.offer.sdp)) throw new Error('manual-no-remote-candidates');
           discardManualAnswer();
+          clearManualAnswerCode();
           if (!hasBaseSlot()) throw new Error('peer limit');
-          const pc = createPeerConnection(obj.from);
+          const pc = createPeerConnection(obj.from, { manual: true });
           // The manual offer's SDP pre-negotiates sendrecv audio/video slots
           // (same shape as envelope offers): primeAnswererTransceivers tunes
           // them, so this session must use existing-slot replacement, never
           // addTrack + renegotiation.
           const session = bindPeerSession(obj.from, pc, null, 'inbound', true);
-          slot = { session, offerId: obj.offerId };
+          slot = { session, offerId: obj.offerId, gathering: new AbortController() };
           state.manualAnswer = slot;
           const remoteSdp = mungeSdpForHighBitrate(obj.offer.sdp, 0, els.chkProAudio.checked);
           await pc.setRemoteDescription({ type: 'offer', sdp: remoteSdp });
@@ -12087,52 +12145,51 @@ import {
           answer.sdp = mungeSdpForHighBitrate(answer.sdp, 0, els.chkProAudio.checked);
           await pc.setLocalDescription(answer);
           if (!ownsAnswer()) return;
-          const gatheredAll = await waitForIceGatheringManual(pc);
+          const local = await gatherManualLocalSdp(pc, slot.gathering.signal);
           if (!ownsAnswer()) return;
           const code = await encodeManualCode({
             v: 1, kind: 'answer', room: fingerprint,
             from: state.peerId, to: obj.from, offerId: obj.offerId,
-            answer: { type: 'answer', sdp: finalOutboundSdp(pc.localDescription.sdp) }
+            answer: { type: 'answer', sdp: local.sdp }
           });
           if (!ownsAnswer()) return;
           state.manualAppliedOffers.add(obj.offerId);
           state.manualPublishedAnswer = { session, code };
           els.manualAnswerCode.value = code;
-          const fits = await manualCodeQr(els.manualAnswerQr, code, ownsAnswer);
-          if (!ownsAnswer()) return;
+          const stillDisplayed = () => ownsAnswer() && els.manualAnswerCode.value === code;
+          const fits = await manualCodeQr(els.manualAnswerQr, code, stillDisplayed);
+          if (!stillDisplayed()) return;
           // Never overwrite an actually connected session's status.
-          const partial = gatheredAll ? '' : t('manual.partial.ice');
+          const partial = local.complete ? '' : t('manual.partial.ice');
           manualShowHint(els.manualAnswerHint,
             (fits ? t('manual.answer.qr.ok') : t('manual.answer.qr.big')) + partial);
-          if (!session.connected) setGlobalStatus('manual.answer.generated', 'warn');
+          if (!session.connected && !hasConnectedPeer()) setGlobalStatus('manual.answer.generated', 'warn');
         } catch (err) {
           if (!owns() || (slot && !ownsAnswer())) return;
           if (slot) cleanupPeer(slot.session.remotePeerId, slot.session);
-          const msg = err && err.message || String(err);
-          const hint = msg === 'corrupted' ? t('manual.error.corrupted')
-            : msg === 'unsupported-version' ? t('manual.error.version')
-            : msg === 'code-too-large' || msg === 'decompressed-too-large' ? t('manual.error.toolarge')
-            : msg === 'bad-envelope' || msg === 'bad-kind' ? t('manual.error.invalid')
-            : t('manual.error.parse', { msg });
-          manualShowHint(els.manualAnswerHint, hint, 'err');
+          manualShowHint(els.manualAnswerHint, manualCodeErrorHint(err?.message || String(err)), 'err');
         }
       }
 
       async function manualApplyAnswerCode() {
-        // Identity captured at START; a leave/room switch mid-op never writes
-        // into a newer room, and the invite is preserved on any rejection.
+        // Capture the exact invite so a delayed decode cannot act on a reset,
+        // a new invite in the same room, or a different room.
         const opRunId = state.runId;
         const opRoomId = state.roomId;
+        const inviteRev = state.manualInviteRev;
+        const pending = state.manualPending;
         const owns = () => isCurrentRun(opRunId) && state.signalMethod === 'manual' &&
-          state.roomId === opRoomId;
+          state.roomId === opRoomId && state.manualInviteRev === inviteRev && state.manualPending === pending;
         try {
           const obj = await decodeManualCode(els.manualAnswerCode.value);
+          if (!owns()) return;
           if (!obj || obj.kind !== 'answer' || obj.answer?.type !== 'answer' || !validSdp(obj.answer.sdp) || !validOfferId(obj.offerId) || !validPeerId(obj.from)) throw new Error('bad-kind');
-          if (obj.room !== await roomFingerprint(state.roomId)) {
+          const fingerprint = await roomFingerprint(opRoomId);
+          if (!owns()) return;
+          if (obj.room !== fingerprint) {
             manualShowHint(els.manualOfferHint, t('manual.error.answer.wrongroom'), 'err');
             return;
           }
-          const pending = state.manualPending;
           if (!pending || pending.offerId !== obj.offerId) {
             manualShowHint(els.manualOfferHint, t('manual.error.mismatch'), 'err');
             return;
@@ -12141,7 +12198,7 @@ import {
             manualShowHint(els.manualOfferHint, t('manual.error.notforme'), 'err');
             return;
           }
-          if (!owns()) return;
+          if (!hasManualIceDestination(obj.answer.sdp)) throw new Error('manual-no-remote-candidates');
           // One application at a time for THIS invite: overlapping clicks must
           // never race two setRemoteDescription calls (the second would throw
           // InvalidStateError) or bind the same PC twice.
@@ -12169,7 +12226,7 @@ import {
             pending.pc.removeEventListener('track', captureEarlyTrack);
             pending.answerApplying = false;
           }
-          if (!owns() || state.manualPending !== pending) return;
+          if (!owns()) return;
           // Applied answer: bind through the normal lifecycle — the ctrl channel
           // created at invite time now registers via bindPeerSession, so the
           // deterministic filePc and renegotiation path work. The offerer's
@@ -12179,7 +12236,6 @@ import {
           // (replaceTrack only, no new m-lines), covering capture that
           // started/stopped while the invite was pending.
           const session = bindPeerSession(obj.from, pending.pc, pending.dcCtrl, 'outbound', true);
-          clearTimeout(pending.timer);
           if (!isCurrentPeerSession(session) || !owns()) return;
           armPeerConnectWatchdog(session);
           // The answer was applied BEFORE binding (so a rejected SDP could
@@ -12207,23 +12263,17 @@ import {
           } catch (_) {}
           state.manualPending = null;
           els.manualOfferCode.value = '';
-          els.manualAnswerCode.value = '';
           els.manualOfferQr.classList.add('hidden');
-          els.manualAnswerQr.classList.add('hidden');
+          els.manualOfferQr.removeAttribute('src');
+          clearManualAnswerCode();
           // Connected peers must not see their status clobbered: only announce
           // the handover phase when this session is not already live.
           manualShowHint(els.manualOfferHint, session.connected ? '' : t('manual.answer.applying'));
-          if (!session.connected) setGlobalStatus('manual.handover', 'warn');
+          if (!session.connected && !hasConnectedPeer()) setGlobalStatus('manual.handover', 'warn');
         } catch (err) {
           if (!owns()) return;
-          const msg = err && err.message || String(err);
-          const hint = msg === 'corrupted' ? t('manual.error.corrupted')
-            : msg === 'unsupported-version' ? t('manual.error.version')
-            : msg === 'code-too-large' || msg === 'decompressed-too-large' ? t('manual.error.toolarge')
-            : msg === 'bad-envelope' || msg === 'bad-kind' ? t('manual.error.invalid')
-            : t('manual.error.parse', { msg });
           // Preserve the pending invite; only show the error.
-          manualShowHint(els.manualOfferHint, hint, 'err');
+          manualShowHint(els.manualOfferHint, manualCodeErrorHint(err?.message || String(err)), 'err');
         }
       }
 

@@ -63,7 +63,7 @@ async function createPeer(baseUrl, localOrigin, role, room, withholdRemoteIce) {
   await context.addInitScript((withholdRemoteIce) => {
     const NativePC = window.RTCPeerConnection;
     if (!NativePC) return;
-    window.__manualHarness = { peerConnections: [] };
+    const harness = window.__manualHarness = { peerConnections: [], gatheringFault: null };
     let nextId = 1;
     window.RTCPeerConnection = function (config, ...rest) {
       const servers = (config && Array.isArray(config.iceServers) ? config.iceServers : [])
@@ -81,7 +81,23 @@ async function createPeer(baseUrl, localOrigin, role, room, withholdRemoteIce) {
           type, sdp: sdp.replace(/^a=(?:candidate:[^\r\n]*|end-of-candidates)\r?\n/gm, ''),
         });
       }
-      window.__manualHarness.peerConnections.push({
+      const fault = harness.gatheringFault;
+      if (fault) {
+        const nativeLocal = Object.getOwnPropertyDescriptor(NativePC.prototype, 'localDescription').get;
+        Object.defineProperties(pc, {
+          iceGatheringState: { get: () => { fault.observed = true; return 'gathering'; } },
+          localDescription: { get: () => {
+            const desc = nativeLocal.call(pc);
+            if (!desc || fault.mode === 'partial') return desc;
+            const sdp = fault.mode === 'active-only'
+              ? desc.sdp.replace(/^a=candidate:[^\r\n]*/gm,
+                'a=candidate:1 1 tcp 1 192.0.2.1 9 typ host tcptype active')
+              : desc.sdp.replace(/^a=(?:candidate:[^\r\n]*|end-of-candidates)(?:\r?\n|$)/gm, '');
+            return { type: desc.type, sdp };
+          } },
+        });
+      }
+      harness.peerConnections.push({
         id: nextId++, pc,
         iceServerUrls: servers.flatMap((server) =>
           Array.isArray(server?.urls) ? server.urls.map(String) : [String(server?.urls || '')]),
@@ -322,6 +338,127 @@ async function leaveCancellation(baseUrl, localOrigin) {
   await closePair(pair);
 }
 
+async function manualIceAvailability(baseUrl, localOrigin) {
+  const pair = await createPair(baseUrl, localOrigin, `manual-ice-${TOKEN}`);
+  const offerer = pair.offerer.page;
+  const answerer = pair.answerer.page;
+  const holdGathering = (page, mode) => page.evaluate((mode) => {
+    window.__manualHarness.gatheringFault = mode && { mode, observed: false };
+  }, mode);
+  const reachDeadline = async (page) => {
+    // Wait for app gathering to begin AND native candidates to exist before
+    // racing the virtual deadline. Only the application's snapshot is faulted.
+    const id = await (await page.waitForFunction(() => {
+      const { peerConnections, gatheringFault } = window.__manualHarness;
+      const { id, pc } = peerConnections.at(-1) || {};
+      if (!pc || !gatheringFault?.observed) return false;
+      const native = Object.getOwnPropertyDescriptor(RTCPeerConnection.prototype, 'localDescription').get.call(pc);
+      return /^a=candidate:\S+ 1 udp /im.test(native?.sdp || '') ? id : false;
+    })).jsonValue();
+    await page.clock.fastForward(12001);
+    return id;
+  };
+  const assertNoCode = async (page, kind) => {
+    const result = await (await page.waitForFunction((kind) => {
+      const code = document.getElementById(`manual${kind}Code`).value;
+      const hint = document.getElementById(`manual${kind}Hint`).textContent;
+      return code || hint ? { hasCode: !!code, hint } : false;
+    }, kind)).jsonValue();
+    assert(!result.hasCode && /no usable ICE candidates|没有可用的 ICE 候选/i.test(result.hint),
+      `${kind}: expected a candidate error and no code (${JSON.stringify(result)})`);
+    assert(!(await page.locator(`#manual${kind}Qr`).isVisible()), `${kind}: showed QR for a failed gather`);
+  };
+  const withoutCandidates = (obj, kind) => encodeManualCode({ ...obj, [kind]: {
+    ...obj[kind], sdp: obj[kind].sdp.replace(/^a=(?:candidate:[^\r\n]*|end-of-candidates)(?:\r?\n|$)/gm, ''),
+  } });
+  const applyOffer = async (code) => {
+    await answerer.locator('#manualOfferCode').fill(code);
+    await answerer.locator('#manualApplyOfferBtn').click();
+  };
+  const applyAnswer = async (code) => {
+    await offerer.locator('#manualAnswerCode').fill(code);
+    await offerer.locator('#manualApplyAnswerBtn').click();
+  };
+  try {
+    await holdGathering(offerer, 'empty');
+    await offerer.locator('#manualGenOfferBtn').click();
+    const failedOfferId = await reachDeadline(offerer);
+    await assertNoCode(offerer, 'Offer');
+    assert(!pcIsAlive(await nativePcState(pair.offerer, failedOfferId)), 'candidate-free invite leaked its native PC');
+
+    await holdGathering(offerer, null);
+    const offer = await waitForOffer(pair.offerer);
+    const emptyOffer = await withoutCandidates(await decodeManualCode(offer), 'offer');
+    await applyOffer(emptyOffer);
+    await assertNoCode(answerer, 'Answer');
+    assert(await answerer.evaluate(() => window.__manualHarness.peerConnections.length) === 0,
+      'received candidate-free invite opened a native PC');
+
+    await holdGathering(answerer, 'active-only');
+    await applyOffer(offer);
+    const failedAnswerId = await reachDeadline(answerer);
+    await assertNoCode(answerer, 'Answer');
+    assert(!pcIsAlive(await nativePcState(pair.answerer, failedAnswerId)), 'candidate-free answer leaked its native PC');
+
+    // The failed answer did not consume this invite. A partial snapshot with
+    // native host candidates can still connect, even after a delayed handoff.
+    await holdGathering(answerer, 'partial');
+    await applyOffer(offer);
+    const answerId = await reachDeadline(answerer);
+    await answerer.waitForFunction(() => /partial candidates|部分候选/i.test(document.getElementById('manualAnswerHint').textContent));
+    const answer = await answerer.locator('#manualAnswerCode').inputValue();
+    const decoded = await decodeManualCode(answer);
+    assert(/^a=candidate:\S+ 1 udp /im.test(decoded.answer.sdp), 'partial answer omitted the native UDP candidates');
+    await assertPublishedAnswerSurvives(pair, answer, answerId);
+
+    const pendingOfferId = await offerer.evaluate(() => window.__manualHarness.peerConnections.at(-1).id);
+    await applyAnswer(await withoutCandidates(decoded, 'answer'));
+    await offerer.waitForFunction(() => /no usable ICE candidates|没有可用的 ICE 候选/i.test(document.getElementById('manualOfferHint').textContent));
+    assert((await nativePcState(pair.offerer, pendingOfferId))?.signalingState === 'have-local-offer',
+      'received candidate-free answer consumed the native pending invite');
+    assert(await offerer.locator('#manualOfferCode').inputValue() === offer,
+      'received candidate-free answer cleared the invite code');
+    await applyAnswer(answer);
+    for (const page of [offerer, answerer]) {
+      await page.waitForFunction(() => document.getElementById('globalStatusPill').classList.contains('live'));
+    }
+    await offerer.locator('#chatInput').fill('late partial handoff');
+    await offerer.locator('#chatSendBtn').click();
+    await answerer.locator('#chatList .chat-text').getByText('late partial handoff', { exact: true }).waitFor();
+
+    // Delay the next room fingerprint without changing its result. The old
+    // apply click must not restore a mismatch error after Reset clears it.
+    await offerer.evaluate(() => {
+      const subtle = crypto.subtle;
+      const digest = subtle.digest;
+      const gate = Promise.withResolvers();
+      const fault = window.__manualHarness.fingerprintFault = { ready: false, release: gate.resolve };
+      subtle.digest = async function (algorithm, input) {
+        if (algorithm !== 'SHA-1') return digest.call(this, algorithm, input);
+        subtle.digest = digest;
+        const result = await digest.call(this, algorithm, input);
+        fault.ready = true;
+        await gate.promise;
+        return result;
+      };
+    });
+    await applyAnswer(answer);
+    await offerer.waitForFunction(() => window.__manualHarness.fingerprintFault.ready);
+    await offerer.locator('#manualResetBtn').click();
+    await offerer.evaluate(async () => {
+      window.__manualHarness.fingerprintFault.release();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    assert(!(await offerer.locator('#manualOfferHint').textContent()).trim(), 'reset exchange displayed a stale answer error');
+    assert((await nativePcState(pair.offerer, pendingOfferId))?.connectionState === 'connected',
+      'reset disrupted the established partial-ICE session');
+    await assertNetworkIsolation();
+    console.log('[ice] PASS unusable snapshots, retries, late partial handoff, and stale reset');
+  } finally {
+    await closePair(pair);
+  }
+}
+
 let ok = false;
 let browser = null;
 let pairForFailure = null;
@@ -345,6 +482,8 @@ try {
   browser = await chromium.launch(launchOpts);
   browsers.push(browser);
 
+  await manualIceAvailability(baseUrl, localOrigin);
+  if (!process.argv.includes('--ice-only')) {
   // Stalled exchange: answer has been published for >15 virtual seconds before
   // the existing copy click. The same native PC must remain live until then.
   pairForFailure = await prepareStalledPair(baseUrl, localOrigin, `manual-stall-${TOKEN}`);
@@ -529,13 +668,14 @@ try {
   // complete the handshake afterwards.
   {
     const decoded = await decodeManualCode(answer);
-    const invalid = await encodeManualCode({ ...decoded, answer: { ...decoded.answer, sdp: 'not-a-valid-sdp\r\n' } });
+    const candidate = decoded.answer.sdp.match(/^a=candidate:\S+ 1 udp [^\r\n]*/im)?.[0];
+    assert(candidate, 'valid answer had no real UDP candidate');
+    const invalid = await encodeManualCode({ ...decoded, answer: { ...decoded.answer, sdp: `not-a-valid-sdp\r\n${candidate}\r\n` } });
     await success.offerer.page.locator('#manualAnswerCode').fill(invalid);
     await success.offerer.page.locator('#manualApplyAnswerBtn').click();
-    await success.offerer.page.waitForFunction(() => {
-      const hint = document.querySelector('#manualOfferHint')?.textContent?.trim() || '';
-      return hint.length > 0 ? hint : null;
-    }, undefined, { timeout: 15000 });
+    await success.offerer.page.waitForFunction(() =>
+      /^(?:Parse failed:|解析失败：)/.test(document.querySelector('#manualOfferHint')?.textContent || ''),
+    undefined, { timeout: 15000 });
     const afterReject = await success.offerer.page.evaluate((id) => {
       const pc = window.__manualHarness?.peerConnections.find((record) => record.id === id)?.pc;
       const count = (document.getElementById('peerCountLabel')?.textContent || '').match(/\d+/);
@@ -600,9 +740,9 @@ try {
   }
   await assertNetworkIsolation();
   await closePair(success);
-
-  ok = true;
   console.log('[result] PASS manual handoff watchdog, transport edges, clipboard fallback, reset/leave, and host-only chat');
+  }
+  ok = true;
 } catch (error) {
   console.error('FAIL manual handoff:', error && (error.stack || error.message || error));
   process.exitCode = 1;

@@ -2900,6 +2900,17 @@ export async function runCtrlLivenessRegression() {
     if (globalSweep) assert(h.statsCalls() === 1, 'D03 hung stats blocked or restarted the poll');
     cases++;
   }
+  // A successfully answered probe must not disable silent-death detection.
+  // With ticks running normally the 12s grace still starts at the last pong.
+  {
+    const h = fixture(), a = h.add('a', { pong: false }); h.donor();
+    h.f.startStatsLoop(); await h.advance(4000);
+    await a.dcCtrl.onmessage({ data: '{"type":"dc-pong"}' });
+    await h.advance(12000);
+    assert(h.state.peers.get('a') === a, 'D03 last real pong expired at the grace boundary');
+    await h.advance(1000); await h.assertFailedOver(17000);
+    cases++;
+  }
   // A transiently absent, previously-open ctrl must not inherit the global
   // never-open deadline. It recovers before its next heartbeat observes it.
   {
@@ -2967,8 +2978,67 @@ export async function runCtrlLivenessRegression() {
     singleCleanup: true, rebindPreserved: true, manualHandoffPreserved: true, hungStatsIndependent: true };
 }
 
+// Skip local timer ticks after a real pong, with a partially delivered file.
+// A reconnect cannot repair this transfer: it must finish on the original pair.
+async function checkSuspendedSender() {
+  const { createChatHarness, enter } = await import('./chat-harness.mjs');
+  const harness = createChatHarness();
+  try {
+    const { relayUrl, baseUrl } = await harness.setup();
+    const [{ page: sender }, { page: receiver }] = await Promise.all([
+      harness.createPage(relayUrl), harness.createPage(relayUrl),
+    ]);
+    await sender.clock.install();
+    await sender.addInitScript(() => {
+      const send = RTCDataChannel.prototype.send;
+      RTCDataChannel.prototype.send = function (data) {
+        if (this.label === 'ctrl' && !window.probeCtrl) {
+          window.probeCtrl = this;
+          this.addEventListener('message', ({ data }) => {
+            if (typeof data === 'string' && JSON.parse(data).type === 'dc-pong') window.probeAnsweredAt = Date.now();
+          });
+        }
+        if (this === window.probeCtrl && JSON.parse(data).type === 'dc-ping') window.probeAnsweredAt = 0;
+        return send.call(this, data);
+      };
+    });
+    const url = `${baseUrl}?embed=1#file=heartbeat-${randomBytes(6).toString('hex')}&signal=nostr`;
+    await Promise.all([sender, receiver].map((page) => enter(page, url)));
+    await waitNumber(sender, '#fileChannelStatus', 4, 'four file lanes');
+    await sender.evaluate(() => {
+      const gate = Promise.withResolvers();
+      window.releaseReads = gate.resolve;
+      const slice = File.prototype.slice;
+      File.prototype.slice = function (start, ...args) {
+        const part = slice.call(this, start, ...args);
+        if (start >= 28 * 65536) {
+          const read = part.arrayBuffer.bind(part);
+          part.arrayBuffer = async () => { await gate.promise; return read(); };
+        }
+        return part;
+      };
+    });
+    const name = 'suspended.bin', buffer = randomBytes(3 * 1024 * 1024 + 54321);
+    await sender.setInputFiles('#fileInput', { name, mimeType: 'application/octet-stream', buffer });
+    const row = receiver.locator('.transfer-item', { hasText: name });
+    await row.locator('[data-bytes]').filter({ hasText: '1.75' }).waitFor({ state: 'attached' });
+    await sender.waitForFunction(() => Date.now() - window.probeAnsweredAt < 1000);
+    await sender.clock.fastForward(13000);
+    assert(await sender.evaluate(() => window.probeCtrl.readyState === 'open'), 'D03 resumed sender dropped healthy ctrl');
+    await sender.evaluate(() => window.releaseReads());
+    await openRoomDetails(receiver);
+    const [download] = await Promise.all([receiver.waitForEvent('download'), row.locator('[data-dl]').click()]);
+    const bytes = await readFile(await download.path());
+    assert(bytes.length === buffer.length && sha256(bytes) === sha256(buffer), 'D03 resumed file size/hash mismatch');
+    return { resumedBytes: bytes.length, hashMatch: true };
+  } finally {
+    await harness.teardown();
+  }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href && process.argv.includes('--d03')) {
   console.log(JSON.stringify(await runCtrlLivenessRegression()));
+  console.log(JSON.stringify(await checkSuspendedSender()));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href && process.argv.includes('--r11')) {

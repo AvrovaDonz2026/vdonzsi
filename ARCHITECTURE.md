@@ -250,7 +250,8 @@ sequenceDiagram
 
 ### 4.3 手动码
 
-- 不连接任何信令服务器。用真实 `localDescription` 生成 offer/answer（ICE 等待最长 12 秒，超时标记为「部分候选」而非谎称完整），经 `deflate-raw` 压缩后封装为 `VD1:` 文本码（版本 + 标志 + CRC32 + Base64），含房间指纹、双方 peerId 与 `offerId`；压缩前后载荷上限 128 KiB。解码端先查前缀、base64 长度、magic/版本、CRC 与解压后大小，再用 fatal UTF-8 解析 JSON 并校验 `v === 1`。
+- 不连接任何信令服务器。用真实 `localDescription` 生成 offer/answer，ICE 等待最长 12 秒。只发布或应用含可用 ICE 目的地址的 SDP（仅有主动发起连接的 TCP 候选不算）；收集超时但已有可用地址时标记「部分候选」。本地没有可用地址时关闭本次连接、不发码，提示重试；应答方可以重新应用原邀请。重置会取消未完成的收集。
+- SDP 经 `deflate-raw` 压缩后封装为 `VD1:` 文本码（版本 + 标志 + CRC32 + Base64），含房间指纹、双方 peerId 与 `offerId`；压缩前后载荷上限 128 KiB。解码端先查前缀、base64 长度、magic/版本、CRC 与解压后大小，再用 fatal UTF-8 解析 JSON 并校验 `v === 1`。
 - 一次只保留一个未决邀请（新邀请替换并关闭旧的）；贴错房间、贴错目标、重复应用、损坏或超限都会明确报错并保留原邀请。损坏与超限是不同反馈：CRC 不符、base64 余数/字母表错误、CRC 有效但 deflate 无法解压等畸形码归为「已损坏」，提示对方重发；只有真正超过编码或解压后上限时才显示「码超出大小上限」，不会把畸形码误报为过大。生成应答码、显示二维码和手动选中文本都不启动计时。应答方仅在点「复制应答码」时启动 15 秒看门狗；发起方在成功应用应答码后启动同一个看门狗。双方无需依赖复制按钮就能直连。控制通道打开或会话被清理时取消该定时器。控制通道首次打开前，ICE 或连接状态变成 `failed` / `disconnected` 时，双方都取消本轮计时、不回收会话；终态 `closed` 仍回收。同一计时期间重复点复制不会延长时限；超时回收后再次复制不能恢复，需要重新走一次邀请/应答流程。
 - 装得下（≤2953 字节）时用 `signalQrDataUrl` 在本地生成二维码（纠错级别 L，4 倍模块、4 模块边距），纯文本与二维码等价。码体积随候选数量变化，不承诺固定长度。
 - QR 与文本通过带外信道传递 SDP，初始连接仍需可用的直连路径。手动模式已连通的共同成员可提供桥接，无 TURN 时仍不保证所有网络可达。
@@ -294,14 +295,14 @@ sequenceDiagram
 ## 5. Peer 与会话模型
 
 - **一对端一会话**。`mediaPc` 承载音视频与一条 `ctrl` JSON 控制通道。设备自报、画质请求、文件元信息、文件通道协商、聊天和语音协商都走这条通道。`filePc` 独立承载文件。语音按需在每个成员对上建立独立的音频连接。这些连接的 ICE 服务器相同。
-- **ICE 服务器（全部路径共用）**。三条公共 STUN：`stun.l.google.com:19302`、`stun1.l.google.com:19302`、`stun.cloudflare.com:3478`。**没有 TURN**。媒体 PC 的 `iceCandidatePoolSize` 为 4；`filePc` 与语音 PC 的池大小为 0。`filePc` 在设置远端描述前经 ctrl 逐条转发候选；语音连接同样经对应成员的 `ctrl` 通道交换协商信息。预挖 4 个候选只是媒体 PC 的冷启动优化，不带来中继能力。
+- **ICE 服务器（全部路径共用）**。三条公共 STUN：`stun.l.google.com:19302`、`stun1.l.google.com:19302`、`stun.cloudflare.com:3478`。**没有 TURN**。常规信令的媒体 PC 使用 `iceCandidatePoolSize: 4` 加快冷启动；手动码的邀请与应答按本次交换收集，不预分配候选。`filePc` 与语音 PC 的池大小同为 0。`filePc` 在设置远端描述前经 ctrl 逐条转发候选；语音连接同样经对应成员的 `ctrl` 通道交换协商信息。
 - **传输加密**。媒体 PC、每对端的文件 PC 与语音 PC 都使用 `PC_SECURITY_OPTIONS` 构造，选项包含最大捆绑与严格复用策略。应用不限制候选类型。WebRTC 没有明文模式。媒体恒为 DTLS-SRTP。数据通道恒为建立在 DTLS 之上的 SCTP。DTLS 握手不成功就没有任何媒体、聊天、语音或文件字节流动。这只保证被动窃听下的机密性。它不保证对端身份。身份边界见第 9 节。
 
 ### 5.1 连接构成
 
 | 连接 | 建立者 | 承载 | 候选池 | 备注 |
 | --- | --- | --- | --- | --- |
-| `mediaPc` | 信令 offer 的发起方；手动码由邀请方 | 音视频 + 一条 `ctrl` DataChannel | 4 | 加密路径预建 sendrecv 槽位；旧 Tracker SDP 在 ctrl 打开后按需 `renegotiate-*`。 |
+| `mediaPc` | 信令 offer 的发起方；手动码由邀请方 | 音视频 + 一条 `ctrl` DataChannel | 常规 4，手动 0 | 加密路径预建 sendrecv 槽位；旧 Tracker SDP 在 ctrl 打开后按需 `renegotiate-*`。 |
 | `filePc` | ctrl 就绪后 peerId 较大的一方 | 4 条有序二进制 DataChannel（`file-0`…`file-3`） | 0 | 协商经 ctrl 的 `file-pc-offer` / `file-pc-answer` / `file-pc-ice`；候选排队上限 64。 |
 | `voicePc` | 双方都加入语音后由 peerId 较小的一方 | 单向/双向音频 | 0 | 协商经 ctrl 的 `voice-offer` / `voice-answer`；使用完整 SDP。 |
 
@@ -348,7 +349,7 @@ sequenceDiagram
 | 常量 | 值 | 作用 |
 | --- | --- | --- |
 | `ICE_GATHER_TIMEOUT_MS` | 2,800 ms | 常规 SDP 等待候选收集的兜底。 |
-| `MANUAL_ICE_GATHER_TIMEOUT_MS` | 12,000 ms | 手动码生成时等待候选，超时标记部分候选。 |
+| `MANUAL_ICE_GATHER_TIMEOUT_MS` | 12,000 ms | 手动码等待候选；超时有可用地址则标记部分候选，否则不发码。 |
 | `P2P_CONNECT_TIMEOUT_MS` | 15,000 ms | 绑定后的 ICE/握手看门狗；手动码由交接动作启动。 |
 | `ICE_DISCONNECT_GRACE_MS` | 12,000 ms | 持续 `disconnected`/`failed` 的回收宽限。 |
 | `CTRL_PING_INTERVAL_MS` | 4,000 ms | ctrl 心跳间隔。 |
@@ -365,7 +366,7 @@ sequenceDiagram
 - **失败判定时限（互不冒充）**：
   - 寻址发现提示：进入房间约 20 秒仍未发现对端时，按路径给出原因（无在线节点 / 无同房间对端），并继续寻址（连同节点重连退避）。
   - 建连超时：常规信令在绑定会话时开始 15 秒 ICE 看门狗，ICE `failed` 也会报告失败。手动码按上文的交接动作开始 15 秒计时，以控制通道打开为准；未开始计时时，控制通道在首次打开前关闭不会回收会话；计时期间提前关闭控制通道会报告失败。失败时，若房内还有已连对端，只提示并清理这条会话，其余不受影响；否则弹出诊断浮层（ICE/信令状态 + 本地候选类型如 `host`/`srflx`）。
-  - 对端无通知死亡（如直接杀进程、断电）的回收：同一 12 秒断连宽限期内，ICE 连接状态机或 `connectionState` 状态机只要有一个持续处于 `disconnected`/`failed`，或 `ctrl` 通道关闭而传输尚未判死，就按同一宽限期升级为失败并回收该会话（两条状态机可能不一致，任一条报出即可）。控制通道另有有界心跳兜底：每约 4 秒发送一个极小 `dc-ping`，对端仅回 `dc-pong`；约 12 秒（≈两轮未获 pong）无回音即按同一失败路径回收——进程被直接杀死而不产生任何状态回调时也能在宽限期内检出。心跳计时器可能因会话重绑流失，统计循环（约 1 秒一跳、直接遍历当前对端表）是存活判定的最终权威：pong 超时、心跳计时器缺失（就地补装）与「已连接但通道在绑定期后仍不可用」三种情形都在这里收敛判定。
+  - 对端无通知死亡（如直接杀进程、断电）的回收：ICE 或 `connectionState` 持续断开 12 秒即回收；已建立的 `ctrl` 通道意外关闭则直接清理。即便没有状态回调，控制通道也每约 4 秒发送 `dc-ping`，对端仅回 `dc-pong`。正常调度时，从上次回复（首次探测前没有回复时从首次探测）起超过 12 秒未获回复即回收。若上轮已获回复而本页暂停调度，恢复后先探测，不把没能发出探测的额外停顿算作对端失联；已有未回复的探测不会因后续发送延长截止时间。统计循环每约 1 秒独立检查超时、补装丢失的心跳计时器，并回收超过初始绑定时限还未打开控制通道的常规会话。
   - 已建立连接意外失败后的补发现：同房间的故障合并为一次延迟 600–1000 ms 的补发，复用可用的 MQTT/Nostr hello 或当前 Tracker announce；已有新绑定或待处理 offer 的成员跳过。清除丢失成员的 hello 接收去重，仍缺失时在 15.5 秒后最多补一次。正常状态无额外轮询；手动码、正常退出及普通清理不触发。停止信令时取消全部恢复定时器，异步发送仍受运行身份和房间守卫约束。健康成员之间的连接不重建。
 - **连接预算**：本机最多持有 16 个基础 PeerConnection；Tracker 预生成和待应答的连接、加密信令及手动码待完成的连接都占位，因此不是「保证 17 人入房」。每位已接入的对端另可有一条文件连接和一条语音连接。`filePc` 在设置远端描述前最多排队 64 个候选；Trickle 加密信令同样以 64 个累计候选为上限。
 - **离开/切房**：先通知旧对端，并立即从本机成员表和界面移除旧会话，清空排队发送、临时下载链接和房间状态。旧连接仅为已排队的网络数据保留有限的排空时间；之后关闭，不等它排空才允许进入新房间。延迟回调不能更新新房间，连同名对端也不会被旧会话的清理误删。
@@ -730,7 +731,7 @@ Cookie 只用于旧版聊天记录的一次性迁移：进房时读取本房间�
 | `npm run test:bridge` | `tests/peer-bridge.e2e.mjs` | Chromium | PR/push | 阻断一对成员的直连后，经共同成员传递聊天、回执、文件和媒体，检查桥接离开与替代路径、房间隔离及输入边界。 |
 | `npm run test:tombstone` | `tests/chat-tombstone.e2e.mjs` | Chromium | 每次 CI | 本机删除/清空不被回放复活、零期限迁移、超过 200 条淘汰时不释放仍在进行的实时附件传输。 |
 | `npm run test:ordering` | `tests/chat-ordering.e2e.mjs` | Chromium | 每次 CI | O1–O20 选定的有限确定性竞态（ctrl 与文件通道的合法跨通道类；含同 aid 实时先完成与实时未完成时历史后到的去重类、accept 阶段中止、finalize 后 abort 先于 done-ack、历史与实时元信息的先后、当前无 fa1 的旧路径分支、能力未知时拉取历史并释放被扣住的 file-pc-answer（O19）、回放已结束后迟到的 file-pc-answer 不产生陈旧历史元信息/accept/done-ack 也不复活已清空卡片（O19b）、旧捐赠者进行中数据与另一路回放的重叠）。 |
-| `npm run test:manual` | `tests/manual-handoff.e2e.mjs` | Chromium | 每次 CI | 手动码交接计时、错房/损坏拒绝；被拒绝的应答码保留邀请，重试成功后远端画面帧持续推进；CRC 有效但解压失败的码归为损坏而不是超限，LF 换行的 SDP 也能应用。 |
+| `npm run test:manual` | `tests/manual-handoff.e2e.mjs` | Chromium | 每次 CI | 无可用候选时拒绝发码或应用、重置取消收集、部分候选延迟交接后可聊天；手动码交接计时、错房/损坏拒绝；被拒绝的应答码保留邀请，重试成功后远端画面帧持续推进；CRC 有效但解压失败的码归为损坏而不是超限，LF 换行的 SDP 也能应用。 |
 | `npm run test:storage` | `tests/storage.e2e.mjs` | Chromium + Firefox | PR/push（安装 Firefox 后） | 过期清理、旧条目、超限修剪、跨标签页、迁移下载；加载期合并与 pagehide 写入、v4 附件往返/旧行/篡改拒绝；加载状态在多语言切换后重译、加载期间清空不复活旧快照、versionchange 后并发写入重新打开连接。 |
 | `npm run test:signaling-media` | `tests/signaling-media.e2e.mjs` | Chromium | PR/push | 本地 ws MQTT 发现、CSP 下原生定时器发送真实 PINGREQ、Nostr 资格筛选与去重、画质请求、独立语音 PC、SUBACK 失败恢复；应用已保存节点后已建立对端的工作继续，其中一次真实分片读取在 Apply 期间被暂停、释放后按 SHA-256 校验完整字节；随后离开仍被清理；还覆盖采集取消与并发、语音重连关闭过期 PC、旧 Tracker 同时重协商时的礼貌回滚、纯点文件名本地拒绝。 |
 | `npm run test:receipts` | `tests/chat-receipts.e2e.mjs`、`tests/receipt-reconnect.e2e.mjs`、`tests/offline-read.e2e.mjs` | Chromium | PR/push | 分别扣住并释放送达、已读回执，验证状态、已读名单、双向发送、刷新恢复、回执丢失和断线期间阅读后的定向补发；对端气泡与离线发送无标记。 |
@@ -741,7 +742,7 @@ Cookie 只用于旧版聊天记录的一次性迁移：进房时读取本房间�
 | `npm run test:identity` | `tests/identity.e2e.mjs` | Chromium | 本地可跑，未接入 CI | 每浏览器稳定 UUID（刷新/换房复用）、同显示名不同 UUID、瓦片/成员标题同时显示名称与短 UUID、聊天发送者与引用只显示人类名称；晚加入者获得名称/UUID 映射。 |
 | `npm run test:ui` | `tests/ui.e2e.mjs` | Chromium | PR/push | 界面/无障碍回归：双主题对比度、布局换行、键盘焦点、触控目标、OBS 纯净 HUD、主题与语言切换后的按钮名称与持久化、退出纯净模式保留路由参数、移动宽度下的控件尺寸与模式网格布局、已保存房间清单的持久化/重开/切换/移除/校验。 |
 | `npm run test:unit` | `tests/*.test.mjs` | 无 | 每次 CI | 协议、持久化合并、附件可用性与同步游标。 |
-| `npm run test:regressions` | `tests/static-assets.e2e.mjs`、`tests/deployment-headers.e2e.mjs`、`tests/capture-visibility.e2e.mjs`、`tests/chat.e2e.mjs`、`tests/file-fanout.e2e.mjs` | Chromium | PR/push | 静态资源和 HTTP CSP（同源房间、独立 OBS、跨来源阻断），以及切房期间的采集授权、心跳、附件补取、回放调度与取消、独立语音恢复、文件完成回执。 |
+| `npm run test:regressions` | `tests/static-assets.e2e.mjs`、`tests/deployment-headers.e2e.mjs`、`tests/capture-visibility.e2e.mjs`、`tests/chat.e2e.mjs`、`tests/file-fanout.e2e.mjs` | Chromium | PR/push | 静态资源和 HTTP CSP（同源房间、独立 OBS、跨来源阻断），以及切房期间的采集授权、心跳超时与发送页跳过 13 秒定时器后的文件长度和 SHA-256、附件补取、回放调度与取消、独立语音恢复、文件完成回执。 |
 | 线上冒烟 | `tests/meeting.e2e.mjs` | Chromium | schedule/workflow_dispatch，`VDS_BASE_URL=https://v.donz.si/` | 对已部署页面跑 `meeting.e2e.mjs`（跳过聊天与文件扇出）。 |
 
 - **主测试** `tests/meeting.e2e.mjs` 在回环夹具中运行四个真实浏览器，检查双向媒体、摄像头预览镜像、文件内容、下载前不触发自动保存、通道中断、非法元数据、页面 CSP 与字体请求。普通文件路径还验证文件名中的成对 Unicode 隔离标记（FSI/PDI）被剥离、其余字符保留，且该文件仍可下载、字节摘要一致。Tracker 阶段验证：开启摄像头后，先发布到 Tracker 的待处理 offer 保持有效，一条真实的应答仍能在同一 PC 上接通，且后续视频帧持续前进；摄像头→屏幕→摄像头的切换在同一连接上进行；文件通道中断后的恢复与零字节下载仍然成立。`node meeting.e2e.mjs --tracker-only` 只运行这一阶段。

@@ -366,46 +366,61 @@ async function enterShellRoom(page, baseUrl, role, room, label) {
   return frame;
 }
 
+const pairDiagnostics = (view) => view.evaluate(() => {
+  const candidateCounts = (description) => {
+    const lines = description?.sdp.match(/^a=candidate:[^\r\n]*/gm) || [];
+    return {
+      total: lines.length,
+      udp: lines.filter((line) => /^a=candidate:\S+\s+1\s+udp\s/i.test(line)).length,
+      tcpActive: lines.filter((line) => /\btcptype active\b/i.test(line)).length,
+    };
+  };
+  const hintKind = (id) => {
+    const hint = document.getElementById(id);
+    const text = hint?.textContent;
+    if (!text) return 'empty';
+    if (/no usable ICE candidates|没有可用的 ICE 候选/i.test(text)) return 'no-candidate';
+    if (/partial candidates|部分候选/i.test(text)) return 'partial';
+    // Native parse errors can quote SDP. Log categories, not hint contents.
+    return hint.style.color === 'var(--danger)' ? 'error' : 'ready';
+  };
+  return {
+    hasOffer: !!document.querySelector('#manualOfferCode')?.value,
+    hasAnswer: !!document.querySelector('#manualAnswerCode')?.value,
+    offerHint: hintKind('manualOfferHint'),
+    answerHint: hintKind('manualAnswerHint'),
+    status: document.getElementById('globalStatusText')?.textContent,
+    pcs: (window.__multiroomHarness?.peerConnections || []).map(({ id, pc }) => ({
+      id, gathering: pc.iceGatheringState, ice: pc.iceConnectionState, signaling: pc.signalingState,
+      local: candidateCounts(pc.localDescription), remote: candidateCounts(pc.remoteDescription),
+    })),
+  };
+}).catch(() => ({}));
+
 // Manual pairing between two room views (Frames). offerView generates,
 // answerView applies the offer + publishes the answer, offerView applies
 // it. Both must go live.
 async function pairManual(offerView, answerView, label) {
-  await offerView.locator('#manualGenOfferBtn').click();
-  await offerView.waitForFunction(() => !!document.querySelector('#manualOfferCode')?.value.trim(), undefined, { timeout: 30000 });
-  const offer = await offerView.locator('#manualOfferCode').inputValue();
-  // A re-pairing answer view may still show its PREVIOUS answer in
-  // #manualAnswerCode: the field keeps the last published code until the
-  // next applyOffer overwrites it. Waiting for "non-empty" would read that
-  // stale code and the offer view would reject it as not matching the
-  // current invite, so wait until the code actually changes.
-  const previousAnswer = await answerView.locator('#manualAnswerCode').inputValue().catch(() => '');
-  await answerView.locator('#manualOfferCode').fill(offer);
-  await answerView.locator('#manualApplyOfferBtn').click();
-  await answerView.waitForFunction((previous) => {
-    const now = document.querySelector('#manualAnswerCode')?.value.trim();
-    return !!now && now !== previous;
-  }, previousAnswer, { timeout: 30000 });
-  const answer = await answerView.locator('#manualAnswerCode').inputValue();
-  await offerView.locator('#manualAnswerCode').fill(answer);
-  await offerView.locator('#manualApplyAnswerBtn').click();
-  await waitForLive(offerView, `${label} local`).catch(async (err) => {
-    const hints = await Promise.all([
-      offerView.evaluate(() => ({
-        offer: (document.querySelector('#manualOfferCode')?.value || '').slice(0, 20),
-        answer: (document.querySelector('#manualAnswerCode')?.value || '').slice(0, 20),
-        offerHint: document.querySelector('#manualOfferHint')?.textContent?.trim() || '',
-        answerHint: document.querySelector('#manualAnswerHint')?.textContent?.trim() || '',
-        status: document.getElementById('globalStatusText')?.textContent || '',
-      })).catch(() => ({})),
-      answerView.evaluate(() => ({
-        offerHint: document.querySelector('#manualOfferHint')?.textContent?.trim() || '',
-        answerHint: document.querySelector('#manualAnswerHint')?.textContent?.trim() || '',
-        status: document.getElementById('globalStatusText')?.textContent || '',
-      })).catch(() => ({})),
-    ]);
-    throw new Error(`${err.message} | local=${JSON.stringify(hints[0])} remote=${JSON.stringify(hints[1])}`);
-  });
-  await waitForLive(answerView, `${label} remote`);
+  try {
+    await offerView.locator('#manualGenOfferBtn').click();
+    await offerView.waitForFunction(() => !!document.querySelector('#manualOfferCode')?.value.trim(), undefined, { timeout: 30000 });
+    const offer = await offerView.locator('#manualOfferCode').inputValue();
+    // Wait for this invite's answer, not any leftover value from a prior pair.
+    const previousAnswer = await answerView.locator('#manualAnswerCode').inputValue();
+    await answerView.locator('#manualOfferCode').fill(offer);
+    await answerView.locator('#manualApplyOfferBtn').click();
+    await answerView.waitForFunction((previous) => {
+      const now = document.querySelector('#manualAnswerCode')?.value.trim();
+      return !!now && now !== previous;
+    }, previousAnswer, { timeout: 30000 });
+    const answer = await answerView.locator('#manualAnswerCode').inputValue();
+    await offerView.locator('#manualAnswerCode').fill(answer);
+    await offerView.locator('#manualApplyAnswerBtn').click();
+    await Promise.all([waitForLive(offerView, `${label} local`), waitForLive(answerView, `${label} remote`)]);
+  } catch (err) {
+    const [local, remote] = await Promise.all([pairDiagnostics(offerView), pairDiagnostics(answerView)]);
+    throw new Error(`${label}: ${err.message} | local=${JSON.stringify(local)} remote=${JSON.stringify(remote)}`);
+  }
   console.log(`[pair] ${label} live`);
 }
 
@@ -764,22 +779,31 @@ try {
   browsers.push(browser);
 
   const ctxOpts = { permissions: ['camera', 'microphone'], viewport: { width: 1280, height: 900 } };
-  // ONE local page/context (the single tab under test); remotes independent.
-  const localCtx = await browser.newContext(ctxOpts);
-  const remoteACtx = await browser.newContext(ctxOpts);
-  const remoteBCtx = await browser.newContext(ctxOpts);
-  const remoteCCtx = await browser.newContext(ctxOpts);
-  for (const ctx of [localCtx, remoteACtx, remoteBCtx, remoteCCtx]) await tailorContext(ctx, localOrigin);
+  const tailoredContext = async () => {
+    const context = await browser.newContext(ctxOpts);
+    await tailorContext(context, localOrigin);
+    return context;
+  };
+  // R05 intentionally leaves a live background frame and a Nostr fixture.
+  // Close both contexts before starting A–C; navigation alone preserves
+  // hidden room frames, context-level routes, and init scripts.
+  const r05LocalCtx = await tailoredContext();
+  const r05RemoteCtx = await tailoredContext();
+  const r05Local = await r05LocalCtx.newPage();
+  const r05Remote = await r05RemoteCtx.newPage();
+  diagPages.push(['R05 local', r05Local], ['R05 remote', r05Remote]);
+  await runR05(r05Local, r05Remote, baseUrl);
+  await Promise.all([r05LocalCtx.close(), r05RemoteCtx.close()]);
+  diagPages.length = 0;
 
-  const local = await localCtx.newPage();
-  const remoteA = await remoteACtx.newPage();
-  const remoteB = await remoteBCtx.newPage();
-  const remoteC = await remoteCCtx.newPage();
+  if (!process.argv.includes('--r05')) {
+  // ONE local page/context (the single tab under test); remotes independent.
+  const [localCtx, remoteACtx, remoteBCtx, remoteCCtx] = await Promise.all(
+    Array.from({ length: 4 }, tailoredContext));
+  const [local, remoteA, remoteB, remoteC] = await Promise.all(
+    [localCtx, remoteACtx, remoteBCtx, remoteCCtx].map((ctx) => ctx.newPage()));
   diagPages.push(['local', local], ['remoteA-shell', remoteA], ['remoteB-shell', remoteB], ['remoteC-shell', remoteC]);
   assert(localCtx.pages().length === 1, 'local tab must be a single page');
-
-  await runR05(local, remoteA, baseUrl);
-  if (!process.argv.includes('--r05')) {
   // Seed the saved list so all three rooms are sidebar-addressable:
   // A/B are #file conversation rooms, C is a #push meeting room (step 7).
   await local.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });

@@ -303,9 +303,15 @@ function vdsInstrument({ local, selfIp, ipByUfrag } = {}) {
         if (!dc || dc.__vdsTraced) return;
         dc.__vdsTraced = true;
         try { V.dataChannels.push(dc); } catch {}
+        if (dc.label === 'ctrl') {
+          dc.__vdsHeartbeat = { pings: 0, pongs: 0, aborts: 0, closedAt: null };
+          dc.addEventListener('close', () => { dc.__vdsHeartbeat.closedAt = Date.now(); });
+        }
         dc.addEventListener('message', (ev) => {
           try {
-            if (typeof ev.data !== 'string' || !ev.data.includes('file-pc-ice')) return;
+            if (typeof ev.data !== 'string') return;
+            if (dc.__vdsHeartbeat && ev.data.includes('dc-pong') && JSON.parse(ev.data).type === 'dc-pong') dc.__vdsHeartbeat.pongs++;
+            if (!ev.data.includes('file-pc-ice')) return;
             const msg = JSON.parse(ev.data);
             if (!msg || msg.type !== 'file-pc-ice') return;
             V.fileIceReceived++;
@@ -453,6 +459,11 @@ function vdsInstrument({ local, selfIp, ipByUfrag } = {}) {
     RTCDataChannel.prototype.send = function (data) {
       const result = os.call(this, data);
       try {
+        if (this.__vdsHeartbeat && typeof data === 'string' && (data.includes('dc-ping') || data.includes('file-abort'))) {
+          const { type } = JSON.parse(data);
+          if (type === 'dc-ping') this.__vdsHeartbeat.pings++;
+          if (type === 'file-abort') this.__vdsHeartbeat.aborts++;
+        }
         if (typeof data === 'string' && data.includes('file-pc-ice')) {
           const msg = JSON.parse(data);
           if (msg && msg.type === 'file-pc-ice' && msg.candidate) {
@@ -911,9 +922,8 @@ async function stage1Snapshot(p) {
     }), 5000);
   } catch { return null; }
 }
-// Bounded, sanitized file-PC snapshot for stage3 lane-timeout failures:
-// file PCs only (stage1Snapshot kind classification; __vds.pcs carries no
-// peer identity), per-PC states/descriptions/candidates and file-* channel
+// Bounded, sanitized snapshot for stage3 lane and delivery failures:
+// ctrl heartbeat counters, file-PC states/descriptions/candidates and file-* channel
 // stats. Types/states/counts only — never SDP, addresses, or peer IDs. Never throws.
 async function stage3Snapshot(p) {
   const withTimeout = (promise, ms) => Promise.race([
@@ -999,11 +1009,16 @@ async function stage3Snapshot(p) {
           recvCandHashes.push((x >>> 0).toString(16));
         }
       } catch {}
-      return { badgeText, pcs, fileIceReceived: (window.__vds && window.__vds.fileIceReceived) || 0, recvCandHashes: recvCandHashes.slice(0, 32) };
+      const ctrl = window.__vds.dataChannels.filter((dc) => dc.__vdsHeartbeat).slice(-8).map((dc) => {
+        const { pings, pongs, aborts, closedAt } = dc.__vdsHeartbeat;
+        return { state: dc.readyState, pings, pongs, aborts, closedAgoMs: closedAt && Date.now() - closedAt };
+      });
+      return { badgeText, pcs, ctrl, fileIceReceived: (window.__vds && window.__vds.fileIceReceived) || 0, recvCandHashes: recvCandHashes.slice(0, 32) };
     }), 5000);
     if (!snap) return null;
     return {
       badgeText: snap.badgeText == null ? null : sanitize(snap.badgeText),
+      ctrl: snap.ctrl,
       fileIceReceived: typeof snap.fileIceReceived === 'number' ? snap.fileIceReceived : 0,
       recvCandHashes: (snap.recvCandHashes || []).slice(0, 32).map((h) => sanitize(String(h))),
       pcs: (snap.pcs || []).map((pc) => ({
@@ -1979,7 +1994,8 @@ try {
     const missingDeliveries = deliveries.filter((d) => !d.readyAt);
     const missing = missingDeliveries.map((d) => d.key + '->P' + (d.recipientIdx + 1));
     if (missing.length) {
-      const diag = { atMs: elapsed(), missing, badges: badgeCounts, deliveries: [] };
+      const diag = { atMs: elapsed(), missing, badges: await Promise.all(parts.map(badgeCount)),
+        stage3Snapshot: await Promise.all(parts.map(stage3Snapshot)), deliveries: [] };
       for (const d of missingDeliveries) {
         const senderIdx = d.key === 'A' ? 0 : 1;
         let row = null; let rowError = null;

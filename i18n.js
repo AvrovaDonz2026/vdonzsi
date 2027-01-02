@@ -223,6 +223,8 @@
       'manual.error.version': '版本不匹配',
       'manual.error.toolarge': '码超出大小上限',
       'manual.error.invalid': '码内容无效',
+      'manual.error.ice.local': '没有可用的 ICE 候选，未生成交换码。请检查网络连接后重试。',
+      'manual.error.ice.remote': '此交换码没有可用的 ICE 候选，请让对方重新生成。',
       'manual.error.parse': '解析失败：{msg}',
       'manual.error.gen': '生成邀请码失败：{msg}',
       // Telemetry
@@ -741,6 +743,8 @@
       'manual.error.version': 'Version mismatch',
       'manual.error.toolarge': 'The code exceeds the size limit',
       'manual.error.invalid': 'Invalid code content',
+      'manual.error.ice.local': 'No usable ICE candidates were found, so no code was generated. Check your network and try again.',
+      'manual.error.ice.remote': 'This code has no usable ICE candidates. Ask the other person to generate a new code.',
       'manual.error.parse': 'Parse failed: {msg}',
       'manual.error.gen': 'Failed to generate invite: {msg}',
       // Telemetry
