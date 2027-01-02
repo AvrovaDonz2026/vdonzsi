@@ -2128,7 +2128,7 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
     const ivs = [await seedLegacyRoom(roomL1, markerL1, true), await seedLegacyRoom(roomL2, markerL2, false)];
     // Observe only the two legitimate fixture chunks. The room entry has
     // its own IV and decrypts normally; no keys or plaintext are captured.
-    await p3.page.addInitScript((ivs) => {
+    const legacyProbe = await p3.page.addInitScript((ivs) => {
       const decrypt = SubtleCrypto.prototype.decrypt;
       const counts = window.__legacyFileDecrypts = Object.fromEntries(ivs.map((iv) => [iv, 0]));
       SubtleCrypto.prototype.decrypt = function (algorithm, ...rest) {
@@ -2241,6 +2241,9 @@ export async function runChatScenario({ parts, baseUrl } = {}) {
       assert(migrated.side && migrated.side > Date.now() + 40 * 3600 * 1000, `${marker}: migration did not write a 48h-future sidecar`);
       assert(migrated.expiresAt && migrated.expiresAt > Date.now() + 40 * 3600 * 1000, `${marker}: migration did not write a 48h-future encrypted deadline`);
     }
+    // Fanout reuses P3 via about:blank, which has no secure-context APIs.
+    // Do not install the migration observer on any subsequent documents.
+    await legacyProbe.dispose();
     // The restored file and the evicted placeholder are not live receives:
     // even with 512 MiB declared on that card, another small file fits.
     const evicted = p3.page.locator('#chatList .chat-msg', { hasText: 'evicted.bin' });

@@ -605,7 +605,10 @@ async function createParticipant(idx, targetKey) {
       try { localStorage.setItem('v_donz_si_trackers_v2', JSON.stringify([url])); } catch {}
     }, relayUrl);
   }
-  const p = { idx, label: 'P' + idx, browser, context, page: null, pageErrors: [], consoleErrors: [] };
+  // Tracker and fanout replace browser instances, not their error history.
+  const previous = parts[idx - 1];
+  const p = { idx, label: 'P' + idx, browser, context, page: null,
+    pageErrors: previous?.pageErrors ?? [], consoleErrors: previous?.consoleErrors ?? [] };
   if (targetKey) {
     const tp = await context.newPage();
     await tp.goto(`${fixtureBase}/__target/${targetKey}`, { waitUntil: 'load', timeout: 20000 });
@@ -2433,6 +2436,8 @@ try {
   }
   } // end full meeting flow (else branch)
 
+  const errored = parts.filter((p) => p.pageErrors.length).map((p) => p.label);
+  if (errored.length) throw new Error(`Uncaught browser errors on ${errored.join(', ')}; see pageErrors`);
   success = true;
   evidence.verdict = 'PASS';
   log('done', doneLabel + ' (' + evidence.mode + ')');

@@ -40,6 +40,7 @@ jobs:
           VDS_EVIDENCE_PATH: ${{ runner.temp }}/vds-evidence.json
       - name: Upload evidence
         if: ${{ always() }}
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: vds-evidence-${{ github.run_id }}
