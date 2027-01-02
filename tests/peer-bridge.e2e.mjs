@@ -8,6 +8,8 @@
 // Run all groups:   npm run test:bridge      (node peer-bridge.e2e.mjs)
 // One small group:  node peer-bridge.e2e.mjs core|recovery|isolation|direct
 import { createHash, randomBytes } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { runInNewContext } from 'node:vm';
 import { createChatHarness, enter, send, sleep, waitText } from './chat-harness.mjs';
 import { closeRoomDetails, getLang, labelFor, waitReceipt, assertExactReceipt } from './receipt-harness.mjs';
 import { PeerBridge } from '../peer-bridge.js';
@@ -1293,6 +1295,59 @@ async function groupDirect() {
   }
 }
 
+// A real bridge handshake can race direct DTLS becoming connected before SCTP
+// exposes ctrl. Exercise both endpoints' arbitration with the app's callbacks.
+async function groupDirectRace() {
+  const source = await readFile(new URL('../app.js', import.meta.url), 'utf8');
+  const lifecycle = ['directPeerOpen', 'syncPeerBridge', 'isPeerSessionEstablished'].map((name) => {
+    const fn = source.match(new RegExp(`^      function ${name}\\(.*?^      }`, 'ms'));
+    assert(fn, `missing peer lifecycle function ${name}`);
+    return fn[0];
+  }).join('\n');
+
+  for (const initiator of [true, false]) {
+    const [self, remote] = initiator ? [UUID.A, UUID.C] : [UUID.C, UUID.A];
+    const via = UUID.B;
+    const routeId = 'br_direct_race';
+    const frames = [];
+    const direct = {
+      pc: { connectionState: 'connecting', close() { this.connectionState = 'closed'; } },
+      dcCtrl: { readyState: 'connecting' },
+    };
+    const neighbor = { dcCtrl: { readyState: 'open', send: (raw) => frames.push(JSON.parse(raw)) } };
+    const state = { peerId: self, mode: 'view', roomEpoch: 1, peers: new Map([[via, neighbor]]) };
+    runInNewContext(`${lifecycle}\nsyncPeerBridge(true);`, {
+      state, PeerBridge, PC_SECURITY_OPTIONS: {}, ICE_SERVERS: [], encodeCtrlFrame: JSON.stringify,
+      RTCPeerConnection: class extends EventTarget {
+        addTransceiver() {}
+        createDataChannel() { return new EventTarget(); }
+        close() {}
+      },
+      bindPeerSession(peerId, pc, dcCtrl, _direction, _negotiated, bridge) {
+        state.peers.get(peerId)?.pc.close();
+        state.peers.set(peerId, { pc, dcCtrl, bridge });
+      },
+    });
+    const bridge = state.peerBridge;
+    try {
+      bridge.handle(via, { type: 'bridge-cap', from: via, neighbors: [remote], reply: 1 });
+      if (initiator) bridge._createEndpointOfferRoute(remote, via, routeId);
+      state.peers.set(remote, direct);
+      direct.pc.connectionState = 'connected';
+      bridge.handle(via, initiator
+        ? { type: 'bridge-route-ready', from: via, routeId, target: remote }
+        : { type: 'bridge-route-invite', from: remote, routeId, via });
+      assert(state.peers.get(remote) === direct && direct.pc.connectionState === 'connected',
+        `${initiator ? 'ready' : 'invite'} replaced the connected direct PC before ctrl opened`);
+      const type = initiator ? 'bridge-route-terminate' : 'bridge-route-reject';
+      const reason = initiator ? 'direct-up' : 'direct';
+      assert(frames.some((msg) => msg.type === type && msg.routeId === routeId && msg.reason === reason),
+        `${type} did not tell the relay to retire the competing route`);
+    } finally { bridge.close(); }
+  }
+  console.log('PASS bridge negotiation cannot displace an established direct PC awaiting ctrl open');
+}
+
 // R13: stable routes restore the per-candidate consecutive-failure budget, but
 // totalAttempts remains bounded. This exercises the real PeerBridge scheduler
 // with one fixed candidate and deterministic endpoint activity.
@@ -1528,7 +1583,7 @@ async function groupFileIsolation() {
   console.log('PASS R14 file-only queue isolation: frame/byte boundaries, drain, explicit failure, rebuild, stale work and whole-route fallback');
 }
 
-const GROUPS = { core: groupCore, recovery: groupRecovery, isolation: groupIsolation, direct: groupDirect, retry: groupRetry, 'file-isolation': groupFileIsolation };
+const GROUPS = { core: groupCore, recovery: groupRecovery, isolation: groupIsolation, direct: groupDirect, 'direct-race': groupDirectRace, retry: groupRetry, 'file-isolation': groupFileIsolation };
 const argv = process.argv.slice(2).map((x) => x.replace(/^--group=/, '')).filter((x) => x !== '--all');
 const selected = argv.length ? argv : Object.keys(GROUPS);
 for (const name of selected) {

@@ -1537,12 +1537,18 @@ import {
       function syncPeerBridge(create = false) {
         if (!state.peerBridge && create && state.mode !== 'home') {
           const epoch = state.roomEpoch;
+          const hasDirect = (peerId) => {
+            const session = state.peers.get(peerId);
+            // A connected PC can precede its ctrl channel's open event. It
+            // already owns the peer slot, but cannot relay control frames yet.
+            return !!session && !session.bridge && isPeerSessionEstablished(session);
+          };
           const bridge = new PeerBridge({
             localId: state.peerId,
             createPeerConnection: () => new RTCPeerConnection({
               ...PC_SECURITY_OPTIONS, iceServers: ICE_SERVERS, iceCandidatePoolSize: 0,
             }),
-            hasDirect: directPeerOpen,
+            hasDirect,
             send: (peerId, frame) => {
               if (state.peerBridge !== bridge || state.roomEpoch !== epoch || !directPeerOpen(peerId)) return false;
               try { state.peers.get(peerId).dcCtrl.send(encodeCtrlFrame(frame, { direct: true })); return true; }
@@ -1551,7 +1557,7 @@ import {
             onPeer: (remoteId, pc, ctrl, info) => {
               pc._bridgeVia = info.via;
               pc._remotePeerId = remoteId;
-              if (state.peerBridge !== bridge || state.roomEpoch !== epoch || directPeerOpen(remoteId)) {
+              if (state.peerBridge !== bridge || state.roomEpoch !== epoch || hasDirect(remoteId)) {
                 pc.close();
                 return;
               }

@@ -655,6 +655,13 @@ export class PeerBridge {
 
   async _endpointStartOffer(route) {
     if (this.closed || route.closed || route.state !== 'requested') return;
+    // The pair can become direct while the relay negotiates the invitation,
+    // before its new ctrl channel has opened and appeared in directOpen.
+    if (this._isDirect(route.remoteId)) {
+      this._dropDiscovery(route.remoteId);
+      this._failEndpointRoute(route, 'direct-up', { notifyVia: true, callOnClose: false });
+      return;
+    }
     let pc;
     try { pc = this.createPeerConnection(); } catch (_) {
       this._failEndpointRoute(route, 'pc-error', { notifyVia: true, callOnClose: false, rediscover: true });

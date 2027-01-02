@@ -314,7 +314,7 @@ sequenceDiagram
 
 端点仍持有真实 `RTCPeerConnection`，逻辑身份保持为远端成员。中间成员为主媒体、文件和语音分别持有两腿原生连接，转发媒体轨道和数据通道，代换各腿 SDP 与候选。文件使用独立二进制通道，聊天校验、回执、文件接受与组装确认继续由最终接收者处理。成员列表与诊断明确标注桥接路径，地址及 RTT 仅描述本地到桥接者这一跳。
 
-路径最多经过一名中间成员，不使用递归转发。路由、候选和发送缓冲均设上限。离房销毁房间内桥接实例，迟到异步回调不得创建新房间的连接。桥接中断会关闭对应会话及进行中的传输，有替代共同成员时重新发现并建立新路径。
+路径最多经过一名中间成员，不使用递归转发。路由、候选和发送缓冲均设上限。已连接的直连 PC 即使控制通道尚未打开，也优先于迟到的桥接邀请和就绪消息；通知中间成员终止竞争路由，不替换直连。现有桥接不会仅因网络恢复而自动升级为直连。离房销毁房间内桥接实例，迟到异步回调不得创建新房间的连接。桥接中断会关闭对应会话及进行中的传输，有替代共同成员时重新发现并建立新路径。
 
 每一跳使用 WebRTC 的 DTLS-SRTP / DTLS-SCTP。桥接者终止两条连接的加密，能够访问转发内容，不能将其称作跨桥接者的端到端加密。两人房间或无法连接任何成员的用户仍无法依靠此机制连通，无 TURN 的边界不变。
 
@@ -742,6 +742,7 @@ Cookie 只用于旧版聊天记录的一次性迁移：进房时读取本房间�
 | `npm run test:identity` | `tests/identity.e2e.mjs` | Chromium | 本地可跑，未接入 CI | 每浏览器稳定 UUID（刷新/换房复用）、同显示名不同 UUID、瓦片/成员标题同时显示名称与短 UUID、聊天发送者与引用只显示人类名称；晚加入者获得名称/UUID 映射。 |
 | `npm run test:ui` | `tests/ui.e2e.mjs` | Chromium | PR/push | 界面/无障碍回归：双主题对比度、布局换行、键盘焦点、触控目标、OBS 纯净 HUD、主题与语言切换后的按钮名称与持久化、退出纯净模式保留路由参数、移动宽度下的控件尺寸与模式网格布局、已保存房间清单的持久化/重开/切换/移除/校验。 |
 | `npm run test:unit` | `tests/*.test.mjs` | 无 | 每次 CI | 协议、持久化合并、附件可用性与同步游标。 |
+| `npm run test:kind` | `tests/kind-webrtc.sh`、`tests/kind-webrtc.e2e.mjs`、`tests/kind-peer.mjs` | Chromium | 本地按需，Debian 13 amd64 | 手动配对时无信令服务；四 Pod 摄像头会议和纯文件房间同时发送两份文件，各核验六次下载、长度、SHA-256、发送窗口重叠和实际 Pod 间 UDP 路径。集群、依赖和结果路径见 [README](./README.md)。 |
 | `npm run test:regressions` | `tests/static-assets.e2e.mjs`、`tests/deployment-headers.e2e.mjs`、`tests/capture-visibility.e2e.mjs`、`tests/chat.e2e.mjs`、`tests/file-fanout.e2e.mjs` | Chromium | PR/push | 静态资源和 HTTP CSP（同源房间、独立 OBS、跨来源阻断），以及切房期间的采集授权、心跳超时与发送页跳过 13 秒定时器后的文件长度和 SHA-256、附件补取、回放调度与取消、独立语音恢复、文件完成回执。 |
 | 线上冒烟 | `tests/meeting.e2e.mjs` | Chromium | schedule/workflow_dispatch，`VDS_BASE_URL=https://v.donz.si/` | 对已部署页面跑 `meeting.e2e.mjs`（跳过聊天与文件扇出）。 |
 

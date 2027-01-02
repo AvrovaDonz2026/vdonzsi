@@ -316,6 +316,8 @@
 
 若某人无法连接任何成员，或者没有共同在线成员，桥接无法建立。这种情况仍需换网络、同一 VPN 或外部 TURN 服务，本应用不内置 TURN。
 
+网络恢复后，已经建立的桥接不会自动升级为直连；页面会继续标明桥接路径。断开或重连期间进行中的文件可能失败，需由用户重新选择发送。
+
 先看页面提示：
 
 - **进入房间约 20 秒仍未发现对端**：页面会提示是“所有信令通道均离线”还是“未发现同房间对端”，并继续重连/寻址。这不等于连接失败。
@@ -477,6 +479,8 @@ npm run test:late-join && npm run test:identity && npm run test:tombstone \
 `npm test` 已包含聊天与文件扇出；某次提前中止时，可用 `npm run test:chat` 或 `node meeting.e2e.mjs --fanout`（仅本地）单独补齐。
 
 在 `tests/` 下运行 `node chat.e2e.mjs --d03`，可分别检查对端失联时限，以及本页定时器暂停后是否仍能在原连接上收完文件并核对 SHA-256。
+
+**跨 Pod 验证**（可选，Debian 13 amd64）：在 `tests/` 下执行 `npm ci`、`npx playwright install --with-deps --only-shell chromium`，再运行 `npm run test:kind`。需要本机 Docker、kind、kubectl 和 `fc-match`。命令创建独立的临时单节点集群，按需下载 `kindest/node:v1.34.11` 和 `python:3.13-slim`，不改默认 kubeconfig。四个 Chromium 分别运行在独立 Pod 中；先验证两人手动码直连，再验证四人摄像头会议和纯文件房间的并发下载。退出时删除本次集群。证据 JSON 默认写在终端显示的 `/tmp` 路径，可通过 `VDS_EVIDENCE_PATH` 指定。
 
 `test:bridge` 使用原生 WebRTC 并阻断一对成员的直连，验证共同成员转发聊天、回执、多分片文件、视频和独立语音，同时检查中继退出、替代路径、房间隔离与异常帧。这是本地回环网络上的故障注入，不能保证任意公网 NAT 均可达。
 
